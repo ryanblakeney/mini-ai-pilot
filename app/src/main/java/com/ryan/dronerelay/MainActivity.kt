@@ -181,7 +181,12 @@ class MainActivity : AppCompatActivity() {
                 dji = d
                 d.onYuv = { fmt, buf, w, h ->
                     val now = System.currentTimeMillis()
-                    if (now - lastFrameMs >= 90) { lastFrameMs = now; YuvConverter.toRgb(fmt, buf, w, h, 640, 360) { s -> Diag.d("vision", s) }?.let { engine.submit(it) } }
+                    if (now - lastFrameMs >= 90) { lastFrameMs = now; YuvConverter.toRgb(fmt, buf, w, h, 640, 360) { s -> Diag.d("vision", s) }?.let { f ->
+                        engine.submit(f)
+                        // With the SDK's YUV callback on, its own surface stops drawing, so show our converted frame as the preview.
+                        val bmp = android.graphics.Bitmap.createBitmap(f.argb, f.w, f.h, android.graphics.Bitmap.Config.ARGB_8888)
+                        runOnUiThread { simImg.visibility = View.VISIBLE; simImg.setImageBitmap(bmp) }
+                    } }
                 }
                 if (tex.isAvailable) d.setPreviewSurface(tex.surfaceTexture!!, tex.width, tex.height)
                 tex.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
