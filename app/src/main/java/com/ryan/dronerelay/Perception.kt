@@ -133,7 +133,7 @@ class DepthEstimator(ctx: Context) {
 
 /** Runs the models off the video thread: newest frame wins, older frames are dropped, so latency never builds up. */
 class PerceptionEngine(private val ctx: Context, private val onLog: (String) -> Unit,
-                       private val onResult: (List<Track>, ObstacleInfo?, String) -> Unit) {
+                       private val onResult: (List<Track>, List<Det>, ObstacleInfo?, String) -> Unit) {
     @Volatile private var latest: RgbFrame? = null
     @Volatile private var running = false
     private val tracker = Tracker()
@@ -169,7 +169,7 @@ class PerceptionEngine(private val ctx: Context, private val onLog: (String) -> 
                     val now = System.currentTimeMillis()
                     if (fpsT0 == 0L) fpsT0 = now
                     if (now - fpsT0 >= 2000) { fps = frames * 1000f / (now - fpsT0); frames = 0; fpsT0 = now }
-                    onResult(tracks, obstacle, "vision %.1f fps  det %d ms  depth %d ms".format(fps, lastDetMs, lastDepthMs))
+                    onResult(tracks, dets, obstacle, "vision %.1f fps  det %d ms  depth %d ms".format(fps, lastDetMs, lastDepthMs))
                 } catch (e: Throwable) { onLog("perception error: ${e.javaClass.simpleName}: ${e.message}"); Thread.sleep(500) }
             }
         }, "perception").also { it.isDaemon = true }.start()

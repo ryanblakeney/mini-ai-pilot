@@ -29,13 +29,16 @@ object HoldBehavior : Behavior {
 }
 
 /**
- * Image-based visual servoing baseline (no learning): keep the target centred by yawing, and hold its apparent size by moving
- * forward/back. Hovers when the target is lost; gives up after [giveUpMs].
+ * Follow at a chosen distance (no learning): yaw to keep the target centred in the image, move forward/back to hold the estimated range
+ * [desiredM] (from apparent size, see [Range]). Never closer than [minM]; no forward motion without a usable range estimate.
+ * Hovers when the target is lost; gives up after [giveUpMs].
  */
 class FollowBehavior(
+    private val desiredM: () -> Float = { 4.5f },
     private val kYaw: Float = 35f,      // deg/s of yaw per unit of horizontal image error (-1..1)
-    private val kFwd: Float = 1.0f,     // m/s per unit of relative size error
-    private val deadband: Float = 0.06f,
+    private val kRange: Float = 0.35f,  // m/s per metre of range error
+    private val deadband: Float = 0.06f, private val rangeBand: Float = 0.4f,
+    private val minM: Float = 1.5f,
     private val loseMs: Long = 1500, private val giveUpMs: Long = 8000,
 ) : Behavior {
     override val name = "follow"
@@ -52,12 +55,16 @@ class FollowBehavior(
         }
         lostSince = 0L
         val ex = (t.box.cx - 0.5f) * 2f                       // + = target right of centre
-        val want = Classes.followHeight(t.cls)
-        val relSize = (want - t.box.h) / want                 // + = target too small (far) -> move forward
         val yaw = if (kotlin.math.abs(ex) < deadband) 0f else (kYaw * ex)
         val centred = (1f - kotlin.math.abs(ex)).coerceIn(0f, 1f)   // don't drive toward a target at the edge of view
-        val fwd = if (kotlin.math.abs(relSize) < 0.08f) 0f else (kFwd * relSize * centred)
-        return VelCmd(fwd.coerceIn(-0.8f, 1.0f), 0f, 0f, yaw)
+        val r = t.rangeM
+        var fwd = 0f
+        if (!r.isNaN()) {
+            val err = r - desiredM().coerceAtLeast(minM)      // + = too far -> forward
+            if (kotlin.math.abs(err) > rangeBand) fwd = (kRange * err).coerceIn(-0.5f, 1.0f) * centred
+            if (r < minM + 0.5f) fwd = minOf(fwd, 0f)         // inside the minimum range: never advance
+        }
+        return VelCmd(fwd, 0f, 0f, yaw)
     }
 }
 

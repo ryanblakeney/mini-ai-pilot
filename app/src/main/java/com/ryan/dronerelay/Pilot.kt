@@ -15,6 +15,7 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
     var policy: PolicyBehavior? = null
     @Volatile var mode = Mode.MANUAL; private set
     @Volatile var avoid = false
+    @Volatile var followFt = 15f                   // follow distance the owner chose, in feet
     @Volatile var targetId = -1
     @Volatile var targetClassWanted = -1          // follow "the nearest person" etc.
     @Volatile var lastReasons: List<String> = emptyList(); private set
@@ -25,7 +26,7 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
     @Volatile private var obstacle: ObstacleInfo? = null
     private var thread: Thread? = null
     @Volatile private var run = false
-    private var follow = FollowBehavior()
+    private var follow = FollowBehavior({ followFt / Range.FT })
     private var homeLat = 0.0; private var homeLon = 0.0; private var homeKnown = false
     private val main = Handler(Looper.getMainLooper())
     var recorder: Recorder? = null
@@ -49,7 +50,7 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
 
     fun setMode(m: Mode) {
         if (m == mode) return
-        if (m == Mode.FOLLOW) follow = FollowBehavior()
+        if (m == Mode.FOLLOW) follow = FollowBehavior({ followFt / Range.FT })
         if (m == Mode.POLICY) {
             val p = policy; val t = tele
             if (p == null || !p.available) { onLog("policy not available"); return }

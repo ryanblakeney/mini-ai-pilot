@@ -16,26 +16,40 @@ class AspectFrame(ctx: Context) : FrameLayout(ctx) {
     }
 }
 
-/** Draws tracked boxes over the video. Tapping a box selects it as the follow target. */
+/**
+ * Boxes mode: every detection with class and confidence %. Track mode: the target being followed gets a thick red box with its estimated
+ * range and the goal range; other tracked objects only get their id tag. Tapping a box (Track mode) selects it as the target.
+ */
 class Overlay(ctx: Context, private val onPick: (Float, Float) -> Unit) : View(ctx) {
     @Volatile var tracks: List<Track> = emptyList()
+    @Volatile var dets: List<Det> = emptyList()
     @Volatile var targetId = -1
-    @Volatile var grid: FloatArray? = null
-    private val box = Paint().apply { style = Paint.Style.STROKE; strokeWidth = 4f }
-    private val txt = Paint().apply { textSize = 30f; color = Color.WHITE; setShadowLayer(4f, 0f, 0f, Color.BLACK) }
-    private val cell = Paint()
+    @Volatile var showBoxes = true
+    @Volatile var showTrack = true
+    @Volatile var goalFt = 15f
+    private val box = Paint().apply { style = Paint.Style.STROKE; strokeWidth = 3f }
+    private val txt = Paint().apply { textSize = 28f; color = Color.WHITE; setShadowLayer(4f, 0f, 0f, Color.BLACK) }
+    private val big = Paint().apply { textSize = 34f; color = Color.WHITE; isFakeBoldText = true; setShadowLayer(5f, 0f, 0f, Color.BLACK) }
+
+    private fun col(c: Int) = when (c) { 0 -> Color.GREEN; 1 -> Color.CYAN; 2 -> Color.YELLOW; else -> Color.rgb(255, 160, 0) }
 
     override fun onDraw(c: Canvas) {
         val w = width.toFloat(); val h = height.toFloat()
-        grid?.let { g -> for (r in 0 until 3) for (k in 0 until 5) {
-            cell.color = Color.argb((g[r * 5 + k] * 90).toInt(), 255, 60, 0)
-            c.drawRect(k * w / 5, r * h / 3, (k + 1) * w / 5, (r + 1) * h / 3, cell) } }
-        for (t in tracks) {
-            val b = t.box; val sel = t.id == targetId
-            box.color = if (sel) Color.RED else when (t.cls) { 0 -> Color.GREEN; 1 -> Color.CYAN; else -> Color.YELLOW }
-            box.strokeWidth = if (sel) 8f else 4f
-            c.drawRect(b.x1 * w, b.y1 * h, b.x2 * w, b.y2 * h, box)
-            c.drawText("${if (sel) "FOLLOW " else ""}${Classes.name(t.cls)} #${t.id} ${(b.score * 100).toInt()}%", b.x1 * w + 6, b.y1 * h + 32, txt)
+        if (showBoxes) for (d in dets) {
+            box.color = col(d.cls); box.strokeWidth = 3f
+            c.drawRect(d.x1 * w, d.y1 * h, d.x2 * w, d.y2 * h, box)
+            c.drawText("${Classes.name(d.cls)} ${(d.score * 100).toInt()}%", d.x1 * w + 4, (d.y1 * h - 8).coerceAtLeast(28f), txt)
+        }
+        if (showTrack) for (t in tracks) {
+            val b = t.box
+            if (t.id == targetId) {
+                box.color = Color.RED; box.strokeWidth = 9f
+                c.drawRect(b.x1 * w, b.y1 * h, b.x2 * w, b.y2 * h, box)
+                val rng = if (t.rangeM.isNaN()) "range ?" else "~${(t.rangeM * Range.FT).toInt()} ft"
+                c.drawText("FOLLOWING ${Classes.name(t.cls)} #${t.id}  $rng  (goal ${goalFt.toInt()} ft)", b.x1 * w, (b.y2 * h + 36).coerceAtMost(h - 6), big)
+            } else {
+                c.drawText("#${t.id}", b.x1 * w + 4, b.y2 * h - 6, txt)
+            }
         }
     }
 

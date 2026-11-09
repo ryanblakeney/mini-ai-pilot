@@ -82,18 +82,35 @@ class TrackerTest {
 }
 
 class FollowTest {
-    private fun obs(box: Det, now: Long = 1000, seen: Long = 1000): Observation {
-        val tr = Track(1, box.cls, box, 0, seen)
+    private fun obs(box: Det, range: Float, now: Long = 1000, seen: Long = 1000): Observation {
+        val tr = Track(1, box.cls, box, 0, seen); tr.rangeM = range
         return Observation(null, now, tr, null, 0f, 0f, 0f)
     }
-    @Test fun yawsTowardTargetOnTheRight() { assertTrue(FollowBehavior().step(obs(Det(0, 1f, 0.7f, 0.3f, 0.8f, 0.7f))).yawRate > 5f) }
-    @Test fun movesForwardWhenTargetSmall() { assertTrue(FollowBehavior().step(obs(Det(0, 1f, 0.48f, 0.45f, 0.52f, 0.55f))).fwd > 0.2f) }
-    @Test fun backsOffWhenTargetTooBig() { assertTrue(FollowBehavior().step(obs(Det(0, 1f, 0.3f, 0.05f, 0.7f, 0.95f))).fwd < -0.1f) }
+    private val mid = Det(0, 1f, 0.45f, 0.3f, 0.55f, 0.7f)
+    private fun f(des: Float = 5f) = FollowBehavior({ des })
+    @Test fun yawsTowardTargetOnTheRight() { assertTrue(f().step(obs(Det(0, 1f, 0.7f, 0.3f, 0.8f, 0.7f), 5f)).yawRate > 5f) }
+    @Test fun movesForwardWhenTooFar() { assertTrue(f(5f).step(obs(mid, 10f)).fwd > 0.5f) }
+    @Test fun backsOffWhenTooClose() { assertTrue(f(8f).step(obs(mid, 5f)).fwd <= -0.45f) }
+    @Test fun holdsAtTheGoalRange() { assertEquals(0f, f(5f).step(obs(mid, 5.2f)).fwd, 1e-6f) }
+    @Test fun noForwardMotionWithoutRange() { assertEquals(0f, f().step(obs(mid, Float.NaN)).fwd, 1e-6f) }
+    @Test fun neverAdvancesInsideMinimumRange() { assertTrue(FollowBehavior({ 1f }).step(obs(mid, 1.8f)).fwd <= 0f) }
     @Test fun hoversWhenLostAndGivesUp() {
-        val f = FollowBehavior(giveUpMs = 3000)
-        assertEquals(VelCmd.ZERO, f.step(obs(Det(0, 1f, 0.4f, 0.4f, 0.6f, 0.7f), now = 5000, seen = 1000)))
-        assertFalse(f.finished)
-        f.step(obs(Det(0, 1f, 0.4f, 0.4f, 0.6f, 0.7f), now = 9000, seen = 1000)); assertTrue(f.finished)
+        val b = FollowBehavior({ 5f }, giveUpMs = 3000)
+        assertEquals(VelCmd.ZERO, b.step(obs(mid, 5f, now = 5000, seen = 1000)))
+        assertFalse(b.finished)
+        b.step(obs(mid, 5f, now = 9000, seen = 1000)); assertTrue(b.finished)
+    }
+}
+
+class RangeTest {
+    @Test fun personAtFortyPercentIsAboutFiveMetres() { assertEquals(5.2f, Range.estimate(0, 0.40f), 0.3f) }
+    @Test fun calibrationRoundTrips() {
+        val old = Range.c
+        Range.calibrate(0, 0.30f, 6f); assertEquals(6f, Range.estimate(0, 0.30f), 0.01f)
+        Range.c = old
+    }
+    @Test fun edgeCutBoxIsIgnored() {
+        val t = Track(1, 0, Det(0, 1f, 0.4f, 0.0f, 0.6f, 0.5f), 0, 0); t.updateRange(); assertTrue(t.rangeM.isNaN())
     }
 }
 

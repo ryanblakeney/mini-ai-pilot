@@ -69,8 +69,29 @@ object Yolox {
     }
 }
 
+/**
+ * Monocular range from apparent size: range = real_height / (box_height_fraction * C), where C = 2*tan(vertical FOV/2) of the camera.
+ * Default C assumes the Mini's video is its full-width 16:9 crop (about 44 degrees vertical); the real value is CALIBRATED on the phone by
+ * standing the target at a known distance. Typical-height assumptions make this ROUGH (+-20-30%): people vary, a bicycle box may or may not
+ * include the rider, a box cut off at the frame edge is useless (those samples are ignored).
+ */
+object Range {
+    @Volatile var c = 0.815f
+    fun realHeightM(cls: Int) = when (cls) { 0 -> 1.7f; 1 -> 1.0f; 2 -> 1.5f; 3 -> 1.2f; 5 -> 3.0f; 7 -> 2.8f; else -> 1.5f }
+    fun estimate(cls: Int, boxH: Float) = realHeightM(cls) / (boxH * c)
+    fun calibrate(cls: Int, boxH: Float, knownM: Float) { c = (realHeightM(cls) / (boxH * knownM)).coerceIn(0.4f, 1.6f) }
+    fun touchesEdge(d: Det) = d.y1 < 0.01f || d.y2 > 0.99f
+    const val FT = 3.28084f
+}
+
 class Track(val id: Int, var cls: Int, var box: Det, var firstMs: Long, var lastSeenMs: Long) {
     var vx = 0f; var vy = 0f          // box-centre velocity, normalised units per second
+    var rangeM = Float.NaN            // smoothed range estimate, NaN until a usable (not edge-cut) box has been seen
+    fun updateRange() {
+        if (Range.touchesEdge(box)) return
+        val r = Range.estimate(cls, box.h)
+        rangeM = if (rangeM.isNaN()) r else 0.7f * rangeM + 0.3f * r
+    }
     var hits = 1
     val ageMs get() = lastSeenMs - firstMs
     fun predicted(nowMs: Long): Det {
@@ -103,13 +124,13 @@ class Tracker(private val highScore: Float = 0.5f, private val lowScore: Float =
                 val dt = ((nowMs - t.lastSeenMs).coerceAtLeast(1L)) / 1000f
                 val nvx = (d.cx - t.box.cx) / dt; val nvy = (d.cy - t.box.cy) / dt
                 t.vx = 0.6f * t.vx + 0.4f * nvx.coerceIn(-2f, 2f); t.vy = 0.6f * t.vy + 0.4f * nvy.coerceIn(-2f, 2f)
-                t.box = d; t.lastSeenMs = nowMs; t.hits++
+                t.box = d; t.lastSeenMs = nowMs; t.hits++; t.updateRange()
             }
             unmatched.removeAll(usedT); pool.removeAll(usedD)
         }
         associate(high, 0.3f)
         associate(low, 0.5f)
-        for (d in high) tracks += Track(nextId++, d.cls, d, nowMs, nowMs)
+        for (d in high) tracks += Track(nextId++, d.cls, d, nowMs, nowMs).also { it.updateRange() }
         tracks.removeAll { nowMs - it.lastSeenMs > maxLostMs }
         return tracks.filter { it.lastSeenMs == nowMs }
     }

@@ -33,6 +33,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var engageBtn: Button
     private lateinit var avoidBtn: Button
     private lateinit var recBtn: Button
+    private lateinit var boxesBtn: Button
+    private lateinit var trackBtn: Button
+    private lateinit var distTv: TextView
+    private val prefs by lazy { getSharedPreferences("relay", MODE_PRIVATE) }
     private var link: FlightLink? = null
     private var dji: DjiLink? = null
     private val server = TelemetryServer()
@@ -47,14 +51,15 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(b)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION), 1)
+        Range.c = prefs.getFloat("rangeC", Range.c)
         pilot = Pilot({ s -> Diag.d("pilot", s); runOnUiThread { log(s) } }, { refreshButtons() })
         recorder = Recorder(applicationContext) { s -> Diag.d("rec", s); runOnUiThread { log(s) } }
         pilot.recorder = recorder
+        pilot.followFt = prefs.getFloat("followFt", 15f)
         pilot.policy = PolicyBehavior(filesDir) { s -> Diag.d("policy", s); runOnUiThread { log(s) } }
-        engine = PerceptionEngine(applicationContext, { s -> Diag.d("vision", s); runOnUiThread { log(s) } }) { tracks, ob, stats ->
+        engine = PerceptionEngine(applicationContext, { s -> Diag.d("vision", s); runOnUiThread { log(s) } }) { tracks, dets, ob, stats ->
             pilot.onPerception(tracks, ob)
-            overlay.tracks = tracks; overlay.targetId = pilot.targetId
-            overlay.grid = if (ob != null) null else null
+            overlay.tracks = tracks; overlay.dets = dets; overlay.targetId = pilot.targetId; overlay.goalFt = pilot.followFt
             runOnUiThread { visionTv.text = stats + (ob?.let { "  obstacle F%.2f L%.2f R%.2f".format(it.front, it.left, it.right) } ?: "  (no depth)"); overlay.invalidate() }
         }
         engine.start()
@@ -69,6 +74,7 @@ class MainActivity : AppCompatActivity() {
         tex = TextureView(this); video.addView(tex, FrameLayout.LayoutParams(-1, -1))
         simImg = ImageView(this).apply { visibility = View.GONE }; video.addView(simImg, FrameLayout.LayoutParams(-1, -1))
         overlay = Overlay(this) { nx, ny -> pickTarget(nx, ny) }; video.addView(overlay, FrameLayout.LayoutParams(-1, -1))
+        overlay.showBoxes = prefs.getBoolean("boxes", true); overlay.showTrack = prefs.getBoolean("track", true)
         root.addView(video, LinearLayout.LayoutParams(-1, -2))
 
         fun row(vararg v: View) = LinearLayout(this).apply { v.forEach { addView(it, LinearLayout.LayoutParams(0, -2, 1f)) } }
@@ -83,7 +89,11 @@ class MainActivity : AppCompatActivity() {
         rthBtn = btn("Return home") { rth() }
         root.addView(row(btn("Take off") { confirm("Take off?", "The aircraft will take off and hover. Area clear, props on?") { link?.takeoff { ok, m -> log("takeoff: $m") } } },
             btn("Land") { confirm("Land now?", "The aircraft will descend and land where it is.") { pilot.stop("landing"); link?.land { ok, m -> log("land: $m") } } }, rthBtn))
-        root.addView(row(avoidBtn, recBtn))
+        boxesBtn = btn("Boxes") { overlay.showBoxes = !overlay.showBoxes; prefs.edit().putBoolean("boxes", overlay.showBoxes).apply(); refreshButtons() }
+        trackBtn = btn("Track") { toggleTrack() }
+        root.addView(row(boxesBtn, trackBtn, avoidBtn, recBtn))
+        distTv = TextView(this).apply { textSize = 14f; setTextColor(Color.WHITE); gravity = android.view.Gravity.CENTER }
+        root.addView(row(btn("- 5 ft") { setFollowFt(pilot.followFt - 5f) }, distTv, btn("+ 5 ft") { setFollowFt(pilot.followFt + 5f) }, btn("Calibrate range") { calibrateRange() }))
         val stop = Button(this).apply {
             text = "STOP  (give control back to the remote)"; textSize = 20f; setTextColor(Color.WHITE); setBackgroundColor(Color.rgb(200, 0, 0))
             setOnClickListener { pilot.stop("STOP pressed") }
@@ -108,12 +118,34 @@ class MainActivity : AppCompatActivity() {
             pilot.engage { ok, m -> runOnUiThread { log(if (ok) "engaged" else "engage failed: $m"); refreshButtons() } }
         }
     }
-    private fun follow(cls: Int) { needEngaged { pilot.targetId = -1; pilot.targetClassWanted = cls; engine.resetTracks(); pilot.setMode(Mode.FOLLOW) } }
+    private fun setFollowFt(ft: Float) {
+        pilot.followFt = ft.coerceIn(5f, 50f); overlay.goalFt = pilot.followFt
+        prefs.edit().putFloat("followFt", pilot.followFt).apply(); refreshButtons()
+    }
+    private fun toggleTrack() {
+        overlay.showTrack = !overlay.showTrack; prefs.edit().putBoolean("track", overlay.showTrack).apply()
+        if (!overlay.showTrack) { pilot.targetId = -1; pilot.targetClassWanted = -1; if (pilot.mode == Mode.FOLLOW) pilot.setMode(Mode.HOLD) }
+        refreshButtons()
+    }
+    /** Stand the selected target at a measured distance, enter it, and the range estimate is scaled to match. */
+    private fun calibrateRange() {
+        val t = overlay.tracks.firstOrNull { it.id == pilot.targetId } ?: return log("Tap a target first, with it at a distance you know")
+        val input = EditText(this).apply { hint = "feet from the camera to the target right now"; inputType = android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL }
+        AlertDialog.Builder(this).setTitle("Calibrate range").setMessage("Target (${Classes.name(t.cls)}) is selected. How many feet away is it?")
+            .setView(input).setNegativeButton("Cancel", null).setPositiveButton("Set") { _, _ ->
+                val ft = input.text.toString().toFloatOrNull() ?: return@setPositiveButton
+                if (ft < 3f) return@setPositiveButton
+                Range.calibrate(t.cls, t.box.h, ft / Range.FT); prefs.edit().putFloat("rangeC", Range.c).apply()
+                log("range calibrated: C=%.3f".format(Range.c)); Diag.d("range", "calibrated C=${Range.c} from ${Classes.name(t.cls)} boxH=${t.box.h} at $ft ft")
+            }.show()
+    }
+    private fun follow(cls: Int) { if (!overlay.showTrack) return log("Turn Track on first"); needEngaged { pilot.targetId = -1; pilot.targetClassWanted = cls; engine.resetTracks(); pilot.setMode(Mode.FOLLOW) } }
     private fun rth() {
         val t = pilot.tele
         if (t?.goingHome == true) link?.cancelGoHome { _, m -> runOnUiThread { log("cancel RTH: $m") } } else pilot.returnHome()
     }
     private fun pickTarget(nx: Float, ny: Float) {
+        if (!overlay.showTrack) return
         val hit = pilot.let { engine; overlay.tracks }.filter { nx in it.box.x1..it.box.x2 && ny in it.box.y1..it.box.y2 }.minByOrNull { it.box.w * it.box.h } ?: return
         pilot.targetId = hit.id; pilot.targetClassWanted = -1
         log("target: ${Classes.name(hit.cls)} #${hit.id}")
@@ -125,6 +157,10 @@ class MainActivity : AppCompatActivity() {
         engageBtn.text = if (pilot.engaged) "ENGAGED: ${pilot.mode}" else "ENGAGE (hover)"
         avoidBtn.text = "Avoid: " + if (pilot.avoid) "ON" else "off"
         recBtn.text = "Record: " + if (recorder.recording) "ON" else "off"
+        boxesBtn.text = "Boxes: " + if (overlay.showBoxes) "ON" else "off"
+        trackBtn.text = "Track: " + if (overlay.showTrack) "ON" else "off"
+        distTv.text = "Follow at ${pilot.followFt.toInt()} ft"
+        overlay.postInvalidate()
         rthBtn.text = if (pilot.tele?.goingHome == true) "Cancel return" else "Return home"
     }
 
