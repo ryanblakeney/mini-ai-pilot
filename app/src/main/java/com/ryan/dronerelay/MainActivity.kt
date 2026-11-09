@@ -46,6 +46,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var pilot: Pilot
     private lateinit var engine: PerceptionEngine
     private lateinit var recorder: Recorder
+    private var airSince: Long? = null; private var groundSince = 0L; private var autoRec = false; private val autoRecDone = false
 
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
@@ -100,8 +101,8 @@ class MainActivity : AppCompatActivity() {
         }
         root.addView(stop, LinearLayout.LayoutParams(-1, 220).apply { topMargin = 12; bottomMargin = 8 })
         logTv = TextView(this).apply { textSize = 10f; setTextColor(Color.GRAY) }
-        root.addView(ScrollView(this).apply { addView(logTv) }, LinearLayout.LayoutParams(-1, 0, 1f))
-        setContentView(root)
+        root.addView(ScrollView(this).apply { addView(logTv) }, LinearLayout.LayoutParams(-1, 600))
+        setContentView(ScrollView(this).apply { addView(root) })
         server.start()
         logTv.text = logLines.joinToString("\n")
         Diag.d("ui", "MainActivity created")
@@ -204,6 +205,9 @@ class MainActivity : AppCompatActivity() {
         }
         l.onTelemetry = { t ->
             pilot.tele = t
+            // Auto-record each flight: start when airborne, stop + upload 4 s after landing.
+            if (t.flying) { airSince = airSince ?: t.tMs; groundSince = 0L; if (!recorder.recording && !autoRecDone) { recorder.start(); autoRec = true } }
+            else if (autoRec && recorder.recording) { if (groundSince == 0L) groundSince = t.tMs else if (t.tMs - groundSince > 4000) { recorder.stop(); autoRec = false } }
             recorder.telemetry(t)
             server.publish(t)
             val now = System.currentTimeMillis()
