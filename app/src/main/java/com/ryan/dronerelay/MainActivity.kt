@@ -93,6 +93,7 @@ class MainActivity : AppCompatActivity() {
         root.addView(ScrollView(this).apply { addView(logTv) }, LinearLayout.LayoutParams(-1, 0, 1f))
         setContentView(root)
         server.start()
+        logTv.text = logLines.joinToString("\n")
         Diag.d("ui", "MainActivity created")
         refreshButtons()
     }
@@ -120,6 +121,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refreshButtons() = runOnUiThread {
+        if (!::engageBtn.isInitialized || !::rthBtn.isInitialized) return@runOnUiThread
         engageBtn.text = if (pilot.engaged) "ENGAGED: ${pilot.mode}" else "ENGAGE (hover)"
         avoidBtn.text = "Avoid: " + if (pilot.avoid) "ON" else "off"
         recBtn.text = "Record: " + if (recorder.recording) "ON" else "off"
@@ -192,7 +194,7 @@ class MainActivity : AppCompatActivity() {
     private fun log(s: String) {
         logLines.addFirst("${SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())} $s")
         while (logLines.size > 60) logLines.removeLast()
-        logTv.text = logLines.joinToString("\n")
+        if (::logTv.isInitialized) logTv.text = logLines.joinToString("\n")
     }
 
     // Either volume key is a hardware STOP.
