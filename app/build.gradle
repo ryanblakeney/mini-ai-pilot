@@ -17,7 +17,7 @@ android {
         minSdk 26
         targetSdk 33
         versionCode Integer.parseInt(new Date().format('yyMMddHH'))
-        versionName "0.1.1"
+        versionName "0.1.2"
         ndk { abiFilters 'arm64-v8a' }
         manifestPlaceholders = [DJI_APP_KEY: appKey]
         multiDexEnabled true
@@ -50,5 +50,6 @@ dependencies {
     implementation 'androidx.constraintlayout:constraintlayout:2.1.4'
     implementation 'com.google.android.material:material:1.11.0'
     implementation 'com.dji:dji-sdk:4.18'
+    implementation 'org.apache.httpcomponents:httpclient-android:4.3.5.1'
     compileOnly 'com.dji:dji-sdk-provided:4.18'
 }

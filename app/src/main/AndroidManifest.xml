@@ -23,6 +23,7 @@
         android:extractNativeLibs="true"
         android:theme="@style/Theme.AppCompat.DayNight.NoActionBar">
         <uses-library android:name="com.android.future.usb.accessory" android:required="false"/>
+        <uses-library android:name="org.apache.http.legacy" android:required="false"/>
         <meta-data android:name="com.dji.sdk.API_KEY" android:value="${DJI_APP_KEY}"/>
         <activity
             android:name="dji.sdk.sdkmanager.DJIAoaControllerActivity"
