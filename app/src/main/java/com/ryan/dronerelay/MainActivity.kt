@@ -48,9 +48,15 @@ class MainActivity : AppCompatActivity() {
         root.addView(ScrollView(this).apply { addView(logTv) }, LinearLayout.LayoutParams(-1, 260))
         setContentView(root)
         server.start()
+        Diag.d("ui", "MainActivity created")
     }
 
     private fun start(sim: Boolean) {
+        Diag.d("ui", "tapped " + (if (sim) "Simulator" else "Aircraft"))
+        try { startInner(sim) } catch (e: Throwable) { Diag.d("ui", "start FAILED: " + android.util.Log.getStackTraceString(e)); log("start failed: " + e) }
+    }
+
+    private fun startInner(sim: Boolean) {
         link?.disconnect()
         val l: FlightLink = if (sim) {
             tex.visibility = View.GONE; simImg.visibility = View.VISIBLE
@@ -68,7 +74,7 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
-        l.onLog = { s -> runOnUiThread { log(s) } }
+        l.onLog = { s -> Diag.d("link", s); runOnUiThread { log(s) } }
         l.onTelemetry = { t ->
             server.publish(t)
             val now = System.currentTimeMillis()

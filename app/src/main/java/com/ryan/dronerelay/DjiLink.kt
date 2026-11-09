@@ -45,7 +45,9 @@ class DjiLink(private val ctx: Context) : FlightLink {
         if (started) return
         started = true
         status = "registering SDK"
+        log("registerApp starting")
         Thread {
+          try {
             DJISDKManager.getInstance().registerApp(ctx, object : DJISDKManager.SDKManagerCallback {
                 override fun onRegister(e: DJIError?) {
                     if (e == DJISDKError.REGISTRATION_SUCCESS) {
@@ -67,6 +69,7 @@ class DjiLink(private val ctx: Context) : FlightLink {
                 override fun onInitProcess(e: DJISDKInitEvent?, total: Int) { log("init ${e} $total") }
                 override fun onDatabaseDownloadProgress(cur: Long, total: Long) { }
             })
+          } catch (e: Throwable) { status = "SDK error: ${e.javaClass.simpleName}"; log("registerApp threw: " + android.util.Log.getStackTraceString(e)) }
         }.start()
     }
 

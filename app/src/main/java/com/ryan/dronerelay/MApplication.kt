@@ -8,6 +8,7 @@ import com.cySdkyc.clx.Helper
 class MApplication : Application() {
     override fun attachBaseContext(base: Context) {
         super.attachBaseContext(base)
-        Helper.install(this)
+        Diag.init(base)
+        try { Helper.install(this); Diag.d("app", "Helper.install OK") } catch (e: Throwable) { Diag.d("app", "Helper.install FAILED: " + android.util.Log.getStackTraceString(e)); throw e }
     }
 }
