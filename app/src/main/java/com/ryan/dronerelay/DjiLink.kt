@@ -15,10 +15,20 @@ import dji.sdk.products.Aircraft
 import dji.sdk.sdkmanager.DJISDKInitEvent
 import dji.sdk.sdkmanager.DJISDKManager
 import dji.sdk.camera.VideoFeeder
+import dji.common.flightcontroller.virtualstick.FlightControlData
+import dji.common.flightcontroller.virtualstick.FlightCoordinateSystem
+import dji.common.flightcontroller.virtualstick.RollPitchControlMode
+import dji.common.flightcontroller.virtualstick.VerticalControlMode
+import dji.common.flightcontroller.virtualstick.YawControlMode
+import dji.common.util.CommonCallbacks
+import dji.sdk.flightcontroller.FlightController
+import android.media.MediaFormat
+import java.nio.ByteBuffer
 
 /**
  * The REAL aircraft through the official DJI Mobile SDK v4.
- * This build is READ-ONLY: [sendStick] always refuses. Virtual stick is added later, only with the owner's explicit OK, props off.
+ * Flight commands only go out after the pilot supervisor calls [enableControl] (explicit ARM by the owner) and always pass the safety layer first.
+ * [disableControl] returns the aircraft to the remote's sticks.
  */
 class DjiLink(private val ctx: Context) : FlightLink {
     override val name = "DJI aircraft"
@@ -26,6 +36,12 @@ class DjiLink(private val ctx: Context) : FlightLink {
     override var onTelemetry: ((Telemetry) -> Unit)? = null
     override var onFrame: ((Bitmap) -> Unit)? = null
     override var onLog: ((String) -> Unit)? = null
+    override var onSticks: ((Float, Float, Float, Float) -> Unit)? = null
+    /** Raw decoder frames (YUV) for the vision models. */
+    var onYuv: ((MediaFormat?, ByteBuffer, Int, Int) -> Unit)? = null
+    @Volatile private var homeLat = 0.0; @Volatile private var homeLon = 0.0; @Volatile private var homeSet = false
+    @Volatile private var goingHome = false; @Volatile private var fmode = ""; @Volatile private var motors = false
+    private var controlOn = false
 
     private val main = Handler(Looper.getMainLooper())
     private var codec: DJICodecManager? = null
@@ -83,8 +99,14 @@ class DjiLink(private val ctx: Context) : FlightLink {
                 lat = l.latitude; lon = l.longitude; alt = l.altitude.toDouble()
                 vn = s.velocityX.toDouble(); ve = s.velocityY.toDouble(); vd = s.velocityZ.toDouble()
                 flying = s.isFlying; sats = s.satelliteCount
+                homeSet = s.isHomeLocationSet; s.homeLocation?.let { homeLat = it.latitude; homeLon = it.longitude }
+                goingHome = s.isGoingHome; fmode = s.flightModeString ?: ""; motors = s.areMotorsOn()
                 emit()
             }
+            try { (p as? Aircraft)?.remoteController?.setHardwareStateCallback { hs ->
+                val l = hs.leftStick; val r = hs.rightStick
+                if (l != null && r != null) onSticks?.invoke(l.horizontalPosition / 660f, l.verticalPosition / 660f, r.horizontalPosition / 660f, r.verticalPosition / 660f)
+            } } catch (e: Throwable) { log("remote stick callback unavailable: ${e.message}") }
             p.battery?.setStateCallback { b -> batt = b.chargeRemainingInPercent }
             p.gimbal?.setStateCallback { g -> gimbal = g.attitudeInDegrees.pitch.toDouble() }
             VideoFeeder.getInstance()?.primaryVideoFeed?.addVideoDataListener { buf, size ->
@@ -96,15 +118,59 @@ class DjiLink(private val ctx: Context) : FlightLink {
 
     /** Give the SDK decoder a surface to draw the live video on (preview only; frame extraction for the AI is a later card). */
     fun setPreviewSurface(st: SurfaceTexture, w: Int, h: Int) {
-        codec = DJICodecManager(ctx, st, w, h)
+        codec = DJICodecManager(ctx, st, w, h).also { cm ->
+            cm.enabledYuvData(true)
+            cm.setYuvDataCallback { fmt, buf, size, fw, fh -> onYuv?.invoke(fmt, buf, fw, fh) }
+        }
     }
 
     private fun emit() {
-        onTelemetry?.invoke(Telemetry(System.currentTimeMillis(), "dji", pitch, roll, yaw, lat, lon, alt, vn, ve, vd, batt, gimbal, flying, sats))
+        onTelemetry?.invoke(Telemetry(System.currentTimeMillis(), "dji", pitch, roll, yaw, lat, lon, alt, vn, ve, vd, batt, gimbal, flying, sats,
+            homeLat, homeLon, homeSet, goingHome, fmode, motors))
     }
 
     override fun disconnect() { codec?.cleanSurface(); codec = null; started = false }
 
-    /** Refused on purpose in this build. */
-    override fun sendStick(cmd: StickCmd): Boolean = false
+    private fun fc(): FlightController? = (DJISDKManager.getInstance().product as? Aircraft)?.flightController
+    private fun cb(what: String, done: (Boolean, String) -> Unit) = object : CommonCallbacks.CompletionCallback<DJIError> {
+        override fun onResult(e: DJIError?) { val ok = e == null; log("$what: ${if (ok) "ok" else e?.description}"); done(ok, e?.description ?: "ok") }
+    }
+
+    /** Virtual stick ON with: velocity in the body frame (forward/right), vertical velocity, yaw as angular velocity. */
+    override fun enableControl(done: (Boolean, String) -> Unit) {
+        val f = fc() ?: return done(false, "no flight controller")
+        f.setVirtualStickModeEnabled(true, object : CommonCallbacks.CompletionCallback<DJIError> {
+            override fun onResult(e: DJIError?) {
+                if (e != null) { log("virtual stick enable failed: ${e.description}"); done(false, e.description); return }
+                try {
+                    f.rollPitchControlMode = RollPitchControlMode.VELOCITY
+                    f.yawControlMode = YawControlMode.ANGULAR_VELOCITY
+                    f.verticalControlMode = VerticalControlMode.VELOCITY
+                    f.rollPitchCoordinateSystem = FlightCoordinateSystem.BODY
+                    controlOn = true; log("virtual stick ON (velocity, body frame, yaw rate)"); done(true, "ok")
+                } catch (t: Throwable) { log("virtual stick mode setup failed: ${t.message}"); done(false, t.message ?: "mode setup failed") }
+            }
+        })
+    }
+
+    override fun disableControl() {
+        controlOn = false
+        val f = fc() ?: return
+        // send a zero command first so the aircraft is not left holding a stale velocity, then release
+        try { f.sendVirtualStickFlightControlData(FlightControlData(0f, 0f, 0f, 0f), null) } catch (_: Throwable) {}
+        f.setVirtualStickModeEnabled(false, cb("virtual stick OFF", { _, _ -> }))
+    }
+
+    override fun sendVel(cmd: VelCmd): Boolean {
+        if (!controlOn) return false
+        val f = fc() ?: return false
+        // DJI body frame: pitch = forward velocity, roll = right velocity, throttle = UP velocity (positive up), yaw = clockwise deg/s
+        f.sendVirtualStickFlightControlData(FlightControlData(cmd.fwd, cmd.right, cmd.yawRate, -cmd.down), null)
+        return true
+    }
+
+    override fun takeoff(done: (Boolean, String) -> Unit) { val f = fc() ?: return done(false, "no flight controller"); f.startTakeoff(cb("takeoff", done)) }
+    override fun land(done: (Boolean, String) -> Unit) { val f = fc() ?: return done(false, "no flight controller"); f.startLanding(cb("land", done)) }
+    override fun goHome(done: (Boolean, String) -> Unit) { val f = fc() ?: return done(false, "no flight controller"); f.startGoHome(cb("return to home", done)) }
+    override fun cancelGoHome(done: (Boolean, String) -> Unit) { val f = fc() ?: return done(false, "no flight controller"); f.cancelGoHome(cb("cancel return to home", done)) }
 }

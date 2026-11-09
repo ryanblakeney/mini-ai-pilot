@@ -1,0 +1,61 @@
+package com.ryan.dronerelay
+
+import android.content.Context
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+/**
+ * Flight recorder: one JSON line per telemetry sample, per command (proposed vs what the safety layer allowed) and per event.
+ * On stop the file is sent to the lab server's log sink so the real-aircraft response can be analysed (card S2a).
+ */
+class Recorder(private val ctx: Context, private val onLog: (String) -> Unit) {
+    private var file: File? = null
+    private var w: java.io.BufferedWriter? = null
+    @Volatile var recording = false; private set
+    private var lastTele = 0L
+
+    @Synchronized fun start() {
+        if (recording) return
+        val dir = File(ctx.getExternalFilesDir(null), "flights").also { it.mkdirs() }
+        val f = File(dir, "flight_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".jsonl")
+        file = f; w = f.bufferedWriter(); recording = true
+        onLog("recording to ${f.name}")
+    }
+
+    @Synchronized fun stop() {
+        if (!recording) return
+        recording = false
+        try { w?.flush(); w?.close() } catch (_: Exception) {}
+        val f = file ?: return
+        onLog("recording saved (${f.length() / 1024} KB), uploading")
+        Thread { onLog(if (upload(f)) "flight file uploaded to the lab server" else "upload failed (file kept on the phone: ${f.absolutePath})") }.start()
+    }
+
+    private fun line(s: String) { synchronized(this) { if (recording) try { w?.write(s); w?.write("\n") } catch (_: Exception) {} } }
+
+    fun telemetry(t: Telemetry) {
+        if (!recording || t.tMs - lastTele < 90) return   // ~10 Hz is plenty
+        lastTele = t.tMs
+        line("""{"k":"t","t":${t.tMs},"pitch":${t.pitch},"roll":${t.roll},"yaw":${t.yaw},"lat":${t.lat},"lon":${t.lon},"alt":${t.altM},"vn":${t.velN},"ve":${t.velE},"vd":${t.velD},"batt":${t.batteryPct},"gimbal":${t.gimbalPitch},"flying":${t.flying},"sats":${t.sats},"mode":"${t.flightMode}"}""")
+    }
+    fun command(now: Long, mode: String, proposed: VelCmd, sent: VelCmd, why: List<String>) {
+        if (!recording) return
+        line("""{"k":"c","t":$now,"mode":"$mode","pf":${proposed.fwd},"pr":${proposed.right},"pd":${proposed.down},"py":${proposed.yawRate},"sf":${sent.fwd},"sr":${sent.right},"sd":${sent.down},"sy":${sent.yawRate},"why":"${why.joinToString(";")}"}""")
+    }
+    fun sticks(lx: Float, ly: Float, rx: Float, ry: Float) {
+        if (!recording) return
+        line("""{"k":"s","t":${System.currentTimeMillis()},"lx":$lx,"ly":$ly,"rx":$rx,"ry":$ry}""")
+    }
+    fun event(kind: String, info: String) { line("""{"k":"e","t":${System.currentTimeMillis()},"e":"$kind","i":"${info.replace("\"", "'")}"}""") }
+
+    private fun upload(f: File): Boolean = try {
+        val c = URL("http://100.115.127.16:8233/file?name=${f.name}").openConnection() as HttpURLConnection
+        c.connectTimeout = 4000; c.readTimeout = 8000; c.requestMethod = "POST"; c.doOutput = true
+        c.outputStream.use { it.write(f.readBytes()) }
+        val ok = c.responseCode == 200; c.disconnect(); ok
+    } catch (e: Exception) { false }
+}

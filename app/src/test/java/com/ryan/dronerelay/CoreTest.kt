@@ -1,0 +1,112 @@
+package com.ryan.dronerelay
+
+import org.junit.Assert.*
+import org.junit.Test
+
+class SafetyTest {
+    private fun inp(now: Long, alt: Float = 10f, n: Float = 0f, e: Float = 0f, hd: Float = 0f, batt: Int = 80, ob: ObstacleInfo? = null, telem: Long = now) =
+        SafetyInput(now, now, telem, alt, n, e, hd, batt, ob, true)
+
+    @Test fun clipsSpeed() {
+        val s = SafetyLayer(SafetyConfig(accelHoriz = 100f))
+        val r = s.filter(VelCmd(3f, 4f, 0f, 0f), inp(1000))
+        assertEquals(1.0f, r.cmd.horiz, 0.01f)
+    }
+    @Test fun slewLimitsJerk() {
+        val s = SafetyLayer()
+        s.filter(VelCmd.ZERO, inp(1000))
+        val r = s.filter(VelCmd(1f, 0f, 0f, 0f), inp(1050))     // 50 ms later at 1 m/s^2 -> at most 0.05 m/s
+        assertTrue(r.cmd.fwd <= 0.06f)
+    }
+    @Test fun telemetryLossHoversAndReleases() {
+        val s = SafetyLayer()
+        val r = s.filter(VelCmd(1f, 0f, 0f, 0f), inp(5000, telem = 1000))
+        assertEquals(SafetyAction.HOVER, r.action); assertEquals(VelCmd.ZERO, r.cmd)
+    }
+    @Test fun lowBatteryAsksForReturnHome() {
+        val r = SafetyLayer().filter(VelCmd(1f, 0f, 0f, 0f), inp(1000, batt = 20))
+        assertEquals(SafetyAction.RTH, r.action); assertEquals(VelCmd.ZERO, r.cmd)
+    }
+    @Test fun ceilingAndFloor() {
+        val s = SafetyLayer(SafetyConfig(accelVert = 100f))
+        assertEquals(0f, s.filter(VelCmd(0f, 0f, -0.5f, 0f), inp(1000, alt = 30f)).cmd.down, 0.001f)  // up at the ceiling blocked
+        assertEquals(0f, SafetyLayer(SafetyConfig(accelVert = 100f)).filter(VelCmd(0f, 0f, 0.5f, 0f), inp(1000, alt = 1.0f)).cmd.down, 0.001f) // down at the floor blocked
+    }
+    @Test fun geofenceBlocksOutwardKeepsInward() {
+        val cfg = SafetyConfig(accelHoriz = 100f)
+        // 50 m north of home, facing north: forward = outward -> removed
+        assertEquals(0f, SafetyLayer(cfg).filter(VelCmd(1f, 0f, 0f, 0f), inp(1000, n = 50f, hd = 0f)).cmd.fwd, 0.01f)
+        // same place facing south: forward = inward -> allowed
+        assertTrue(SafetyLayer(cfg).filter(VelCmd(1f, 0f, 0f, 0f), inp(1000, n = 50f, hd = 180f)).cmd.fwd > 0.9f)
+    }
+    @Test fun obstacleStopsForwardOnly() {
+        val cfg = SafetyConfig(accelHoriz = 100f)
+        val ob = ObstacleInfo(0.9f, 0f, 0f, 1000)
+        assertEquals(0f, SafetyLayer(cfg).filter(VelCmd(1f, 0f, 0f, 0f), inp(1000, ob = ob)).cmd.fwd, 0.01f)
+        assertEquals(-0.5f, SafetyLayer(cfg).filter(VelCmd(-0.5f, 0f, 0f, 0f), inp(1000, ob = ob)).cmd.fwd, 0.01f)   // backing away is allowed
+    }
+    @Test fun staleDepthIgnored() {
+        val cfg = SafetyConfig(accelHoriz = 100f)
+        val old = ObstacleInfo(0.9f, 0f, 0f, 0)
+        assertTrue(SafetyLayer(cfg).filter(VelCmd(1f, 0f, 0f, 0f), inp(10_000, ob = old)).cmd.fwd > 0.9f)
+    }
+    @Test fun neverAddsMotion() {
+        val s = SafetyLayer(SafetyConfig(accelHoriz = 100f, accelVert = 100f, accelYaw = 1000f))
+        val p = VelCmd(0.3f, -0.2f, 0.1f, 10f)
+        val r = s.filter(p, inp(1000)).cmd
+        assertTrue(Math.abs(r.fwd) <= 0.3f + 1e-4 && Math.abs(r.right) <= 0.2f + 1e-4 && Math.abs(r.down) <= 0.1f + 1e-4 && Math.abs(r.yawRate) <= 10f + 1e-4)
+    }
+}
+
+class GeoTest {
+    @Test fun nedBodyRoundTrip() {
+        val (f, r, _) = Geo.nedToBody(1f, 0f, 0f, 90f)          // facing east, moving north -> that is to the LEFT of the aircraft
+        assertEquals(0f, f, 1e-4f); assertEquals(-1f, r, 1e-4f)
+        val (n, e) = Geo.bodyToNe(f, r, 90f); assertEquals(1f, n, 1e-4f); assertEquals(0f, e, 1e-4f)
+    }
+}
+
+class TrackerTest {
+    private fun d(cx: Float, s: Float = 0.9f, cls: Int = 0) = Det(cls, s, cx - 0.05f, 0.4f, cx + 0.05f, 0.7f)
+    @Test fun keepsIdentityWhileMoving() {
+        val t = Tracker(); var id = -1
+        for (i in 0 until 10) { val r = t.update(listOf(d(0.2f + i * 0.02f)), i * 100L); if (id < 0) id = r[0].id; assertEquals(id, r[0].id) }
+    }
+    @Test fun lowScoreKeepsTrackAlive() {
+        val t = Tracker(); val id = t.update(listOf(d(0.5f)), 0)[0].id
+        val r = t.update(listOf(d(0.5f, s = 0.25f)), 100)
+        assertEquals(id, r[0].id)
+    }
+    @Test fun twoObjectsTwoIds() { val r = Tracker().update(listOf(d(0.2f), d(0.8f)), 0); assertEquals(2, r.map { it.id }.toSet().size) }
+    @Test fun expiresAfterLoss() { val t = Tracker(maxLostMs = 1000); t.update(listOf(d(0.5f)), 0); t.update(emptyList(), 2000); assertTrue(t.tracks.isEmpty()) }
+}
+
+class FollowTest {
+    private fun obs(box: Det, now: Long = 1000, seen: Long = 1000): Observation {
+        val tr = Track(1, box.cls, box, 0, seen)
+        return Observation(null, now, tr, null, 0f, 0f, 0f)
+    }
+    @Test fun yawsTowardTargetOnTheRight() { assertTrue(FollowBehavior().step(obs(Det(0, 1f, 0.7f, 0.3f, 0.8f, 0.7f))).yawRate > 5f) }
+    @Test fun movesForwardWhenTargetSmall() { assertTrue(FollowBehavior().step(obs(Det(0, 1f, 0.48f, 0.45f, 0.52f, 0.55f))).fwd > 0.2f) }
+    @Test fun backsOffWhenTargetTooBig() { assertTrue(FollowBehavior().step(obs(Det(0, 1f, 0.3f, 0.05f, 0.7f, 0.95f))).fwd < -0.1f) }
+    @Test fun hoversWhenLostAndGivesUp() {
+        val f = FollowBehavior(giveUpMs = 3000)
+        assertEquals(VelCmd.ZERO, f.step(obs(Det(0, 1f, 0.4f, 0.4f, 0.6f, 0.7f), now = 5000, seen = 1000)))
+        assertFalse(f.finished)
+        f.step(obs(Det(0, 1f, 0.4f, 0.4f, 0.6f, 0.7f), now = 9000, seen = 1000)); assertTrue(f.finished)
+    }
+}
+
+class YoloxTest {
+    @Test fun decodesOneBox() {
+        val out = FloatArray(3549 * 85)
+        // cell (gx=10, gy=10) at stride 8 -> index 10*52+10; put a 'person' of 80x160 px centred at (88,88)
+        val i = (10 * 52 + 10) * 85
+        out[i] = 88f / 8 - 10; out[i + 1] = 88f / 8 - 10
+        out[i + 2] = Math.log(80.0 / 8).toFloat(); out[i + 3] = Math.log(160.0 / 8).toFloat()
+        out[i + 4] = 0.9f; out[i + 5] = 0.95f
+        val r = Yolox.decode(out, 80, 0.3f, 0.45f, 1f, 416, 416, setOf(0))
+        assertEquals(1, r.size)
+        assertEquals(88f / 416, r[0].cx, 1e-3f); assertEquals(160f / 416, r[0].h, 1e-3f)
+    }
+}

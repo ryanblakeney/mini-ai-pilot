@@ -11,7 +11,8 @@ import java.net.Socket
  * The SIMULATOR (Unreal / Project AirSim on the laptop) behind the same [FlightLink] interface, so the phone runs the exact same
  * flight program in sim as on the real aircraft. Wire protocol, one TCP connection to the laptop bridge (default port 9930):
  *   bridge -> phone: [type:1 byte]['T' telemetry JSON | 'F' JPEG frame][length:4 bytes big-endian][payload]
- *   phone  -> bridge: same framing, type 'S' = stick command JSON {"roll":..,"pitch":..,"yaw":..,"throttle":..} (each -1..1)
+ *   phone  -> bridge: same framing, type 'V' = body-frame velocity JSON {"fwd":m/s,"right":m/s,"down":m/s,"yaw":deg/s} (same numbers the real link sends),
+ *                     type 'C' = control JSON {"cmd":"enable|disable|takeoff|land|home|cancel_home"}
  * Commands here only ever reach the simulator.
  */
 class SimLink(private val host: String, private val port: Int = 9930) : FlightLink {
@@ -20,6 +21,8 @@ class SimLink(private val host: String, private val port: Int = 9930) : FlightLi
     override var onTelemetry: ((Telemetry) -> Unit)? = null
     override var onFrame: ((Bitmap) -> Unit)? = null
     override var onLog: ((String) -> Unit)? = null
+    override var onSticks: ((Float, Float, Float, Float) -> Unit)? = null
+    @Volatile private var controlOn = false
     @Volatile private var sock: Socket? = null
     @Volatile private var out: DataOutputStream? = null
     @Volatile private var run = false
@@ -65,14 +68,18 @@ class SimLink(private val host: String, private val port: Int = 9930) : FlightLi
             j.optInt("batt", 100), j.optDouble("gimbal"), j.optBoolean("flying", true), j.optInt("sats", 12)))
     }
 
-    override fun sendStick(cmd: StickCmd): Boolean {
+    private fun send(type: Char, json: String): Boolean {
         val o = out ?: return false
-        return try {
-            val b = "{\"roll\":${cmd.roll},\"pitch\":${cmd.pitch},\"yaw\":${cmd.yaw},\"throttle\":${cmd.throttle}}".toByteArray()
-            synchronized(o) { o.writeByte('S'.code); o.writeInt(b.size); o.write(b); o.flush() }
-            true
-        } catch (e: Exception) { false }
+        return try { val b = json.toByteArray(); synchronized(o) { o.writeByte(type.code); o.writeInt(b.size); o.write(b); o.flush() }; true } catch (e: Exception) { false }
     }
+    private fun control(cmd: String, done: (Boolean, String) -> Unit) { val ok = send('C', "{\"cmd\":\"$cmd\"}"); onLog?.invoke("sim $cmd: ${if (ok) "sent" else "not connected"}"); done(ok, if (ok) "ok" else "sim not connected") }
+    override fun enableControl(done: (Boolean, String) -> Unit) { control("enable") { ok, m -> controlOn = ok; done(ok, m) } }
+    override fun disableControl() { controlOn = false; send('V', "{\"fwd\":0,\"right\":0,\"down\":0,\"yaw\":0}"); control("disable") { _, _ -> } }
+    override fun sendVel(cmd: VelCmd): Boolean = controlOn && send('V', "{\"fwd\":${cmd.fwd},\"right\":${cmd.right},\"down\":${cmd.down},\"yaw\":${cmd.yawRate}}")
+    override fun takeoff(done: (Boolean, String) -> Unit) = control("takeoff", done)
+    override fun land(done: (Boolean, String) -> Unit) = control("land", done)
+    override fun goHome(done: (Boolean, String) -> Unit) = control("home", done)
+    override fun cancelGoHome(done: (Boolean, String) -> Unit) = control("cancel_home", done)
 
     override fun disconnect() { run = false; try { sock?.close() } catch (_: Exception) { } }
 }

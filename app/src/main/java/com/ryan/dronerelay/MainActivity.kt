@@ -1,62 +1,138 @@
 package com.ryan.dronerelay
 
 import android.Manifest
+import android.app.AlertDialog
+import android.graphics.Color
 import android.graphics.SurfaceTexture
 import android.os.Bundle
+import android.view.KeyEvent
 import android.view.TextureView
 import android.view.View
+import android.view.WindowManager
 import android.widget.*
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import java.text.SimpleDateFormat
 import java.util.*
 
-/** Milestone 1: register the SDK, show connection, telemetry, video activity; read-only. Also runs against the simulator. */
+/**
+ * Drone Relay: connection, live video with detections, and the flight controls.
+ * Safety design: STOP (on screen, or either volume key) always works, releases the aircraft back to the remote's sticks, and the
+ * app also stops if it leaves the screen, loses telemetry, or sees the remote's sticks move. Nothing flies until ENGAGE is confirmed.
+ */
 class MainActivity : AppCompatActivity() {
     private lateinit var statusTv: TextView
     private lateinit var telemTv: TextView
+    private lateinit var visionTv: TextView
     private lateinit var logTv: TextView
     private lateinit var tex: TextureView
     private lateinit var simHost: EditText
     private lateinit var simImg: ImageView
+    private lateinit var overlay: Overlay
+    private lateinit var rthBtn: Button
+    private lateinit var engageBtn: Button
+    private lateinit var avoidBtn: Button
+    private lateinit var recBtn: Button
     private var link: FlightLink? = null
     private var dji: DjiLink? = null
     private val server = TelemetryServer()
     private val logLines = ArrayDeque<String>()
     private var lastUi = 0L
+    private var lastFrameMs = 0L
+    private lateinit var pilot: Pilot
+    private lateinit var engine: PerceptionEngine
+    private lateinit var recorder: Recorder
 
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
-        ActivityCompat.requestPermissions(this, arrayOf(
-            Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION), 1)
-        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(24, 48, 24, 24) }
-        statusTv = TextView(this).apply { textSize = 18f; text = "Drone Relay 0.1 (read-only)" }
-        root.addView(statusTv)
-        val row = LinearLayout(this)
-        simHost = EditText(this).apply { hint = "laptop IP for sim mode"; layoutParams = LinearLayout.LayoutParams(0, -2, 1f) }
-        row.addView(simHost)
-        row.addView(Button(this).apply { text = "Aircraft"; setOnClickListener { start(false) } })
-        row.addView(Button(this).apply { text = "Simulator"; setOnClickListener { start(true) } })
-        root.addView(row)
-        telemTv = TextView(this).apply { textSize = 14f; typeface = android.graphics.Typeface.MONOSPACE }
-        root.addView(telemTv)
-        tex = TextureView(this)
-        root.addView(tex, LinearLayout.LayoutParams(-1, 0, 1f))
-        simImg = ImageView(this).apply { visibility = View.GONE }
-        root.addView(simImg, LinearLayout.LayoutParams(-1, 0, 1f))
-        logTv = TextView(this).apply { textSize = 11f }
-        root.addView(ScrollView(this).apply { addView(logTv) }, LinearLayout.LayoutParams(-1, 260))
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION), 1)
+        pilot = Pilot({ s -> Diag.d("pilot", s); runOnUiThread { log(s) } }, { refreshButtons() })
+        recorder = Recorder(applicationContext) { s -> Diag.d("rec", s); runOnUiThread { log(s) } }
+        pilot.recorder = recorder
+        pilot.policy = PolicyBehavior(filesDir) { s -> Diag.d("policy", s); runOnUiThread { log(s) } }
+        engine = PerceptionEngine(applicationContext, { s -> Diag.d("vision", s); runOnUiThread { log(s) } }) { tracks, ob, stats ->
+            pilot.onPerception(tracks, ob)
+            overlay.tracks = tracks; overlay.targetId = pilot.targetId
+            overlay.grid = if (ob != null) null else null
+            runOnUiThread { visionTv.text = stats + (ob?.let { "  obstacle F%.2f L%.2f R%.2f".format(it.front, it.left, it.right) } ?: "  (no depth)"); overlay.invalidate() }
+        }
+        engine.start()
+
+        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(16, 24, 16, 8); setBackgroundColor(Color.rgb(24, 24, 28)) }
+        statusTv = TextView(this).apply { textSize = 17f; text = "Drone Relay 0.2" ; setTextColor(Color.WHITE) }
+        telemTv = TextView(this).apply { textSize = 12f; typeface = android.graphics.Typeface.MONOSPACE; setTextColor(Color.LTGRAY) }
+        visionTv = TextView(this).apply { textSize = 12f; setTextColor(Color.LTGRAY) }
+        root.addView(statusTv); root.addView(telemTv); root.addView(visionTv)
+
+        val video = AspectFrame(this)
+        tex = TextureView(this); video.addView(tex, FrameLayout.LayoutParams(-1, -1))
+        simImg = ImageView(this).apply { visibility = View.GONE }; video.addView(simImg, FrameLayout.LayoutParams(-1, -1))
+        overlay = Overlay(this) { nx, ny -> pickTarget(nx, ny) }; video.addView(overlay, FrameLayout.LayoutParams(-1, -1))
+        root.addView(video, LinearLayout.LayoutParams(-1, -2))
+
+        fun row(vararg v: View) = LinearLayout(this).apply { v.forEach { addView(it, LinearLayout.LayoutParams(0, -2, 1f)) } }
+        fun btn(t: String, f: () -> Unit) = Button(this).apply { text = t; textSize = 12f; isAllCaps = false; setOnClickListener { f() } }
+        simHost = EditText(this).apply { hint = "laptop IP (sim)"; textSize = 12f }
+        root.addView(row(btn("Aircraft") { start(false) }, btn("Simulator") { start(true) }, simHost))
+        engageBtn = btn("ENGAGE (hover)") { confirmEngage() }
+        avoidBtn = btn("Avoid: off") { pilot.avoid = !pilot.avoid; refreshButtons() }
+        recBtn = btn("Record: off") { if (recorder.recording) recorder.stop() else recorder.start(); refreshButtons() }
+        root.addView(row(engageBtn, btn("Hold") { needEngaged { pilot.setMode(Mode.HOLD) } }, btn("Policy") { needEngaged { pilot.setMode(Mode.POLICY) } }))
+        root.addView(row(btn("Follow person") { follow(0) }, btn("Follow bike") { follow(1) }, btn("Follow car") { follow(2) }))
+        rthBtn = btn("Return home") { rth() }
+        root.addView(row(btn("Take off") { confirm("Take off?", "The aircraft will take off and hover. Area clear, props on?") { link?.takeoff { ok, m -> log("takeoff: $m") } } },
+            btn("Land") { confirm("Land now?", "The aircraft will descend and land where it is.") { pilot.stop("landing"); link?.land { ok, m -> log("land: $m") } } }, rthBtn))
+        root.addView(row(avoidBtn, recBtn))
+        val stop = Button(this).apply {
+            text = "STOP  (give control back to the remote)"; textSize = 20f; setTextColor(Color.WHITE); setBackgroundColor(Color.rgb(200, 0, 0))
+            setOnClickListener { pilot.stop("STOP pressed") }
+        }
+        root.addView(stop, LinearLayout.LayoutParams(-1, 220).apply { topMargin = 12; bottomMargin = 8 })
+        logTv = TextView(this).apply { textSize = 10f; setTextColor(Color.GRAY) }
+        root.addView(ScrollView(this).apply { addView(logTv) }, LinearLayout.LayoutParams(-1, 0, 1f))
         setContentView(root)
         server.start()
         Diag.d("ui", "MainActivity created")
+        refreshButtons()
+    }
+
+    private fun confirm(title: String, msg: String, ok: () -> Unit) {
+        AlertDialog.Builder(this).setTitle(title).setMessage(msg).setNegativeButton("Cancel", null).setPositiveButton("Yes") { _, _ -> ok() }.show()
+    }
+    private fun needEngaged(f: () -> Unit) { if (!pilot.engaged) log("Engage first") else f() }
+    private fun confirmEngage() {
+        if (pilot.engaged) return
+        confirm("Take control?", "The app will hold the aircraft in a hover. The remote's sticks may stop working until you press STOP. Ready to press STOP at any time?") {
+            pilot.engage { ok, m -> runOnUiThread { log(if (ok) "engaged" else "engage failed: $m"); refreshButtons() } }
+        }
+    }
+    private fun follow(cls: Int) { needEngaged { pilot.targetId = -1; pilot.targetClassWanted = cls; engine.resetTracks(); pilot.setMode(Mode.FOLLOW) } }
+    private fun rth() {
+        val t = pilot.tele
+        if (t?.goingHome == true) link?.cancelGoHome { _, m -> runOnUiThread { log("cancel RTH: $m") } } else pilot.returnHome()
+    }
+    private fun pickTarget(nx: Float, ny: Float) {
+        val hit = pilot.let { engine; overlay.tracks }.filter { nx in it.box.x1..it.box.x2 && ny in it.box.y1..it.box.y2 }.minByOrNull { it.box.w * it.box.h } ?: return
+        pilot.targetId = hit.id; pilot.targetClassWanted = -1
+        log("target: ${Classes.name(hit.cls)} #${hit.id}")
+        if (pilot.engaged) pilot.setMode(Mode.FOLLOW)
+    }
+
+    private fun refreshButtons() = runOnUiThread {
+        engageBtn.text = if (pilot.engaged) "ENGAGED: ${pilot.mode}" else "ENGAGE (hover)"
+        avoidBtn.text = "Avoid: " + if (pilot.avoid) "ON" else "off"
+        recBtn.text = "Record: " + if (recorder.recording) "ON" else "off"
+        rthBtn.text = if (pilot.tele?.goingHome == true) "Cancel return" else "Return home"
     }
 
     private fun start(sim: Boolean) {
         Diag.d("ui", "tapped " + (if (sim) "Simulator" else "Aircraft"))
-        try { startInner(sim) } catch (e: Throwable) { Diag.d("ui", "start FAILED: " + android.util.Log.getStackTraceString(e)); log("start failed: " + e) }
+        try { startInner(sim) } catch (e: Throwable) { Diag.d("ui", "start FAILED: " + android.util.Log.getStackTraceString(e)); log("start failed: $e") }
     }
 
     private fun startInner(sim: Boolean) {
+        pilot.stop("switching link")
         link?.disconnect()
         val l: FlightLink = if (sim) {
             tex.visibility = View.GONE; simImg.visibility = View.VISIBLE
@@ -65,6 +141,10 @@ class MainActivity : AppCompatActivity() {
             tex.visibility = View.VISIBLE; simImg.visibility = View.GONE
             DjiLink(applicationContext).also { d ->
                 dji = d
+                d.onYuv = { fmt, buf, w, h ->
+                    val now = System.currentTimeMillis()
+                    if (now - lastFrameMs >= 90) { lastFrameMs = now; YuvConverter.toRgb(fmt, buf, w, h, 640, 360) { s -> Diag.d("vision", s) }?.let { engine.submit(it) } }
+                }
                 if (tex.isAvailable) d.setPreviewSurface(tex.surfaceTexture!!, tex.width, tex.height)
                 tex.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                     override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) { d.setPreviewSurface(st, w, h) }
@@ -75,34 +155,51 @@ class MainActivity : AppCompatActivity() {
             }
         }
         l.onLog = { s -> Diag.d("link", s); runOnUiThread { log(s) } }
+        l.onSticks = { lx, ly, rx, ry ->
+            recorder.sticks(lx, ly, rx, ry)
+            if (pilot.engaged && maxOf(Math.abs(lx), Math.abs(ly), Math.abs(rx), Math.abs(ry)) > 0.25f) pilot.stop("remote stick moved")
+        }
         l.onTelemetry = { t ->
+            pilot.tele = t
+            recorder.telemetry(t)
             server.publish(t)
             val now = System.currentTimeMillis()
             if (now - lastUi > 200) {
                 lastUi = now
                 runOnUiThread {
-                    statusTv.text = "${l.name}: ${l.status}"
+                    statusTv.text = "${l.name}: ${l.status}   mode ${pilot.mode}" + (if (pilot.lastReasons.isNotEmpty()) "   [${pilot.lastReasons.joinToString()}]" else "")
                     telemTv.text = String.format(Locale.US,
-                        "pitch %.1f roll %.1f yaw %.1f\nalt %.1f m  vN %.1f vE %.1f vD %.1f\nbatt %d%%  gimbal %.1f  sats %d  flying %s%s",
-                        t.pitch, t.roll, t.yaw, t.altM, t.velN, t.velE, t.velD, t.batteryPct, t.gimbalPitch, t.sats, t.flying,
-                        dji?.let { "\nvideo packets ${it.videoPackets}  ${it.videoBytes / 1024} KB" } ?: "")
+                        "alt %.1f m  v(N,E,D) %.1f %.1f %.1f  yaw %.0f  batt %d%%  gimbal %.0f  sats %d  %s%s\ncmd fwd %.2f right %.2f down %.2f yaw %.0f%s",
+                        t.altM, t.velN, t.velE, t.velD, t.yaw, t.batteryPct, t.gimbalPitch, t.sats, if (t.flying) "FLYING" else "on ground", if (t.goingHome) " RTH" else "",
+                        pilot.lastCmd.fwd, pilot.lastCmd.right, pilot.lastCmd.down, pilot.lastCmd.yawRate,
+                        dji?.let { "   video ${it.videoPackets}" } ?: "")
                 }
+                refreshButtons()
             }
         }
-        l.onFrame = { bmp -> runOnUiThread { simImg.setImageBitmap(bmp) } }
-        link = l
+        l.onFrame = { bmp ->
+            runOnUiThread { simImg.setImageBitmap(bmp) }
+            val now = System.currentTimeMillis()
+            if (now - lastFrameMs >= 90) { lastFrameMs = now; engine.submit(YuvConverter.fromBitmap(bmp, 640, 360)) }
+        }
+        link = l; pilot.link = l
         statusTv.text = "${l.name}: starting"
         l.connect()
-        // status text also refreshes on a timer so a missing aircraft is visible
         statusTv.postDelayed(object : Runnable { override fun run() {
-            if (link === l) { statusTv.text = "${l.name}: ${l.status}"; statusTv.postDelayed(this, 1000) } } }, 1000)
+            if (link === l) { statusTv.text = "${l.name}: ${l.status}   mode ${pilot.mode}"; statusTv.postDelayed(this, 1000) } } }, 1000)
     }
 
     private fun log(s: String) {
         logLines.addFirst("${SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())} $s")
-        while (logLines.size > 40) logLines.removeLast()
+        while (logLines.size > 60) logLines.removeLast()
         logTv.text = logLines.joinToString("\n")
     }
 
-    override fun onDestroy() { super.onDestroy(); link?.disconnect(); server.stop() }
+    // Either volume key is a hardware STOP.
+    override fun onKeyDown(keyCode: Int, e: KeyEvent?): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN || keyCode == KeyEvent.KEYCODE_VOLUME_UP) { pilot.stop("volume key"); return true }
+        return super.onKeyDown(keyCode, e)
+    }
+    override fun onPause() { super.onPause(); if (pilot.engaged) pilot.stop("app left the screen") }
+    override fun onDestroy() { pilot.stop("app closing"); recorder.stop(); engine.stop(); super.onDestroy(); link?.disconnect(); server.stop() }
 }

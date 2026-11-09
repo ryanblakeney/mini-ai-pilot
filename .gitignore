@@ -5,3 +5,6 @@ app/build/
 .gradle/
 local.properties
 *.apk
+
+# model files are fetched by tools/fetch_models.sh, not committed
+app/src/main/assets/models/*.onnx

@@ -1,0 +1,150 @@
+package com.ryan.dronerelay
+
+import kotlin.math.exp
+import kotlin.math.max
+import kotlin.math.min
+
+/** A detection in NORMALISED frame coordinates (0..1, origin top-left). */
+data class Det(val cls: Int, val score: Float, val x1: Float, val y1: Float, val x2: Float, val y2: Float) {
+    val cx get() = (x1 + x2) / 2f
+    val cy get() = (y1 + y2) / 2f
+    val w get() = x2 - x1
+    val h get() = y2 - y1
+}
+
+object Classes {
+    // COCO ids the app cares about
+    val names = mapOf(0 to "person", 1 to "bicycle", 2 to "car", 3 to "motorcycle", 5 to "bus", 7 to "truck")
+    fun name(c: Int) = names[c] ?: "cls$c"
+    val vehicles = setOf(2, 3, 5, 7)
+    /** Preferred box height (fraction of frame height) when following, by class. Tunable. */
+    fun followHeight(c: Int) = when (c) { 0 -> 0.40f; 1 -> 0.30f; 3 -> 0.30f; else -> 0.25f }
+}
+
+/** Pure decode of YOLOX raw output [N x (5+nc)] -> detections; verified against the Python reference on a real photo. */
+object Yolox {
+    const val SIZE = 416
+    private val strides = intArrayOf(8, 16, 32)
+
+    /**
+     * @param out flattened [3549 x 85] raw network output
+     * @param scale letterbox scale used on input (pixels in 416-space per source pixel); boxes are divided by it
+     * @param srcW,srcH source frame size in pixels (used to normalise)
+     */
+    fun decode(out: FloatArray, nc: Int, conf: Float, nmsIou: Float, scale: Float, srcW: Int, srcH: Int, keep: Set<Int>): List<Det> {
+        val stride = 5 + nc
+        val cands = ArrayList<Det>()
+        var idx = 0
+        for (s in strides) {
+            val n = SIZE / s
+            for (gy in 0 until n) for (gx in 0 until n) {
+                val o = idx * stride; idx++
+                val obj = out[o + 4]
+                if (obj < conf * 0.5f) continue
+                var best = -1; var bs = 0f
+                for (c in 0 until nc) { val v = out[o + 5 + c]; if (v > bs) { bs = v; best = c } }
+                val score = obj * bs
+                if (score < conf || best !in keep) continue
+                val cx = (out[o] + gx) * s; val cy = (out[o + 1] + gy) * s
+                val w = exp(out[o + 2].toDouble()).toFloat() * s; val h = exp(out[o + 3].toDouble()).toFloat() * s
+                cands += Det(best, score,
+                    ((cx - w / 2) / scale / srcW).coerceIn(0f, 1f), ((cy - h / 2) / scale / srcH).coerceIn(0f, 1f),
+                    ((cx + w / 2) / scale / srcW).coerceIn(0f, 1f), ((cy + h / 2) / scale / srcH).coerceIn(0f, 1f))
+            }
+        }
+        return nms(cands, nmsIou)
+    }
+
+    fun iou(a: Det, b: Det): Float {
+        val iw = max(0f, min(a.x2, b.x2) - max(a.x1, b.x1)); val ih = max(0f, min(a.y2, b.y2) - max(a.y1, b.y1))
+        val inter = iw * ih
+        return inter / (a.w * a.h + b.w * b.h - inter + 1e-9f)
+    }
+
+    fun nms(dets: List<Det>, thr: Float): List<Det> {
+        val sorted = dets.sortedByDescending { it.score }
+        val kept = ArrayList<Det>()
+        for (d in sorted) if (kept.none { it.cls == d.cls && iou(it, d) > thr }) kept += d
+        return kept
+    }
+}
+
+class Track(val id: Int, var cls: Int, var box: Det, var firstMs: Long, var lastSeenMs: Long) {
+    var vx = 0f; var vy = 0f          // box-centre velocity, normalised units per second
+    var hits = 1
+    val ageMs get() = lastSeenMs - firstMs
+    fun predicted(nowMs: Long): Det {
+        val dt = ((nowMs - lastSeenMs).coerceIn(0L, 2000L)) / 1000f
+        return Det(box.cls, box.score, box.x1 + vx * dt, box.y1 + vy * dt, box.x2 + vx * dt, box.y2 + vy * dt)
+    }
+}
+
+/**
+ * ByteTrack-style tracker (the idea: match high-score boxes first, then use low-score boxes to keep existing tracks alive through
+ * partial occlusion). Boxes only, no appearance model, so identity can swap when two same-class objects cross. Time-based expiry.
+ */
+class Tracker(private val highScore: Float = 0.5f, private val lowScore: Float = 0.15f, private val maxLostMs: Long = 1500) {
+    private var nextId = 1
+    val tracks = ArrayList<Track>()
+
+    fun update(dets: List<Det>, nowMs: Long): List<Track> {
+        val high = dets.filter { it.score >= highScore }.toMutableList()
+        val low = dets.filter { it.score in lowScore..highScore }.toMutableList()
+        val unmatched = tracks.toMutableList()
+
+        fun associate(pool: MutableList<Det>, minIou: Float) {
+            val pairs = ArrayList<Triple<Float, Track, Det>>()
+            for (t in unmatched) { val p = t.predicted(nowMs); for (d in pool) if (d.cls == t.cls) { val i = Yolox.iou(p, d); if (i >= minIou) pairs += Triple(i, t, d) } }
+            pairs.sortByDescending { it.first }
+            val usedT = HashSet<Track>(); val usedD = HashSet<Det>()
+            for ((_, t, d) in pairs) {
+                if (t in usedT || d in usedD) continue
+                usedT += t; usedD += d
+                val dt = ((nowMs - t.lastSeenMs).coerceAtLeast(1L)) / 1000f
+                val nvx = (d.cx - t.box.cx) / dt; val nvy = (d.cy - t.box.cy) / dt
+                t.vx = 0.6f * t.vx + 0.4f * nvx.coerceIn(-2f, 2f); t.vy = 0.6f * t.vy + 0.4f * nvy.coerceIn(-2f, 2f)
+                t.box = d; t.lastSeenMs = nowMs; t.hits++
+            }
+            unmatched.removeAll(usedT); pool.removeAll(usedD)
+        }
+        associate(high, 0.3f)
+        associate(low, 0.5f)
+        for (d in high) tracks += Track(nextId++, d.cls, d, nowMs, nowMs)
+        tracks.removeAll { nowMs - it.lastSeenMs > maxLostMs }
+        return tracks.filter { it.lastSeenMs == nowMs }
+    }
+
+    fun byId(id: Int) = tracks.firstOrNull { it.id == id }
+    fun reset() { tracks.clear() }
+}
+
+object ObstacleGrid {
+    /**
+     * Reduce a relative-depth map (larger value = closer, e.g. Depth Anything output) to a 3 x 5 grid of closeness 0..1
+     * using the 90th percentile per cell, normalised against the frame's own range (EMA-smoothed by the caller via [Norm]).
+     */
+    class Norm { var lo = 0f; var hi = 1f; var init = false
+        fun update(l: Float, h: Float) { if (!init) { lo = l; hi = h; init = true } else { lo += 0.2f * (l - lo); hi += 0.2f * (h - hi) } } }
+
+    fun reduce(depth: FloatArray, w: Int, h: Int, norm: Norm, nowMs: Long): Pair<ObstacleInfo, FloatArray> {
+        val sorted = depth.copyOf().also { it.sort() }
+        norm.update(sorted[(sorted.size * 0.05f).toInt()], sorted[(sorted.size * 0.99f).toInt()])
+        val span = max(norm.hi - norm.lo, 1e-3f)
+        val grid = FloatArray(15)
+        val buf = ArrayList<Float>()
+        for (r in 0 until 3) for (c in 0 until 5) {
+            buf.clear()
+            val y0 = r * h / 3; val y1 = (r + 1) * h / 3; val x0 = c * w / 5; val x1 = (c + 1) * w / 5
+            var y = y0; while (y < y1) { var x = x0; while (x < x1) { buf += depth[y * w + x]; x += 2 }; y += 2 }
+            buf.sort()
+            val p90 = buf[(buf.size * 0.9f).toInt().coerceAtMost(buf.size - 1)]
+            grid[r * 5 + c] = ((p90 - norm.lo) / span).coerceIn(0f, 1f)
+        }
+        // rows 0-1 are the flight band (row 2 is mostly ground); columns 1-3 ahead, 0-1 left, 3-4 right
+        fun m(vararg i: Int) = i.maxOf { grid[it] }
+        val front = m(1, 2, 3, 6, 7, 8)
+        val left = m(0, 1, 5, 6)
+        val right = m(3, 4, 8, 9)
+        return Pair(ObstacleInfo(front, left, right, nowMs), grid)
+    }
+}
