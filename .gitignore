@@ -1,0 +1,7 @@
+app_key.env
+*.env
+build/
+app/build/
+.gradle/
+local.properties
+*.apk

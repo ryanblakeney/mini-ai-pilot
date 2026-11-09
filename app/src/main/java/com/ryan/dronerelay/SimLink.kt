@@ -1,0 +1,78 @@
+package com.ryan.dronerelay
+
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import org.json.JSONObject
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.net.Socket
+
+/**
+ * The SIMULATOR (Unreal / Project AirSim on the laptop) behind the same [FlightLink] interface, so the phone runs the exact same
+ * flight program in sim as on the real aircraft. Wire protocol, one TCP connection to the laptop bridge (default port 9930):
+ *   bridge -> phone: [type:1 byte]['T' telemetry JSON | 'F' JPEG frame][length:4 bytes big-endian][payload]
+ *   phone  -> bridge: same framing, type 'S' = stick command JSON {"roll":..,"pitch":..,"yaw":..,"throttle":..} (each -1..1)
+ * Commands here only ever reach the simulator.
+ */
+class SimLink(private val host: String, private val port: Int = 9930) : FlightLink {
+    override val name = "Simulator"
+    override var status = "not started"
+    override var onTelemetry: ((Telemetry) -> Unit)? = null
+    override var onFrame: ((Bitmap) -> Unit)? = null
+    override var onLog: ((String) -> Unit)? = null
+    @Volatile private var sock: Socket? = null
+    @Volatile private var out: DataOutputStream? = null
+    @Volatile private var run = false
+
+    override fun connect() {
+        if (run) return
+        run = true
+        Thread {
+            while (run) {
+                try {
+                    status = "connecting to $host:$port"
+                    val s = Socket(host, port); s.tcpNoDelay = true
+                    sock = s; out = DataOutputStream(s.getOutputStream())
+                    status = "simulator connected"; onLog?.invoke("sim connected")
+                    val inp = DataInputStream(s.getInputStream())
+                    while (run) {
+                        val type = inp.readUnsignedByte().toChar()
+                        val len = inp.readInt()
+                        if (len < 0 || len > 8_000_000) throw java.io.IOException("bad frame length $len")
+                        val buf = ByteArray(len); inp.readFully(buf)
+                        when (type) {
+                            'T' -> parseTelemetry(String(buf))
+                            'F' -> BitmapFactory.decodeByteArray(buf, 0, len)?.let { onFrame?.invoke(it) }
+                        }
+                    }
+                } catch (e: Exception) {
+                    status = "sim link lost: ${e.message}"
+                    out = null
+                    try { sock?.close() } catch (_: Exception) { }
+                    if (run) Thread.sleep(2000)
+                }
+            }
+        }.apply { isDaemon = true; name = "sim-link" }.start()
+    }
+
+    private fun parseTelemetry(js: String) {
+        val j = JSONObject(js)
+        onTelemetry?.invoke(Telemetry(
+            j.optLong("t", System.currentTimeMillis()), "sim",
+            j.optDouble("pitch"), j.optDouble("roll"), j.optDouble("yaw"),
+            j.optDouble("lat"), j.optDouble("lon"), j.optDouble("alt"),
+            j.optDouble("vn"), j.optDouble("ve"), j.optDouble("vd"),
+            j.optInt("batt", 100), j.optDouble("gimbal"), j.optBoolean("flying", true), j.optInt("sats", 12)))
+    }
+
+    override fun sendStick(cmd: StickCmd): Boolean {
+        val o = out ?: return false
+        return try {
+            val b = "{\"roll\":${cmd.roll},\"pitch\":${cmd.pitch},\"yaw\":${cmd.yaw},\"throttle\":${cmd.throttle}}".toByteArray()
+            synchronized(o) { o.writeByte('S'.code); o.writeInt(b.size); o.write(b); o.flush() }
+            true
+        } catch (e: Exception) { false }
+    }
+
+    override fun disconnect() { run = false; try { sock?.close() } catch (_: Exception) { } }
+}
