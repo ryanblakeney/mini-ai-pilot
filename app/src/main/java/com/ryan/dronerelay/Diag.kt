@@ -32,6 +32,7 @@ object Diag {
             prev?.uncaughtException(t, e)
         }
         Thread { sender() }.also { it.isDaemon = true }.start()
+        streamLogcat()
         d("boot", "Drone Relay ${Build.MANUFACTURER} ${Build.MODEL} Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) abi=${Build.SUPPORTED_ABIS.joinToString()}")
         try { // why did the last run end?
             if (Build.VERSION.SDK_INT >= 30) {
@@ -47,6 +48,20 @@ object Diag {
             val txt = p.inputStream.bufferedReader().readText()
             if (txt.isNotBlank()) d("logcat", "---- last 500 lines ----\n" + txt.takeLast(60000))
         } catch (e: Throwable) { d("logcat", "logcat error ${e.message}") }
+    }
+
+    /** Live stream of this app's own system log (errors/warnings and DJI/USB lines) so SDK-side events are visible as they happen. */
+    private fun streamLogcat() {
+        Thread {
+            try {
+                val p = Runtime.getRuntime().exec(arrayOf("logcat", "-T", "1", "-v", "threadtime"))
+                p.inputStream.bufferedReader().forEachLine { l ->
+                    if (!l.contains("DroneRelay:") && (l.contains(" E ") || l.contains(" W ") || l.contains("DJI") || l.contains("dji") ||
+                                l.contains("USB") || l.contains("usb") || l.contains("ccessory") || l.contains("Fatal")))
+                        q.offer("[sys] " + l.take(300))
+                }
+            } catch (e: Throwable) { d("logcat", "stream ended: ${e.message}") }
+        }.also { it.isDaemon = true }.start()
     }
 
     fun d(tag: String, msg: String) {
