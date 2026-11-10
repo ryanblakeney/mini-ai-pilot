@@ -87,6 +87,9 @@ object Range {
 class Track(val id: Int, var cls: Int, var box: Det, var firstMs: Long, var lastSeenMs: Long) {
     var vx = 0f; var vy = 0f          // box-centre velocity, normalised units per second
     var rangeM = Float.NaN            // smoothed range estimate, NaN until a usable (not edge-cut) box has been seen
+    var embedding: FloatArray? = null // appearance fingerprint of the last-seen box ([ReID]), refreshed by PerceptionEngine for persons
+    var lostMs = 0L                   // ms since lastSeenMs, refreshed on every Tracker.update
+    var exitSide = 0f                 // set when the track loses its last match: +1 leaving right, -1 leaving left
     fun updateRange() {
         if (Range.touchesEdge(box)) return
         val r = Range.estimate(cls, box.h)
@@ -102,9 +105,13 @@ class Track(val id: Int, var cls: Int, var box: Det, var firstMs: Long, var last
 
 /**
  * ByteTrack-style tracker (the idea: match high-score boxes first, then use low-score boxes to keep existing tracks alive through
- * partial occlusion). Boxes only, no appearance model, so identity can swap when two same-class objects cross. Time-based expiry.
+ * partial occlusion). Boxes only for association, so identity can swap when two same-class objects cross — [ReID] re-checks appearance
+ * before a re-lock. Tracks are KEPT LONG after loss (keepLostMs) so the same id can be resumed; maxLostMs is only the 'fresh' window
+ * (update() itself returns only tracks seen on this frame).
  */
-class Tracker(private val highScore: Float = 0.5f, private val lowScore: Float = 0.15f, private val maxLostMs: Long = 1500) {
+class Tracker(private val highScore: Float = 0.5f, private val lowScore: Float = 0.15f,
+              private val maxLostMs: Long = 1500,        // 'fresh' window (kept for API compat; expiry uses keepLostMs)
+              private val keepLostMs: Long = 25000) {    // a track may re-acquire until this long after its last sighting
     private var nextId = 1
     val tracks = ArrayList<Track>()
 
@@ -112,6 +119,8 @@ class Tracker(private val highScore: Float = 0.5f, private val lowScore: Float =
         val high = dets.filter { it.score >= highScore }.toMutableList()
         val low = dets.filter { it.score in lowScore..highScore }.toMutableList()
         val unmatched = tracks.toMutableList()
+        val aliveBefore = HashSet<Track>()
+        for (t in tracks) if (t.lostMs == 0L) aliveBefore += t
 
         fun associate(pool: MutableList<Det>, minIou: Float) {
             val pairs = ArrayList<Triple<Float, Track, Det>>()
@@ -131,7 +140,15 @@ class Tracker(private val highScore: Float = 0.5f, private val lowScore: Float =
         associate(high, 0.3f)
         associate(low, 0.5f)
         for (d in high) tracks += Track(nextId++, d.cls, d, nowMs, nowMs).also { it.updateRange() }
-        tracks.removeAll { nowMs - it.lastSeenMs > maxLostMs }
+        for (t in tracks) {
+            t.lostMs = nowMs - t.lastSeenMs
+            // the update where a track goes from matched to unmatched: remember which way it left the frame
+            if (t.lostMs > 0 && t in aliveBefore)
+                t.exitSide = if (t.box.cx > 0.5f || t.vx > 0.1f) 1f
+                             else if (t.box.cx < 0.5f || t.vx < -0.1f) -1f
+                             else if (t.vx > 0f) 1f else if (t.vx < 0f) -1f else 1f
+        }
+        tracks.removeAll { nowMs - it.lastSeenMs > keepLostMs }
         return tracks.filter { it.lastSeenMs == nowMs }
     }
 

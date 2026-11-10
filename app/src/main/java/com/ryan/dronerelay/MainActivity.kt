@@ -144,7 +144,7 @@ class MainActivity : AppCompatActivity() {
                 log("range calibrated: C=%.3f".format(Range.c)); Diag.d("range", "calibrated C=${Range.c} from ${Classes.name(t.cls)} boxH=${t.box.h} at $ft ft")
             }.show()
     }
-    private fun follow(cls: Int) { if (!overlay.showTrack) return log("Turn Track on first"); needEngaged { pilot.targetId = -1; pilot.targetClassWanted = cls; engine.resetTracks(); pilot.setMode(Mode.FOLLOW) } }
+    private fun follow(cls: Int) { if (!overlay.showTrack) return log("Turn Track on first"); needEngaged { pilot.resetFollowTargetSelection(); pilot.targetClassWanted = cls; engine.resetTracks(); pilot.setMode(Mode.FOLLOW) } }
     private fun rth() {
         val t = pilot.tele
         if (t?.goingHome == true) link?.cancelGoHome { _, m -> runOnUiThread { log("cancel RTH: $m") } } else pilot.returnHome()
@@ -152,7 +152,7 @@ class MainActivity : AppCompatActivity() {
     private fun pickTarget(nx: Float, ny: Float) {
         if (!overlay.showTrack) return
         val hit = pilot.let { engine; overlay.tracks }.filter { nx in it.box.x1..it.box.x2 && ny in it.box.y1..it.box.y2 }.minByOrNull { it.box.w * it.box.h } ?: return
-        pilot.targetId = hit.id; pilot.targetClassWanted = -1
+        pilot.targetId = hit.id; pilot.targetClassWanted = -1; pilot.noteTargetPicked()
         log("target: ${Classes.name(hit.cls)} #${hit.id}")
         if (pilot.engaged) pilot.setMode(Mode.FOLLOW)
     }

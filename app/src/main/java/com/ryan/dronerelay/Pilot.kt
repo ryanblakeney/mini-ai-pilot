@@ -11,13 +11,14 @@ enum class Mode { MANUAL, HOLD, FOLLOW, POLICY }
  */
 class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Unit) {
     var link: FlightLink? = null
-    val safety = SafetyLayer()
+    var safety = SafetyLayer(); private set   // var: setFenceM can re-shape the geofence at runtime
     var policy: PolicyBehavior? = null
     @Volatile var mode = Mode.MANUAL; private set
     @Volatile var avoid = false
     @Volatile var followFt = 15f                   // follow distance the owner chose, in feet
     @Volatile var targetId = -1
     @Volatile var targetClassWanted = -1          // follow "the nearest person" etc.
+    private var everLocked = false                // once a target has been picked/locked this follow session, class auto-pick is OFF (no wrong-person grabs)
     @Volatile var lastReasons: List<String> = emptyList(); private set
     @Volatile var lastCmd = VelCmd.ZERO; private set
     @Volatile var lastProposed = VelCmd.ZERO; private set
@@ -32,6 +33,15 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
     var recorder: Recorder? = null
 
     val engaged get() = mode != Mode.MANUAL
+
+    /** Runtime geofence change (7b uses this): rebuilds the safety layer with a new max radius. */
+    fun setFenceM(m: Float) { safety = SafetyLayer(SafetyConfig(maxRadiusM = m)) }
+
+    /** A tap-pick counts as a lock: the class auto-pick must never overwrite it. */
+    fun noteTargetPicked() { everLocked = true }
+
+    /** 'Follow <class>' pressed: allow the nearest match to pick once, then lock it in. */
+    fun resetFollowTargetSelection() { targetId = -1; everLocked = false }
 
     fun onPerception(t: List<Track>, o: ObstacleInfo?) { tracks = t; obstacle = o }
 
@@ -97,16 +107,20 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
         if (l == null || t == null) { stop("no link/telemetry"); return }
         val (n, e) = if (homeKnown) Geo.northEast(homeLat, homeLon, t.lat, t.lon) else Pair(0f, 0f)
         val heading = t.yaw.toFloat()
-        // choose the followed track
+        // choose the followed track: class auto-pick runs ONCE (first ever match), never again — after a loss the behaviour searches and
+        // re-locks by appearance, so a different bystander must never be grabbed as "the target".
         var target: Track? = tracks.firstOrNull { it.id == targetId }
-        if (target == null && targetClassWanted >= 0 && mode == Mode.FOLLOW) {
+        if (target != null) everLocked = true
+        if (target == null && targetClassWanted >= 0 && !everLocked && mode == Mode.FOLLOW) {
             target = tracks.filter { it.cls == targetClassWanted }.maxByOrNull { it.box.h * (1.2f - kotlin.math.abs(it.box.cx - 0.5f)) }
-            if (target != null) targetId = target.id
+            if (target != null) { targetId = target.id; everLocked = true }
         }
         val ob = obstacle
-        val obs = Observation(t, now, target, ob, n, e, heading)
+        val obs = Observation(t, now, target, ob, n, e, heading, tracks)
         val beh: Behavior = when (mode) { Mode.FOLLOW -> follow; Mode.POLICY -> policy ?: HoldBehavior; else -> HoldBehavior }
         var cmd = beh.step(obs)
+        val rl = (beh as? FollowBehavior)?.consumeReLock()
+        if (rl != null) { targetId = rl; recorder?.event("relock", "track $rl"); onLog("re-locked onto the same person (track $rl)") }
         if (beh.finished) { onLog("target lost too long -> hover"); targetId = -1; targetClassWanted = -1; setMode(Mode.HOLD); cmd = VelCmd.ZERO }
         if (avoid) cmd = AvoidModifier.apply(cmd, ob, now, safety.cfg)
         lastProposed = cmd

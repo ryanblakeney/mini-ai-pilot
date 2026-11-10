@@ -13,6 +13,7 @@ class Observation(
     val target: Track?,            // the track being followed (null if none selected / lost)
     val obstacle: ObstacleInfo?,
     val northM: Float, val eastM: Float, val headingDeg: Float,   // position relative to the home/engage point
+    val allTracks: List<Track> = emptyList(),   // every FRESH track this frame (re-lock candidates for [FollowBehavior])
 )
 
 /** A behaviour proposes a body-frame velocity command; it may not touch the aircraft. The safety layer sits after it. */
@@ -31,7 +32,12 @@ object HoldBehavior : Behavior {
 /**
  * Follow at a chosen distance (no learning): yaw to keep the target centred in the image, move forward/back to hold the estimated range
  * [desiredM] (from apparent size, see [Range]). Never closer than [minM]; no forward motion without a usable range estimate.
- * Hovers when the target is lost; gives up after [giveUpMs].
+ * LOST-TARGET PLAN (yaw-only, no flight until re-found): hold still for [holdMs] (the person may step back into view), then TURN back
+ * toward the side they left on ([exitSide], [exitTurnDeg] deg = EXIT), then sweep the rest of the view ([scanDeg] deg = SCAN) while
+ * re-locking on an APPEARANCE match only ([ReID], >= matchMin and clearly best). After [searchBudgetMs] of searching the behaviour
+ * gives up (finished -> pilot hovers). [giveUpMs] is kept only for API compatibility; the search budget replaces it.
+ * WRONG PERSON: while chasing, if the target's fingerprint stops matching the one captured at lock ([ReID.swapBelow] for [swapAfter]
+ * consecutive steps — the byte-tracker swapped identity on a crossing) the behaviour drops into the search plan with the same look.
  */
 class FollowBehavior(
     private val desiredM: () -> Float = { 4.5f },
@@ -40,31 +46,117 @@ class FollowBehavior(
     private val deadband: Float = 0.06f, private val rangeBand: Float = 0.4f,
     private val minM: Float = 1.5f,
     private val loseMs: Long = 1500, private val giveUpMs: Long = 8000,
+    private val searchYawDegS: Float = 15f, private val holdMs: Long = 1200,
+    private val exitTurnDeg: Float = 60f, private val scanDeg: Float = 360f,
+    private val searchBudgetMs: Long = 30000,
+    private val reLockMinH: Float = 0.08f, private val reLockHits: Int = 2,
+    private val swapAfter: Int = 5,
 ) : Behavior {
     override val name = "follow"
+
+    enum class Phase { CHASING, HOLD, EXIT, SCAN, DONE }
+
     private var lostSince = 0L
     private var gaveUp = false
     override val finished get() = gaveUp
 
+    private var wantCls = -1                 // class of the person we locked onto
+    private var wantEmb: FloatArray? = null  // their fingerprint, captured once the target is big enough; refreshed on re-lock
+    private var lastTarget: Track? = null    // last followed Track object (lives in the tracker, keeps exitSide/vx after loss)
+    internal var phase = Phase.CHASING; private set
+    private var phaseStartMs = 0L
+    private var accTurnDeg = 0f
+    private var prevMs = 0L
+    private var lowSimStreak = 0
+    @Volatile private var reLockId: Int? = null
+
+    /** The pilot calls this once per tick: non-null = re-lock this track id (then the behaviour resumes CHASING). */
+    fun consumeReLock(): Int? = reLockId.also { reLockId = null }
+
     override fun step(o: Observation): VelCmd {
+        val now = o.nowMs
+        val dt = (now - prevMs).coerceIn(0L, 500L) / 1000f
+        prevMs = now
+        if (phase == Phase.DONE) return VelCmd.ZERO
         val t = o.target
-        if (t == null || o.nowMs - t.lastSeenMs > loseMs) {
-            if (lostSince == 0L) lostSince = o.nowMs
-            if (o.nowMs - lostSince > giveUpMs) gaveUp = true
-            return VelCmd.ZERO
+        var seen = t != null && now - t.lastSeenMs <= loseMs
+        if (seen) {
+            lastTarget = t
+            if (wantCls < 0) wantCls = t!!.cls
+            if (wantEmb == null && t!!.embedding != null) wantEmb = t.embedding
+            val we = wantEmb; val te = t!!.embedding
+            if (we != null && te != null && phase == Phase.CHASING) {
+                lowSimStreak = if (ReID.similarity(we, te) < ReID.swapBelow) lowSimStreak + 1 else 0
+                if (lowSimStreak >= swapAfter) seen = false    // identity swap: treat as lost, KEEP wantEmb (we know who to look for)
+            }
         }
-        lostSince = 0L
-        val ex = (t.box.cx - 0.5f) * 2f                       // + = target right of centre
-        val yaw = if (kotlin.math.abs(ex) < deadband) 0f else (kYaw * ex)
-        val centred = (1f - kotlin.math.abs(ex)).coerceIn(0f, 1f)   // don't drive toward a target at the edge of view
-        val r = t.rangeM
-        var fwd = 0f
-        if (!r.isNaN()) {
-            val err = r - desiredM().coerceAtLeast(minM)      // + = too far -> forward
-            if (kotlin.math.abs(err) > rangeBand) fwd = (kRange * err).coerceIn(-0.5f, 1.0f) * centred
-            if (r < minM + 0.5f) fwd = minOf(fwd, 0f)         // inside the minimum range: never advance
+        if (seen) {
+            if (phase != Phase.CHASING) { phase = Phase.CHASING; lostSince = 0L; accTurnDeg = 0f; lowSimStreak = 0 }  // same id alive again -> resume
+            val ex = (t!!.box.cx - 0.5f) * 2f                       // + = target right of centre
+            val yaw = if (abs(ex) < deadband) 0f else (kYaw * ex)
+            val centred = (1f - abs(ex)).coerceIn(0f, 1f)   // don't drive toward a target at the edge of view
+            val r = t.rangeM
+            var fwd = 0f
+            if (!r.isNaN()) {
+                val err = r - desiredM().coerceAtLeast(minM)      // + = too far -> forward
+                if (abs(err) > rangeBand) fwd = (kRange * err).coerceIn(-0.5f, 1.0f) * centred
+                if (r < minM + 0.5f) fwd = minOf(fwd, 0f)         // inside the minimum range: never advance
+            }
+            return VelCmd(fwd, 0f, 0f, yaw)
         }
-        return VelCmd(fwd, 0f, 0f, yaw)
+        // ---- searching ----
+        if (phase == Phase.CHASING) {   // just lost (or swapped): remember which side they left on
+            lostSince = now; phaseStartMs = now; phase = Phase.HOLD
+        }
+        if (now - lostSince > searchBudgetMs) { phase = Phase.DONE; gaveUp = true; return VelCmd.ZERO }
+        val rl = reLockCandidate(o)
+        if (rl != null) {
+            reLockId = rl.id; wantEmb = rl.embedding
+            phase = Phase.CHASING; accTurnDeg = 0f; lostSince = 0L; lowSimStreak = 0
+            return VelCmd.ZERO   // the pilot applies the id on this tick; don't move yet
+        }
+        return when (phase) {
+            Phase.HOLD -> {
+                if (now - phaseStartMs >= holdMs) { phase = Phase.EXIT; phaseStartMs = now }
+                VelCmd.ZERO
+            }
+            Phase.EXIT, Phase.SCAN -> {
+                val yaw = sideOf(lastTarget) * searchYawDegS
+                accTurnDeg += abs(yaw) * dt   // keep sweeping until the budget expires
+                if (phase == Phase.EXIT && accTurnDeg >= exitTurnDeg) { phase = Phase.SCAN; phaseStartMs = now }
+                VelCmd(0f, 0f, 0f, yaw)
+            }
+            Phase.DONE -> VelCmd.ZERO
+            Phase.CHASING -> VelCmd.ZERO
+        }
+    }
+
+    /** Which way to sweep: the tracker's exitSide if set, else infer from the last box (vx first, then which half of the image). */
+    private fun sideOf(tk: Track?): Float = when {
+        tk == null -> 1f
+        tk.exitSide != 0f -> tk.exitSide
+        tk.vx > 0.1f -> 1f
+        tk.vx < -0.1f -> -1f
+        tk.box.cx > 0.5f -> 1f
+        tk.box.cx < 0.5f -> -1f
+        else -> 1f
+    }
+
+    /**
+     * Best appearance match among the fresh tracks: right class, big/stable enough, >= matchMin AND >= second-best + 0.04 (two similar
+     * people -> no guess). Not scanned while actively chasing a fingerprinted target (the scan would just re-pick it every tick).
+     */
+    private fun reLockCandidate(o: Observation): Track? {
+        val we = wantEmb ?: return null
+        val wc = if (wantCls >= 0) wantCls else 0
+        var best: Track? = null; var bs = -2f; var second = -2f
+        for (c in o.allTracks) {
+            val e = c.embedding ?: continue
+            if (c.cls != wc || c.box.h < reLockMinH || c.hits < reLockHits) continue
+            val s = ReID.similarity(we, e)
+            if (s > bs) { second = bs; bs = s; best = c } else if (s > second) second = s
+        }
+        return if (best != null && bs >= ReID.matchMin && bs >= second + 0.04f) best else null
     }
 }
 

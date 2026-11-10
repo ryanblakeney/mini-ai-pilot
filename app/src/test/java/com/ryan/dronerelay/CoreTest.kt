@@ -78,7 +78,22 @@ class TrackerTest {
         assertEquals(id, r[0].id)
     }
     @Test fun twoObjectsTwoIds() { val r = Tracker().update(listOf(d(0.2f), d(0.8f)), 0); assertEquals(2, r.map { it.id }.toSet().size) }
-    @Test fun expiresAfterLoss() { val t = Tracker(maxLostMs = 1000); t.update(listOf(d(0.5f)), 0); t.update(emptyList(), 2000); assertTrue(t.tracks.isEmpty()) }
+    @Test fun expiresAfterKeepLost() { val t = Tracker(maxLostMs = 1000, keepLostMs = 1500); t.update(listOf(d(0.5f)), 0); t.update(emptyList(), 1000); assertFalse(t.tracks.isEmpty()); t.update(emptyList(), 2000); assertTrue(t.tracks.isEmpty()) }
+    @Test fun lostTrackSurvives20sAndReacquiresSameId() {
+        val t = Tracker(maxLostMs = 1000)                          // old semantics would have expired it at 1.5 s
+        val id = t.update(listOf(d(0.5f)), 0)[0].id
+        for (s in 1..20) { t.update(emptyList(), s * 1000L); assertEquals("alive at ${s}s", 1, t.tracks.size) }
+        assertEquals(id, t.update(listOf(d(0.5f)), 20_000L)[0].id)  // back at the predicted spot -> SAME id, not a new track
+    }
+    @Test fun exitSideSetWhenTrackLosesItsLastMatch() {
+        val t = Tracker()
+        t.update(listOf(d(0.9f)), 0)                               // leaving on the RIGHT edge
+        t.update(emptyList(), 100)
+        assertEquals(1f, t.tracks[0].exitSide, 1e-6f)
+        assertEquals(100L, t.tracks[0].lostMs)
+        val l = Tracker(); l.update(listOf(d(0.1f)), 0); l.update(emptyList(), 100)
+        assertEquals(-1f, l.tracks[0].exitSide, 1e-6f)
+    }
 }
 
 class FollowTest {
@@ -95,10 +110,10 @@ class FollowTest {
     @Test fun noForwardMotionWithoutRange() { assertEquals(0f, f().step(obs(mid, Float.NaN)).fwd, 1e-6f) }
     @Test fun neverAdvancesInsideMinimumRange() { assertTrue(FollowBehavior({ 1f }).step(obs(mid, 1.8f)).fwd <= 0f) }
     @Test fun hoversWhenLostAndGivesUp() {
-        val b = FollowBehavior({ 5f }, giveUpMs = 3000)
-        assertEquals(VelCmd.ZERO, b.step(obs(mid, 5f, now = 5000, seen = 1000)))
+        val b = FollowBehavior({ 5f }, searchBudgetMs = 3000)      // giveUpMs is superseded by the search budget
+        assertEquals(VelCmd.ZERO, b.step(obs(mid, 5f, now = 5000, seen = 1000)))   // HOLD: the person may walk back
         assertFalse(b.finished)
-        b.step(obs(mid, 5f, now = 9000, seen = 1000)); assertTrue(b.finished)
+        b.step(obs(mid, 5f, now = 9000, seen = 1000)); assertTrue(b.finished)      // 4 s of searching > 3 s budget
     }
 }
 
