@@ -3,7 +3,7 @@ package com.ryan.dronerelay
 import android.os.Handler
 import android.os.Looper
 
-enum class Mode { MANUAL, HOLD, FOLLOW, POLICY }
+enum class Mode { MANUAL, HOLD, FOLLOW, POLICY, SCAN }
 
 /**
  * The supervisor. Perception + a behaviour propose; the safety layer disposes; the link sends. Runs at 20 Hz while engaged.
@@ -18,6 +18,10 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
     @Volatile var followFt = 15f                   // follow distance the owner chose, in feet
     @Volatile var targetId = -1
     @Volatile var targetClassWanted = -1          // follow "the nearest person" etc.
+    @Volatile var fenceM = 40f; private set       // current geofence radius shown by the fence UI (7b)
+    val roster = ScanRoster()                     // 7b "who is here" memory (SCAN mode)
+    @Volatile var rosterEntries: List<ScanRoster.PersonEntry> = emptyList(); private set
+    private val seenKeys = HashSet<Int>()         // roster keys already logged this sweep
     private var everLocked = false                // once a target has been picked/locked this follow session, class auto-pick is OFF (no wrong-person grabs)
     @Volatile var lastReasons: List<String> = emptyList(); private set
     @Volatile var lastCmd = VelCmd.ZERO; private set
@@ -35,7 +39,7 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
     val engaged get() = mode != Mode.MANUAL
 
     /** Runtime geofence change (7b uses this): rebuilds the safety layer with a new max radius. */
-    fun setFenceM(m: Float) { safety = SafetyLayer(SafetyConfig(maxRadiusM = m)) }
+    fun setFenceM(m: Float) { val v = m.coerceIn(5f, 200f); fenceM = v; safety = SafetyLayer(SafetyConfig(maxRadiusM = v)) }
 
     /** A tap-pick counts as a lock: the class auto-pick must never overwrite it. */
     fun noteTargetPicked() { everLocked = true }
@@ -52,7 +56,7 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
         l.enableControl { ok, msg ->
             if (ok) {
                 homeLat = if (t.homeSet) t.homeLat else t.lat; homeLon = if (t.homeSet) t.homeLon else t.lon; homeKnown = t.lat != 0.0
-                safety.reset(); setMode(Mode.HOLD); startLoop(); onLog("ENGAGED (hover under app control). Remote sticks may be ignored until STOP.")
+                safety.reset(); roster.reset(); seenKeys.clear(); rosterEntries = emptyList(); setMode(Mode.HOLD); startLoop(); onLog("ENGAGED (hover under app control). Remote sticks may be ignored until STOP.")
             }
             done(ok, msg)
         }
@@ -89,6 +93,16 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
 
     private fun post() { main.post(onChange) }
 
+    /** 7b: fold this tick's person tracks into the roster; first sighting of a person -> log + recorder event. */
+    private fun updateRoster(headingDeg: Float, now: Long) {
+        val es = roster.update(tracks.filter { it.cls == 0 }, headingDeg, now)
+        for (e in es) if (seenKeys.add(e.key)) {
+            onLog("scan: person ${"%.0f".format(e.bearingDeg)}° ${if (e.rangeM.isNaN()) "?" else "%.1f m".format(e.rangeM)}")
+            recorder?.event("scan", "person ${"%.0f".format(e.bearingDeg)} deg ${if (e.rangeM.isNaN()) "?" else "%.1f".format(e.rangeM)} m")
+        }
+        rosterEntries = es
+    }
+
     private fun startLoop() {
         if (run) return
         run = true
@@ -116,8 +130,9 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
             if (target != null) { targetId = target.id; everLocked = true }
         }
         val ob = obstacle
+        if (mode == Mode.SCAN) updateRoster(heading, now)
         val obs = Observation(t, now, target, ob, n, e, heading, tracks)
-        val beh: Behavior = when (mode) { Mode.FOLLOW -> follow; Mode.POLICY -> policy ?: HoldBehavior; else -> HoldBehavior }
+        val beh: Behavior = when (mode) { Mode.FOLLOW -> follow; Mode.SCAN -> ScanBehavior; Mode.POLICY -> policy ?: HoldBehavior; else -> HoldBehavior }
         var cmd = beh.step(obs)
         val rl = (beh as? FollowBehavior)?.consumeReLock()
         if (rl != null) { targetId = rl; recorder?.event("relock", "track $rl"); onLog("re-locked onto the same person (track $rl)") }

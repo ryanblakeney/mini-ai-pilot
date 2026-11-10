@@ -30,6 +30,16 @@ object HoldBehavior : Behavior {
 }
 
 /**
+ * 7b look-around: hover and turn slowly in place while the [ScanRoster] builds the "who is here" list (wired in [Pilot]).
+ * HARD SAFETY RULE from Ryan: yaw ONLY — this behaviour never proposes translation, in any branch. It never finishes on its own:
+ * Ryan leaves by tapping a person (-> FOLLOW), pressing STOP, or the battery/safety layer ending the flight.
+ */
+object ScanBehavior : Behavior {
+    override val name = "scan"
+    override fun step(o: Observation) = VelCmd(0f, 0f, 0f, 15f)   // 15 deg/s clockwise, no fwd/right/down — ever
+}
+
+/**
  * Follow at a chosen distance (no learning): yaw to keep the target centred in the image, move forward/back to hold the estimated range
  * [desiredM] (from apparent size, see [Range]). Never closer than [minM]; no forward motion without a usable range estimate.
  * LOST-TARGET PLAN (yaw-only, no flight until re-found): hold still for [holdMs] (the person may step back into view), then TURN back

@@ -27,9 +27,14 @@ class Overlay(ctx: Context, private val onPick: (Float, Float) -> Unit) : View(c
     @Volatile var showBoxes = true
     @Volatile var showTrack = true
     @Volatile var goalFt = 15f
+    @Volatile var roster: List<ScanRoster.PersonEntry> = emptyList()   // tiny scan radar (7b): non-empty only in SCAN mode
+    @Volatile var headingDeg = 0f
+    @Volatile var fenceM = 40f
     private val box = Paint().apply { style = Paint.Style.STROKE; strokeWidth = 3f }
     private val txt = Paint().apply { textSize = 28f; color = Color.WHITE; setShadowLayer(4f, 0f, 0f, Color.BLACK) }
     private val big = Paint().apply { textSize = 34f; color = Color.WHITE; isFakeBoldText = true; setShadowLayer(5f, 0f, 0f, Color.BLACK) }
+    private val ring = Paint().apply { style = Paint.Style.STROKE; strokeWidth = 2f; color = Color.argb(150, 255, 255, 255) }
+    private val dot = Paint().apply { color = Color.GREEN }
 
     private fun col(c: Int) = when (c) { 0 -> Color.GREEN; 1 -> Color.CYAN; 2 -> Color.YELLOW; else -> Color.rgb(255, 160, 0) }
 
@@ -49,6 +54,19 @@ class Overlay(ctx: Context, private val onPick: (Float, Float) -> Unit) : View(c
                 c.drawText("FOLLOWING ${Classes.name(t.cls)} #${t.id}  $rng  (goal ${goalFt.toInt()} ft)", b.x1 * w, (b.y2 * h + 36).coerceAtMost(h - 6), big)
             } else {
                 c.drawText("#${t.id}", b.x1 * w + 4, b.y2 * h - 6, txt)
+            }
+        }
+        // tiny scan radar bottom-right: fence-radius circle, one green dot per roster person with a known range (bearing relative to heading)
+        if (roster.isNotEmpty()) {
+            val cx = w - 70f; val cy = h - 70f; val rad = 56f
+            c.drawCircle(cx, cy, rad, ring); c.drawCircle(cx, cy, rad * 0.5f, ring)
+            var n = 0
+            for (e in roster) {
+                if (n >= 10) break; n++
+                if (e.rangeM.isNaN()) continue
+                val rel = Math.toRadians(norm360(e.bearingDeg - headingDeg).toDouble())
+                val rr = (e.rangeM / fenceM).coerceAtMost(1f) * rad
+                c.drawCircle(cx + kotlin.math.sin(rel).toFloat() * rr, cy - kotlin.math.cos(rel).toFloat() * rr, 6f, dot)
             }
         }
     }

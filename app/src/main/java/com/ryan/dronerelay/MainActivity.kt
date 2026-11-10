@@ -36,6 +36,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var boxesBtn: Button
     private lateinit var trackBtn: Button
     private lateinit var distTv: TextView
+    private lateinit var fenceTv: TextView
     private val prefs by lazy { getSharedPreferences("relay", MODE_PRIVATE) }
     private var link: FlightLink? = null
     private var dji: DjiLink? = null
@@ -58,6 +59,7 @@ class MainActivity : AppCompatActivity() {
         recorder = Recorder(applicationContext) { s -> Diag.d("rec", s); runOnUiThread { log(s) } }
         pilot.recorder = recorder
         pilot.followFt = prefs.getFloat("followFt", 15f)
+        pilot.setFenceM(prefs.getFloat("fenceM", 40f))   // stored geofence applied before anything can fly
         pilot.policy = PolicyBehavior(filesDir) { s -> Diag.d("policy", s); runOnUiThread { log(s) } }
         engine = PerceptionEngine(applicationContext, { s -> Diag.d("vision", s); runOnUiThread { log(s) } }) { tracks, dets, ob, stats ->
             pilot.onPerception(tracks, ob)
@@ -67,7 +69,7 @@ class MainActivity : AppCompatActivity() {
         engine.start()
 
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(16, 24, 16, 8); setBackgroundColor(Color.rgb(24, 24, 28)) }
-        statusTv = TextView(this).apply { textSize = 17f; text = "Drone Relay 0.4" ; setTextColor(Color.WHITE) }
+        statusTv = TextView(this).apply { textSize = 17f; text = "Drone Relay 0.6" ; setTextColor(Color.WHITE) }
         telemTv = TextView(this).apply { textSize = 12f; typeface = android.graphics.Typeface.MONOSPACE; setTextColor(Color.LTGRAY) }
         visionTv = TextView(this).apply { textSize = 12f; setTextColor(Color.LTGRAY) }
         root.addView(statusTv); root.addView(telemTv); root.addView(visionTv)
@@ -87,7 +89,7 @@ class MainActivity : AppCompatActivity() {
         avoidBtn = btn("Avoid: off") { pilot.avoid = !pilot.avoid; refreshButtons() }
         recBtn = btn("Record: off") { if (recorder.recording) recorder.stop() else recorder.start(); refreshButtons() }
         root.addView(row(engageBtn, btn("Hold") { needEngaged { pilot.setMode(Mode.HOLD) } }, btn("Policy") { needEngaged { pilot.setMode(Mode.POLICY) } }))
-        root.addView(row(btn("Follow person") { follow(0) }, btn("Follow bike") { follow(1) }, btn("Follow car") { follow(2) }))
+        root.addView(row(btn("Follow person") { follow(0) }, btn("Follow bike") { follow(1) }, btn("Follow car") { follow(2) }, btn("Look around") { needEngaged { pilot.setMode(Mode.SCAN) } }))
         rthBtn = btn("Return home") { rth() }
         root.addView(row(btn("Take off") { confirm("Take off?", "The aircraft will take off and hover. Area clear, props on?") { link?.takeoff { ok, m -> log("takeoff: $m") } } },
             btn("Land") { confirm("Land now?", "The aircraft will descend and land where it is.") { pilot.stop("landing"); link?.land { ok, m -> log("land: $m") } } }, rthBtn))
@@ -96,6 +98,8 @@ class MainActivity : AppCompatActivity() {
         root.addView(row(boxesBtn, trackBtn, avoidBtn, recBtn))
         distTv = TextView(this).apply { textSize = 14f; setTextColor(Color.WHITE); gravity = android.view.Gravity.CENTER }
         root.addView(row(btn("- 5 ft") { setFollowFt(pilot.followFt - 5f) }, distTv, btn("+ 5 ft") { setFollowFt(pilot.followFt + 5f) }, btn("Calibrate range") { calibrateRange() }))
+        fenceTv = TextView(this).apply { textSize = 14f; setTextColor(Color.WHITE); gravity = android.view.Gravity.CENTER }
+        root.addView(row(btn("-5 m") { setFence(pilot.fenceM - 5f) }, fenceTv, btn("+5 m") { setFence(pilot.fenceM + 5f) }))
         val stop = Button(this).apply {
             text = "STOP  (give control back to the remote)"; textSize = 20f; setTextColor(Color.WHITE); setBackgroundColor(Color.rgb(200, 0, 0))
             setOnClickListener { pilot.stop("STOP pressed"); pcLink?.stopAll("STOP pressed") }
@@ -126,6 +130,10 @@ class MainActivity : AppCompatActivity() {
     private fun setFollowFt(ft: Float) {
         pilot.followFt = ft.coerceIn(5f, 50f); overlay.goalFt = pilot.followFt
         prefs.edit().putFloat("followFt", pilot.followFt).apply(); refreshButtons()
+    }
+    private fun setFence(m: Float) {
+        pilot.setFenceM(m.coerceIn(5f, 200f))   // clamp lives in Pilot too; UI stays honest about what is active
+        prefs.edit().putFloat("fenceM", pilot.fenceM).apply(); refreshButtons()
     }
     private fun toggleTrack() {
         overlay.showTrack = !overlay.showTrack; prefs.edit().putBoolean("track", overlay.showTrack).apply()
@@ -158,13 +166,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refreshButtons() = runOnUiThread {
-        if (!::engageBtn.isInitialized || !::rthBtn.isInitialized) return@runOnUiThread
+        if (!::engageBtn.isInitialized || !::rthBtn.isInitialized || !::fenceTv.isInitialized) return@runOnUiThread
         engageBtn.text = if (pilot.engaged) "ENGAGED: ${pilot.mode}" else "ENGAGE (hover)"
         avoidBtn.text = "Avoid: " + if (pilot.avoid) "ON" else "off"
         recBtn.text = "Record: " + if (recorder.recording) "ON" else "off"
         boxesBtn.text = "Boxes: " + if (overlay.showBoxes) "ON" else "off"
         trackBtn.text = "Track: " + if (overlay.showTrack) "ON" else "off"
         distTv.text = "Follow at ${pilot.followFt.toInt()} ft"
+        fenceTv.text = "Fence: ${pilot.fenceM.toInt()} m"
         overlay.postInvalidate()
         rthBtn.text = if (pilot.tele?.goingHome == true) "Cancel return" else "Return home"
     }
@@ -224,7 +233,10 @@ class MainActivity : AppCompatActivity() {
                 lastUi = now
                 runOnUiThread {
                     statusTv.text = "${l.name}: ${l.status}   mode ${pilot.mode}" + (if (pilot.lastReasons.isNotEmpty()) "   [${pilot.lastReasons.joinToString()}]" else "") +
-                        (pcLink?.let { "   PC:${if (it.connected) "1" else "0"}${if (it.engaged) "[ENG]" else ""}" } ?: "")
+                        (pcLink?.let { "   PC:${if (it.connected) "1" else "0"}${if (it.engaged) "[ENG]" else ""}" } ?: "") +
+                        (if (pilot.mode == Mode.SCAN && pilot.rosterEntries.isNotEmpty()) "  here: ${ScanRoster.summary(pilot.rosterEntries)}" else "")
+                    overlay.headingDeg = t.yaw.toFloat(); overlay.fenceM = pilot.fenceM
+                    overlay.roster = if (pilot.mode == Mode.SCAN) pilot.rosterEntries else emptyList()
                     telemTv.text = String.format(Locale.US,
                         "alt %.1f m  v(N,E,D) %.1f %.1f %.1f  yaw %.0f  batt %d%%  gimbal %.0f  sats %d  %s%s\ncmd fwd %.2f right %.2f down %.2f yaw %.0f%s",
                         t.altM, t.velN, t.velE, t.velD, t.yaw, t.batteryPct, t.gimbalPitch, t.sats, if (t.flying) "FLYING" else "on ground", if (t.goingHome) " RTH" else "",
