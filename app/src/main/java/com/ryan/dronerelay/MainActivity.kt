@@ -47,7 +47,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var pilot: Pilot
     private lateinit var engine: PerceptionEngine
     private lateinit var recorder: Recorder
-    private var airSince: Long? = null; private var groundSince = 0L; private var autoRec = false; private val autoRecDone = false
+    private lateinit var autoRecState: AutoRecordState
 
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
@@ -56,6 +56,7 @@ class MainActivity : AppCompatActivity() {
         Range.c = prefs.getFloat("rangeC", Range.c)
         pilot = Pilot({ s -> Diag.d("pilot", s); runOnUiThread { log(s) } }, { refreshButtons() })
         recorder = Recorder(applicationContext) { s -> Diag.d("rec", s); runOnUiThread { log(s) } }
+        autoRecState = AutoRecordState(isRecording = { recorder.recording }, start = { recorder.start() }, stop = { recorder.stop() }, onLog = { s -> runOnUiThread { log(s) } })
         pilot.recorder = recorder
         pilot.followFt = prefs.getFloat("followFt", 15f)
         pilot.policy = PolicyBehavior(filesDir) { s -> Diag.d("policy", s); runOnUiThread { log(s) } }
@@ -66,7 +67,7 @@ class MainActivity : AppCompatActivity() {
         }
         engine.start()
 
-        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(16, 24, 16, 8); setBackgroundColor(Color.rgb(24, 24, 28)) }
+        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(24), dp(16), dp(8)); setBackgroundColor(Color.rgb(24, 24, 28)) }
         statusTv = TextView(this).apply { textSize = 17f; text = "Drone Relay 0.4" ; setTextColor(Color.WHITE) }
         telemTv = TextView(this).apply { textSize = 12f; typeface = android.graphics.Typeface.MONOSPACE; setTextColor(Color.LTGRAY) }
         visionTv = TextView(this).apply { textSize = 12f; setTextColor(Color.LTGRAY) }
@@ -85,7 +86,7 @@ class MainActivity : AppCompatActivity() {
         root.addView(row(btn("Aircraft") { start(false) }, btn("Simulator") { start(true) }, simHost))
         engageBtn = btn("ENGAGE (hover)") { confirmEngage() }
         avoidBtn = btn("Avoid: off") { pilot.avoid = !pilot.avoid; refreshButtons() }
-        recBtn = btn("Record: off") { if (recorder.recording) recorder.stop() else recorder.start(); refreshButtons() }
+        recBtn = btn("Record: off") { if (recorder.recording) { recorder.stop(); autoRecState.manualStopped() } else { recorder.start(); autoRecState.manualStarted() }; refreshButtons() }
         root.addView(row(engageBtn, btn("Hold") { needEngaged { pilot.setMode(Mode.HOLD) } }, btn("Policy") { needEngaged { pilot.setMode(Mode.POLICY) } }))
         root.addView(row(btn("Follow person") { follow(0) }, btn("Follow bike") { follow(1) }, btn("Follow car") { follow(2) }))
         rthBtn = btn("Return home") { rth() }
@@ -100,9 +101,9 @@ class MainActivity : AppCompatActivity() {
             text = "STOP  (give control back to the remote)"; textSize = 20f; setTextColor(Color.WHITE); setBackgroundColor(Color.rgb(200, 0, 0))
             setOnClickListener { pilot.stop("STOP pressed"); pcLink?.stopAll("STOP pressed") }
         }
-        root.addView(stop, LinearLayout.LayoutParams(-1, 220).apply { topMargin = 12; bottomMargin = 8 })
+        root.addView(stop, LinearLayout.LayoutParams(-1, dp(88)).apply { topMargin = dp(12); bottomMargin = dp(8) })
         logTv = TextView(this).apply { textSize = 10f; setTextColor(Color.GRAY) }
-        root.addView(ScrollView(this).apply { addView(logTv) }, LinearLayout.LayoutParams(-1, 600))
+        root.addView(logTv)   // capped at 60 lines; the outer page ScrollView scrolls — no nested ScrollView to steal drags
         setContentView(ScrollView(this).apply { addView(root) })
         server.start()
         pcLink = PcLink({ link }, { s -> Diag.d("pc", s); runOnUiThread { log(s) } }, { pilot.engaged })
@@ -111,6 +112,8 @@ class MainActivity : AppCompatActivity() {
         Diag.d("ui", "MainActivity created")
         refreshButtons()
     }
+
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
     private fun confirm(title: String, msg: String, ok: () -> Unit) {
         AlertDialog.Builder(this).setTitle(title).setMessage(msg).setNegativeButton("Cancel", null).setPositiveButton("Yes") { _, _ -> ok() }.show()
@@ -176,6 +179,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun startInner(sim: Boolean) {
         pilot.stop("switching link")
+        autoRecState.reset()
         pcLink?.stopAll("switching link")
         link?.disconnect()
         pcLink?.notifyLinkGone()
@@ -213,9 +217,7 @@ class MainActivity : AppCompatActivity() {
         }
         l.onTelemetry = { t ->
             pilot.tele = t
-            // Auto-record each flight: start when airborne, stop + upload 4 s after landing.
-            if (t.flying) { airSince = airSince ?: t.tMs; groundSince = 0L; if (!recorder.recording && !autoRecDone) { recorder.start(); autoRec = true } }
-            else if (autoRec && recorder.recording) { if (groundSince == 0L) groundSince = t.tMs else if (t.tMs - groundSince > 4000) { recorder.stop(); autoRec = false } }
+            autoRecState.autoRecord(t)   // auto-record each flight (ownership lives in AutoRecordState)
             recorder.telemetry(t)
             server.publish(t)
             pcLink?.onTelemetry(t)
@@ -243,7 +245,7 @@ class MainActivity : AppCompatActivity() {
         statusTv.text = "${l.name}: starting"
         l.connect()
         statusTv.postDelayed(object : Runnable { override fun run() {
-            if (link === l) { statusTv.text = "${l.name}: ${l.status}   mode ${pilot.mode}"; statusTv.postDelayed(this, 1000) } } }, 1000)
+            if (link === l) { autoRecState.watchdog(); statusTv.text = "${l.name}: ${l.status}   mode ${pilot.mode}"; statusTv.postDelayed(this, 1000) } } }, 1000)
     }
 
     private fun log(s: String) {
@@ -257,6 +259,6 @@ class MainActivity : AppCompatActivity() {
         if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN || keyCode == KeyEvent.KEYCODE_VOLUME_UP) { pilot.stop("volume key"); pcLink?.stopAll("volume key"); return true }
         return super.onKeyDown(keyCode, e)
     }
-    override fun onPause() { super.onPause(); if (pilot.engaged) pilot.stop("app left the screen"); pcLink?.stopAll("app left the screen") }
+    override fun onPause() { super.onPause(); autoRecState.pause(); if (pilot.engaged) pilot.stop("app left the screen"); pcLink?.stopAll("app left the screen") }
     override fun onDestroy() { pilot.stop("app closing"); pcLink?.stop(); recorder.stop(); engine.stop(); super.onDestroy(); link?.disconnect(); server.stop() }
 }
