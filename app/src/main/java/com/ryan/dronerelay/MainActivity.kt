@@ -40,6 +40,7 @@ class MainActivity : AppCompatActivity() {
     private var link: FlightLink? = null
     private var dji: DjiLink? = null
     private val server = TelemetryServer()
+    private var pcLink: PcLink? = null
     private val logLines = ArrayDeque<String>()
     private var lastUi = 0L
     private var lastFrameMs = 0L
@@ -66,7 +67,7 @@ class MainActivity : AppCompatActivity() {
         engine.start()
 
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(16, 24, 16, 8); setBackgroundColor(Color.rgb(24, 24, 28)) }
-        statusTv = TextView(this).apply { textSize = 17f; text = "Drone Relay 0.2" ; setTextColor(Color.WHITE) }
+        statusTv = TextView(this).apply { textSize = 17f; text = "Drone Relay 0.4" ; setTextColor(Color.WHITE) }
         telemTv = TextView(this).apply { textSize = 12f; typeface = android.graphics.Typeface.MONOSPACE; setTextColor(Color.LTGRAY) }
         visionTv = TextView(this).apply { textSize = 12f; setTextColor(Color.LTGRAY) }
         root.addView(statusTv); root.addView(telemTv); root.addView(visionTv)
@@ -97,13 +98,15 @@ class MainActivity : AppCompatActivity() {
         root.addView(row(btn("- 5 ft") { setFollowFt(pilot.followFt - 5f) }, distTv, btn("+ 5 ft") { setFollowFt(pilot.followFt + 5f) }, btn("Calibrate range") { calibrateRange() }))
         val stop = Button(this).apply {
             text = "STOP  (give control back to the remote)"; textSize = 20f; setTextColor(Color.WHITE); setBackgroundColor(Color.rgb(200, 0, 0))
-            setOnClickListener { pilot.stop("STOP pressed") }
+            setOnClickListener { pilot.stop("STOP pressed"); pcLink?.stopAll("STOP pressed") }
         }
         root.addView(stop, LinearLayout.LayoutParams(-1, 220).apply { topMargin = 12; bottomMargin = 8 })
         logTv = TextView(this).apply { textSize = 10f; setTextColor(Color.GRAY) }
         root.addView(ScrollView(this).apply { addView(logTv) }, LinearLayout.LayoutParams(-1, 600))
         setContentView(ScrollView(this).apply { addView(root) })
         server.start()
+        pcLink = PcLink({ link }, { s -> Diag.d("pc", s); runOnUiThread { log(s) } }, { pilot.engaged })
+        pcLink!!.start()
         logTv.text = logLines.joinToString("\n")
         Diag.d("ui", "MainActivity created")
         refreshButtons()
@@ -115,6 +118,7 @@ class MainActivity : AppCompatActivity() {
     private fun needEngaged(f: () -> Unit) { if (!pilot.engaged) log("Engage first") else f() }
     private fun confirmEngage() {
         if (pilot.engaged) return
+        if (pcLink?.engaged == true) { log("PC link has control"); return }
         confirm("Take control?", "The app will hold the aircraft in a hover. The remote's sticks may stop working until you press STOP. Ready to press STOP at any time?") {
             pilot.engage { ok, m -> runOnUiThread { log(if (ok) "engaged" else "engage failed: $m"); refreshButtons() } }
         }
@@ -172,7 +176,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun startInner(sim: Boolean) {
         pilot.stop("switching link")
+        pcLink?.stopAll("switching link")
         link?.disconnect()
+        pcLink?.notifyLinkGone()
         val l: FlightLink = if (sim) {
             tex.visibility = View.GONE; simImg.visibility = View.VISIBLE
             SimLink(simHost.text.toString().trim().ifEmpty { "192.168.0.2" })
@@ -201,7 +207,9 @@ class MainActivity : AppCompatActivity() {
         l.onLog = { s -> Diag.d("link", s); runOnUiThread { log(s) } }
         l.onSticks = { lx, ly, rx, ry ->
             recorder.sticks(lx, ly, rx, ry)
-            if (pilot.engaged && maxOf(Math.abs(lx), Math.abs(ly), Math.abs(rx), Math.abs(ry)) > 0.25f) pilot.stop("remote stick moved")
+            if ((pilot.engaged || pcLink?.engaged == true) && maxOf(Math.abs(lx), Math.abs(ly), Math.abs(rx), Math.abs(ry)) > 0.25f) {
+                pilot.stop("remote stick moved"); pcLink?.stopAll("remote stick moved")
+            }
         }
         l.onTelemetry = { t ->
             pilot.tele = t
@@ -210,11 +218,13 @@ class MainActivity : AppCompatActivity() {
             else if (autoRec && recorder.recording) { if (groundSince == 0L) groundSince = t.tMs else if (t.tMs - groundSince > 4000) { recorder.stop(); autoRec = false } }
             recorder.telemetry(t)
             server.publish(t)
+            pcLink?.onTelemetry(t)
             val now = System.currentTimeMillis()
             if (now - lastUi > 200) {
                 lastUi = now
                 runOnUiThread {
-                    statusTv.text = "${l.name}: ${l.status}   mode ${pilot.mode}" + (if (pilot.lastReasons.isNotEmpty()) "   [${pilot.lastReasons.joinToString()}]" else "")
+                    statusTv.text = "${l.name}: ${l.status}   mode ${pilot.mode}" + (if (pilot.lastReasons.isNotEmpty()) "   [${pilot.lastReasons.joinToString()}]" else "") +
+                        (pcLink?.let { "   PC:${if (it.connected) "1" else "0"}${if (it.engaged) "[ENG]" else ""}" } ?: "")
                     telemTv.text = String.format(Locale.US,
                         "alt %.1f m  v(N,E,D) %.1f %.1f %.1f  yaw %.0f  batt %d%%  gimbal %.0f  sats %d  %s%s\ncmd fwd %.2f right %.2f down %.2f yaw %.0f%s",
                         t.altM, t.velN, t.velE, t.velD, t.yaw, t.batteryPct, t.gimbalPitch, t.sats, if (t.flying) "FLYING" else "on ground", if (t.goingHome) " RTH" else "",
@@ -244,9 +254,9 @@ class MainActivity : AppCompatActivity() {
 
     // Either volume key is a hardware STOP.
     override fun onKeyDown(keyCode: Int, e: KeyEvent?): Boolean {
-        if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN || keyCode == KeyEvent.KEYCODE_VOLUME_UP) { pilot.stop("volume key"); return true }
+        if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN || keyCode == KeyEvent.KEYCODE_VOLUME_UP) { pilot.stop("volume key"); pcLink?.stopAll("volume key"); return true }
         return super.onKeyDown(keyCode, e)
     }
-    override fun onPause() { super.onPause(); if (pilot.engaged) pilot.stop("app left the screen") }
-    override fun onDestroy() { pilot.stop("app closing"); recorder.stop(); engine.stop(); super.onDestroy(); link?.disconnect(); server.stop() }
+    override fun onPause() { super.onPause(); if (pilot.engaged) pilot.stop("app left the screen"); pcLink?.stopAll("app left the screen") }
+    override fun onDestroy() { pilot.stop("app closing"); pcLink?.stop(); recorder.stop(); engine.stop(); super.onDestroy(); link?.disconnect(); server.stop() }
 }

@@ -23,6 +23,7 @@ class SimLink(private val host: String, private val port: Int = 9930) : FlightLi
     override var onLog: ((String) -> Unit)? = null
     override var onSticks: ((Float, Float, Float, Float) -> Unit)? = null
     @Volatile private var controlOn = false
+    @Volatile private var lastYaw = 0f   // latest telemetry heading, for NED->body conversion of PC commands
     @Volatile private var sock: Socket? = null
     @Volatile private var out: DataOutputStream? = null
     @Volatile private var run = false
@@ -60,6 +61,7 @@ class SimLink(private val host: String, private val port: Int = 9930) : FlightLi
 
     private fun parseTelemetry(js: String) {
         val j = JSONObject(js)
+        lastYaw = j.optDouble("yaw", 0.0).toFloat()
         onTelemetry?.invoke(Telemetry(
             j.optLong("t", System.currentTimeMillis()), "sim",
             j.optDouble("pitch"), j.optDouble("roll"), j.optDouble("yaw"),
@@ -76,6 +78,11 @@ class SimLink(private val host: String, private val port: Int = 9930) : FlightLi
     override fun enableControl(done: (Boolean, String) -> Unit) { control("enable") { ok, m -> controlOn = ok; done(ok, m) } }
     override fun disableControl() { controlOn = false; send('V', "{\"fwd\":0,\"right\":0,\"down\":0,\"yaw\":0}"); control("disable") { _, _ -> } }
     override fun sendVel(cmd: VelCmd): Boolean = controlOn && send('V', "{\"fwd\":${cmd.fwd},\"right\":${cmd.right},\"down\":${cmd.down},\"yaw\":${cmd.yawRate}}")
+    /** PC link path: the sim world is NED, the bridge message is body-frame, so rotate by the current heading. */
+    override fun sendGroundVel(vn: Float, ve: Float, vd: Float, yawRate: Float): Boolean {
+        val (f, r, d) = Geo.nedToBody(vn, ve, vd, lastYaw)
+        return sendVel(VelCmd(f, r, d, yawRate))
+    }
     override fun takeoff(done: (Boolean, String) -> Unit) = control("takeoff", done)
     override fun land(done: (Boolean, String) -> Unit) = control("land", done)
     override fun goHome(done: (Boolean, String) -> Unit) = control("home", done)

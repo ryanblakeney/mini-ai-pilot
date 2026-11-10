@@ -14,6 +14,7 @@ data class Telemetry(
     val flying: Boolean, val sats: Int,
     val homeLat: Double = 0.0, val homeLon: Double = 0.0, val homeSet: Boolean = false,
     val goingHome: Boolean = false, val flightMode: String = "", val motorsOn: Boolean = false,
+    val visionPos: Boolean = false,
 )
 
 /**
@@ -45,6 +46,16 @@ interface FlightLink {
     fun disableControl()
     /** Send one velocity command. Returns false if this link is not in control. */
     fun sendVel(cmd: VelCmd): Boolean
+    /**
+     * Take command using GROUND-frame velocity semantics for the PC link (roll=north, pitch=east on the real FC).
+     * Default: same as [enableControl] (links without a ground frame behave identically).
+     */
+    fun enableControlGround(done: (Boolean, String) -> Unit) = enableControl(done)
+    /**
+     * Send one world NORTH/EAST/DOWN velocity (m/s, down positive, yaw deg/s clockwise) as the PC link commands it.
+     * Default: not supported -> false (the PC link then releases control rather than flying blind).
+     */
+    fun sendGroundVel(vn: Float, ve: Float, vd: Float, yawRate: Float): Boolean = false
     fun takeoff(done: (Boolean, String) -> Unit)
     fun land(done: (Boolean, String) -> Unit)
     fun goHome(done: (Boolean, String) -> Unit)

@@ -42,6 +42,7 @@ class DjiLink(private val ctx: Context) : FlightLink {
     @Volatile private var homeLat = 0.0; @Volatile private var homeLon = 0.0; @Volatile private var homeSet = false
     @Volatile private var goingHome = false; @Volatile private var fmode = ""; @Volatile private var motors = false
     private var controlOn = false
+    @Volatile private var groundMode = false   // which roll/pitch coordinate system the virtual stick is currently set to
 
     private val main = Handler(Looper.getMainLooper())
     private var codec: DJICodecManager? = null
@@ -125,6 +126,7 @@ class DjiLink(private val ctx: Context) : FlightLink {
     }
 
     private fun emit() {
+        // TODO(vision_pos): surface DJI vision-positioning availability on Telemetry.visionPos once a reliable 4.18 state source is chosen; stays false for now.
         onTelemetry?.invoke(Telemetry(System.currentTimeMillis(), "dji", pitch, roll, yaw, lat, lon, alt, vn, ve, vd, batt, gimbal, flying, sats,
             homeLat, homeLon, homeSet, goingHome, fmode, motors))
     }
@@ -147,14 +149,31 @@ class DjiLink(private val ctx: Context) : FlightLink {
                     f.yawControlMode = YawControlMode.ANGULAR_VELOCITY
                     f.verticalControlMode = VerticalControlMode.VELOCITY
                     f.rollPitchCoordinateSystem = FlightCoordinateSystem.BODY
-                    controlOn = true; log("virtual stick ON (velocity, body frame, yaw rate)"); done(true, "ok")
+                    controlOn = true; groundMode = false; log("virtual stick ON (velocity, body frame, yaw rate)"); done(true, "ok")
+                } catch (t: Throwable) { log("virtual stick mode setup failed: ${t.message}"); done(false, t.message ?: "mode setup failed") }
+            }
+        })
+    }
+
+    /** Virtual stick ON in the GROUND frame: per DJI's Flight Controller guide (Ground | Velocity) positive Roll = NORTH, positive Pitch = EAST. Used by the PC link. */
+    override fun enableControlGround(done: (Boolean, String) -> Unit) {
+        val f = fc() ?: return done(false, "no flight controller")
+        f.setVirtualStickModeEnabled(true, object : CommonCallbacks.CompletionCallback<DJIError> {
+            override fun onResult(e: DJIError?) {
+                if (e != null) { log("virtual stick enable failed: ${e.description}"); done(false, e.description); return }
+                try {
+                    f.rollPitchControlMode = RollPitchControlMode.VELOCITY
+                    f.yawControlMode = YawControlMode.ANGULAR_VELOCITY
+                    f.verticalControlMode = VerticalControlMode.VELOCITY
+                    f.rollPitchCoordinateSystem = FlightCoordinateSystem.GROUND
+                    controlOn = true; groundMode = true; log("virtual stick ON (velocity, GROUND frame: roll=north, pitch=east)"); done(true, "ok")
                 } catch (t: Throwable) { log("virtual stick mode setup failed: ${t.message}"); done(false, t.message ?: "mode setup failed") }
             }
         })
     }
 
     override fun disableControl() {
-        controlOn = false
+        controlOn = false; groundMode = false
         val f = fc() ?: return
         // send a zero command first so the aircraft is not left holding a stale velocity, then release
         try { f.sendVirtualStickFlightControlData(FlightControlData(0f, 0f, 0f, 0f), null) } catch (_: Throwable) {}
@@ -164,8 +183,19 @@ class DjiLink(private val ctx: Context) : FlightLink {
     override fun sendVel(cmd: VelCmd): Boolean {
         if (!controlOn) return false
         val f = fc() ?: return false
-        // DJI body frame: pitch = forward velocity, roll = right velocity, throttle = UP velocity (positive up), yaw = clockwise deg/s
+        if (groundMode) { try { f.rollPitchCoordinateSystem = FlightCoordinateSystem.BODY; groundMode = false } catch (_: Throwable) { return false } }
+        // DJI BODY + VELOCITY (guide table): the roll field is the forward (X) axis and the pitch field is the right (Y) axis;
+        // throttle positive = UP (our cmd.down is DOWN-positive, hence -down); yaw positive = clockwise deg/s. Code below matches.
         f.sendVirtualStickFlightControlData(FlightControlData(cmd.fwd, cmd.right, cmd.yawRate, -cmd.down), null)
+        return true
+    }
+
+    override fun sendGroundVel(vn: Float, ve: Float, vd: Float, yawRate: Float): Boolean {
+        if (!controlOn) return false
+        val f = fc() ?: return false
+        if (!groundMode) { try { f.rollPitchCoordinateSystem = FlightCoordinateSystem.GROUND; groundMode = true } catch (_: Throwable) { return false } }
+        // GROUND + VELOCITY (guide table): roll+ = north, pitch+ = east; throttle positive = UP so throttle = -vd (vd is down-positive).
+        f.sendVirtualStickFlightControlData(FlightControlData(vn, ve, yawRate, -vd), null)
         return true
     }
 
