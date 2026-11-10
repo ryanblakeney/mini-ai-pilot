@@ -2,6 +2,7 @@ package com.ryan.dronerelay
 
 import android.Manifest
 import android.app.AlertDialog
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.SurfaceTexture
 import android.os.Bundle
@@ -67,7 +68,7 @@ class MainActivity : AppCompatActivity() {
         engine.start()
 
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(16, 24, 16, 8); setBackgroundColor(Color.rgb(24, 24, 28)) }
-        statusTv = TextView(this).apply { textSize = 17f; text = "Drone Relay 0.4" ; setTextColor(Color.WHITE) }
+        statusTv = TextView(this).apply { textSize = 17f; text = "Drone Relay ${BuildConfig.VERSION_NAME}"; setTextColor(Color.WHITE) }
         telemTv = TextView(this).apply { textSize = 12f; typeface = android.graphics.Typeface.MONOSPACE; setTextColor(Color.LTGRAY) }
         visionTv = TextView(this).apply { textSize = 12f; setTextColor(Color.LTGRAY) }
         root.addView(statusTv); root.addView(telemTv); root.addView(visionTv)
@@ -186,14 +187,15 @@ class MainActivity : AppCompatActivity() {
             tex.visibility = View.VISIBLE; simImg.visibility = View.GONE
             DjiLink(applicationContext).also { d ->
                 dji = d
-                d.onYuv = { fmt, buf, w, h ->
+                d.onYuv = yuv@{ fmt, buf, w, h ->
+                    if (isFinishing || isDestroyed) return@yuv
                     val now = System.currentTimeMillis()
-                    if (now - lastFrameMs >= 90) { lastFrameMs = now; YuvConverter.toRgb(fmt, buf, w, h, 640, 360) { s -> Diag.d("vision", s) }?.let { f ->
-                        engine.submit(f)
-                        // With the SDK's YUV callback on, its own surface stops drawing, so show our converted frame as the preview.
-                        val bmp = android.graphics.Bitmap.createBitmap(f.argb, f.w, f.h, android.graphics.Bitmap.Config.ARGB_8888)
-                        runOnUiThread { simImg.visibility = View.VISIBLE; simImg.setImageBitmap(bmp) }
-                    } }
+                    if (now - lastFrameMs < 90) return@yuv
+                    lastFrameMs = now
+                    val f = YuvConverter.toRgb(fmt, buf, w, h, 640, 360) { s -> Diag.d("vision", s) } ?: return@yuv
+                    engine.submit(f)
+                    // With the SDK's YUV callback on, its own surface stops drawing, so show our converted frame as the preview.
+                    showPreview(f)
                 }
                 if (tex.isAvailable) d.setPreviewSurface(tex.surfaceTexture!!, tex.width, tex.height)
                 tex.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
@@ -234,7 +236,8 @@ class MainActivity : AppCompatActivity() {
                 refreshButtons()
             }
         }
-        l.onFrame = { bmp ->
+        l.onFrame = frame@{ bmp ->
+            if (isFinishing || isDestroyed) return@frame
             runOnUiThread { simImg.setImageBitmap(bmp) }
             val now = System.currentTimeMillis()
             if (now - lastFrameMs >= 90) { lastFrameMs = now; engine.submit(YuvConverter.fromBitmap(bmp, 640, 360)) }
@@ -244,6 +247,12 @@ class MainActivity : AppCompatActivity() {
         l.connect()
         statusTv.postDelayed(object : Runnable { override fun run() {
             if (link === l) { statusTv.text = "${l.name}: ${l.status}   mode ${pilot.mode}"; statusTv.postDelayed(this, 1000) } } }, 1000)
+    }
+
+    /** Draw one converted camera frame as the preview. */
+    private fun showPreview(f: RgbFrame) {
+        val bmp = Bitmap.createBitmap(f.argb, f.w, f.h, Bitmap.Config.ARGB_8888)
+        runOnUiThread { simImg.visibility = View.VISIBLE; simImg.setImageBitmap(bmp) }
     }
 
     private fun log(s: String) {
