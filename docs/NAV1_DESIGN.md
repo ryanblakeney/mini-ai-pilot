@@ -106,3 +106,32 @@ button is disabled until every item is green and the checkbox is ticked.
   Robolectric screenshots both fold sizes, this doc updated with what shipped.
 
 Look-and-feel and any flight remain gated on Ryan's judgement.
+
+## What shipped (0.8.0)
+
+- **MapActions** (the map page's whole button surface): `video, stop, log, planChanged, check,
+  activate, pauseToggle, skip`.
+- **MapPage API**: `setPlan / setActiveLeg / setGeofenceM / setStatus / setRunning /
+  showWpEditor / enterHoldToFly / exitHoldToFly / onTelemetry / resumeMap / pauseMap`
+  (plus `setPausedUi` so the Pause/Resume label always mirrors the pilot's true state).
+- **Pilot additions**: `startRoute`, `routePause / routeResume / routeSkip`,
+  `routeIndex / routePaused / routeDwelling`, `Mode.ROUTE`. Route completion: last waypoint
+  `LANDING` → the behaviour reports finished-land and the pilot commands link `land()`;
+  anything else finishes into `Mode.HOLD`. **STOP behaviour unchanged** — it still wins from
+  every page and every mode.
+- **Prefs keys added**: `navMaxDistM` (line-of-sight gate, default 100 m, clamped 10..200) and
+  `navBattMin` (activation battery floor, default 40 %). The in-flight RTH at 25 % still wins.
+- **`RouteLimits` constants** are the single source of truth (heights, speeds, hover,
+  max waypoints, `MIN_SATS`, `BATTERY_ACTIVATE_MIN`, `MAX_DIST_DEFAULT_M`).
+- **Offline MBTiles (this step)**: "Save area" downloads the visible bbox at the current integer
+  zoom (hard cap 900 tiles — over-cap areas become a deterministic strided subset and the log
+  says how many were skipped) into `filesDir/offline.mbtiles`, 120 ms per tile with the policy
+  User-Agent, progress every 50. "Offline: on/off" swaps the tile provider (MBTiles archive ⇄
+  the online provider kept from init) and toggles `setUseDataConnection`; any swap failure logs
+  and stays online. osmdroid 6.1.18 note: the library has **no** `MBTilesFileProvider` tile
+  source (sample-app class); we use the supported `MBTilesFileArchive` on the provider's archive
+  chain, which queries plain XYZ `tile_row` (no TMS flip) and ignores metadata.
+- **Honesty, unchanged**: arrival tolerance is `REACH_M = 2.5` m — waypoints are metres-accurate
+  at best; and the sim rehearsal gate stands exactly as written above: sim → props-off ground
+  test → 2-waypoint low-height outdoor route with Ryan at the sticks, each stage needing
+  Ryan's explicit OK.

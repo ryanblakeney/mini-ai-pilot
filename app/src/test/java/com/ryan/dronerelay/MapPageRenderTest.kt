@@ -127,6 +127,11 @@ class MapPageRenderTest {
         // live length/time label is populated from the plan
         assertTrue("stats label live", mp.statsTv.text.toString().contains(" m ~ "))
 
+        // ---------- NAV1 D: offline controls (top bar) — >=48dp, never colliding with STOP ----------
+        for (v in listOf(mp.saveAreaBtn, mp.offlineBtn)) assertOnScreen(v, w, hgt, "offline control")
+        assertFalse("save-area button does not touch STOP", Rect.intersects(stop, rectOf(mp.saveAreaBtn)))
+        assertFalse("offline toggle does not touch STOP", Rect.intersects(stop, rectOf(mp.offlineBtn)))
+
         // ---------- per-waypoint editor strip (as opened by long-press) ----------
         mp.showWpEditor(1)
         relayout(mp, w, hgt)
