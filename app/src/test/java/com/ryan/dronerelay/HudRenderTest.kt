@@ -13,6 +13,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 import java.io.File
 import java.io.FileOutputStream
 
@@ -21,8 +22,11 @@ import java.io.FileOutputStream
  * cover screen ~954x415dp and inner screen ~1020x394dp. Asserts every control is on screen, >=48dp,
  * and that STOP never collides with the button columns, telemetry strip, top bar or the open panel.
  * Renders real screenshots (View.draw -> Canvas -> Bitmap -> PNG) into docs/screenshots/.
+ * NATIVE graphics mode is REQUIRED for the screenshots: in Robolectric's default LEGACY mode view
+ * drawing is a no-op stub, so the PNGs would be empty.
  */
 @RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk = [34], application = Application::class, qualifiers = "land")
 class HudRenderTest {
     private fun stubActions() = HudActions(
@@ -32,8 +36,16 @@ class HudRenderTest {
     )
 
     private fun rectOf(v: View): Rect {
-        val p = IntArray(2); v.getLocationOnScreen(p)
-        return Rect(p[0], p[1], p[0] + v.width, p[1] + v.height)
+        // Robolectric's getLocationOnScreen ignores the (detached) parent chain, so accumulate
+        // left/top (+ translation) up to the HUD root. Same rect the on-screen view would report.
+        var x = 0; var y = 0
+        var cur: View? = v
+        while (cur != null) {
+            x += cur.left + cur.translationX.toInt()
+            y += cur.top + cur.translationY.toInt()
+            cur = cur.parent as? View
+        }
+        return Rect(x, y, x + v.width, y + v.height)
     }
 
     private fun build(ctx: Context, w: Int, h: Int): FlyHud {
@@ -71,7 +83,9 @@ class HudRenderTest {
         fakeState(hud)
         if (popupOpen) hud.toggleFollowPopup()
         if (panelOpen) hud.openPanel(animate = false)
-        hud.requestLayout(); hud.layout(0, 0, w, hgt)
+        // re-measure: the popup/panel were GONE during build(), so they need a fresh measure to get real sizes
+        hud.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(hgt, View.MeasureSpec.EXACTLY))
+        hud.layout(0, 0, w, hgt)
 
         val core = listOf(hud.engageBtn, hud.takeoffBtn, hud.landBtn, hud.rthBtn, hud.recBtn, hud.trackBtn, hud.followBtn, hud.scanBtn, hud.gearBtn, hud.stopBtn)
         for (v in core) {
