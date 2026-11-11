@@ -43,6 +43,11 @@ class MainActivity : AppCompatActivity() {
     private lateinit var distTv: TextView
     private lateinit var fenceTv: TextView
     private var hud: FlyHud? = null
+    private var mapPage: MapPage? = null
+    private var showingMap = false
+    private var lastMapMs = 0L
+    /** Route the user is editing/flies (NAV1 C wires it). Kept here so the map page can draw it. */
+    var navPlan: RoutePlan? = null
     private val useFlyLayout get() = prefs.getString("layout", "fly") != "legacy"
     private val prefs by lazy { getSharedPreferences("relay", MODE_PRIVATE) }
     private var link: FlightLink? = null
@@ -112,6 +117,7 @@ class MainActivity : AppCompatActivity() {
             fenceMinus = { setFence(pilot.fenceM - 5f) },
             fencePlus = { setFence(pilot.fenceM + 5f) },
             connect = { sim -> start(sim) },
+            map = { showMap() },
             legacyLayout = { prefs.edit().putString("layout", "legacy").apply(); recreate() }
         ))
         h.setVideo(video)
@@ -124,13 +130,40 @@ class MainActivity : AppCompatActivity() {
         simHost = h.simHost
         engageBtn = h.engageBtn; rthBtn = h.rthBtn; recBtn = h.recBtn; trackBtn = h.trackBtn
         avoidBtn = h.panelAvoidBtn; boxesBtn = h.panelBoxesBtn; distTv = h.panelDistTv; fenceTv = h.panelFenceTv
-        setContentView(h)
+        // NAV1 §1: root stacks [FlyHud, MapPage]. No setContentView swap — video surface and links stay alive under the map.
+        val mp = MapPage(this, MapActions(
+            video = { showHud() },
+            stop = { pilot.stop("STOP pressed"); pcLink?.stopAll("STOP pressed") }
+        ))
+        mp.visibility = View.GONE
+        mapPage = mp
+        val root = FrameLayout(this)
+        root.addView(h, FrameLayout.LayoutParams(-1, -1))
+        root.addView(mp, FrameLayout.LayoutParams(-1, -1))
+        setContentView(root)
         // immersive: hide system bars, transient on swipe
         WindowCompat.setDecorFitsSystemWindows(window, false)
         WindowInsetsControllerCompat(window, window.decorView).apply {
             systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
             hide(WindowInsetsCompat.Type.systemBars())
         }
+    }
+
+    // ---------------------------------------------------------------- page switching (NAV1 §1)
+    private fun showMap() {
+        val mp = mapPage ?: return
+        mp.setStatus(statusTv.text.toString())
+        mp.setPlan(navPlan)
+        mp.setGeofenceM(pilot.fenceM)
+        mp.visibility = View.VISIBLE
+        mp.bringToFront()
+        showingMap = true
+    }
+
+    private fun showHud() {
+        mapPage?.visibility = View.GONE
+        hud?.bringToFront()
+        showingMap = false
     }
 
     /** Bottom-left strip: H, D (haversine to home), H.S., V.S. (DJI convention: +up = -velD). */
@@ -145,6 +178,7 @@ class MainActivity : AppCompatActivity() {
         h.telemTv.text = String.format(Locale.US, "H %.1fm  D %-7s H.S. %.1fm/s  V.S. %+.1fm/s", t.altM, d, hs, -t.velD)
         h.diagTv.text = "PC: " + (pcLink?.let { if (it.connected) "connected" + (if (it.engaged) " [ENG]" else "") else "down" } ?: "off") +
             "   link: " + (link?.name ?: "none") + "   " + h.verTv.text
+        if (showingMap) mapPage?.setStatus(statusTv.text.toString())
     }
 
     private fun homeDistM(t: Telemetry): Double {
@@ -321,6 +355,8 @@ class MainActivity : AppCompatActivity() {
             server.publish(t)
             pcLink?.onTelemetry(t)
             val now = System.currentTimeMillis()
+            // The map page accrues its trail at ~5 Hz regardless of which page is showing (its own guard, outside the 200 ms UI throttle).
+            if (now - lastMapMs >= 200) { lastMapMs = now; runOnUiThread { mapPage?.onTelemetry(t) } }
             if (now - lastUi > 200) {
                 lastUi = now
                 runOnUiThread {
@@ -362,6 +398,7 @@ class MainActivity : AppCompatActivity() {
         if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN || keyCode == KeyEvent.KEYCODE_VOLUME_UP) { pilot.stop("volume key"); pcLink?.stopAll("volume key"); return true }
         return super.onKeyDown(keyCode, e)
     }
-    override fun onPause() { super.onPause(); if (pilot.engaged) pilot.stop("app left the screen"); pcLink?.stopAll("app left the screen") }
+    override fun onPause() { super.onPause(); mapPage?.pauseMap(); if (pilot.engaged) pilot.stop("app left the screen"); pcLink?.stopAll("app left the screen") }
+    override fun onResume() { super.onResume(); mapPage?.resumeMap() }
     override fun onDestroy() { pilot.stop("app closing"); pcLink?.stop(); recorder.stop(); engine.stop(); super.onDestroy(); link?.disconnect(); server.stop() }
 }

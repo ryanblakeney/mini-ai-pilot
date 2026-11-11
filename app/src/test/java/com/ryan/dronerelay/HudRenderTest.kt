@@ -32,7 +32,7 @@ class HudRenderTest {
     private fun stubActions() = HudActions(
         engage = {}, takeoff = {}, land = {}, rth = {}, stop = {}, record = {}, track = {},
         follow = {}, scan = {}, mode = {}, avoid = {}, boxes = {}, followMinus = {}, followPlus = {},
-        calibrate = {}, fenceMinus = {}, fencePlus = {}, connect = {}, legacyLayout = {}
+        calibrate = {}, fenceMinus = {}, fencePlus = {}, connect = {}, map = {}, legacyLayout = {}
     )
 
     private fun rectOf(v: View): Rect {
@@ -113,4 +113,13 @@ class HudRenderTest {
     @Test fun innerScreen() = assertLayout(1020, 394, "hud_inner.png", panelOpen = false, popupOpen = false)
     @Test fun coverScreenPanelOpen() = assertLayout(954, 415, "hud_cover_panel.png", panelOpen = true, popupOpen = false)
     @Test fun innerScreenFollowPopup() = assertLayout(1020, 394, "hud_inner_follow.png", panelOpen = false, popupOpen = true)
+
+    @Test fun mapButtonOnScreenNotColliding() {
+        val hud = build(RuntimeEnvironment.getApplication(), 954, 415)
+        val m = rectOf(hud.mapBtn)
+        assertTrue("map button on screen", m.left >= 0 && m.top >= 0 && m.right <= 954 && m.bottom <= 415)
+        assertTrue("map button >=48dp (${m.width()}x${m.height()})", m.width() >= 48 && m.height() >= 48)
+        assertFalse("map button does not collide with gear", Rect.intersects(m, rectOf(hud.gearBtn)))
+        assertFalse("map button does not collide with STOP", Rect.intersects(m, rectOf(hud.stopBtn)))
+    }
 }

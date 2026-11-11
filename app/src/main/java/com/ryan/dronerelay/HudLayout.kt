@@ -28,6 +28,7 @@ class HudActions(
     val fenceMinus: () -> Unit,
     val fencePlus: () -> Unit,
     val connect: (Boolean) -> Unit,
+    val map: () -> Unit,
     val legacyLayout: () -> Unit,
 )
 
@@ -66,6 +67,7 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
     val followBtn: Button
     val scanBtn: Button
     val gearBtn: Button
+    val mapBtn: Button
     // --- follow pop-out ---
     val followPopup: LinearLayout
     // --- always-visible STOP ---
@@ -125,8 +127,9 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
         verTv = strip("v", 8f).apply { setTextColor(Color.argb(200, 220, 220, 220)) }
         verTv.text = "v" + (runCatching { ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName }.getOrNull() ?: "")
         gearBtn = round("⚙", 48) { openPanel() }
+        mapBtn = round("Map", 48) { actions.map() }
         topBar.addView(statusTv); topBar.addView(batteryTv); topBar.addView(satsTv); topBar.addView(signalTv)
-        topBar.addView(recDotTv); topBar.addView(verTv); topBar.addView(gearBtn)
+        topBar.addView(recDotTv); topBar.addView(verTv); topBar.addView(mapBtn); topBar.addView(gearBtn)
         addView(topBar)
 
         // ---------- telemetry strip (bottom-left) ----------
