@@ -142,4 +142,13 @@ class SearchFollowTest {
         assertNull(b.consumeReLock())
         assertEquals(FollowBehavior.Phase.EXIT, b.phase)              // still searching (hold expired)
     }
+    @Test fun retargetResetDropsOldIdentity() {
+        val b = FollowBehavior({ 5f }, holdMs = 100, swapAfter = 2)
+        b.step(obs(track(1, cx = 0.5f, emb = look(3)), 1000))          // locked onto person A (wantEmb = look(3))
+        b.resetIdentity()                                              // tap-retarget onto a different person
+        assertNull(b.consumeReLock())                                  // no re-lock of A pending
+        val fresh = track(2, cx = 0.5f, emb = look(9))                 // person B, dissimilar look
+        repeat(5) { i -> b.step(obs(fresh, 2000L + i * 100)) }         // without the reset the old wantEmb would read B as a wrong person and drop to search
+        assertEquals(FollowBehavior.Phase.CHASING, b.phase)            // with the reset B is adopted as the new identity
+    }
 }

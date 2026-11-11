@@ -11,7 +11,7 @@ enum class Mode { MANUAL, HOLD, FOLLOW, POLICY, SCAN }
  */
 class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Unit) {
     var link: FlightLink? = null
-    var safety = SafetyLayer(); private set   // var: setFenceM can re-shape the geofence at runtime
+    @Volatile var safety = SafetyLayer(); private set   // var: setFenceM can re-shape the geofence at runtime
     var policy: PolicyBehavior? = null
     @Volatile var mode = Mode.MANUAL; private set
     @Volatile var avoid = false
@@ -22,7 +22,7 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
     val roster = ScanRoster()                     // 7b "who is here" memory (SCAN mode)
     @Volatile var rosterEntries: List<ScanRoster.PersonEntry> = emptyList(); private set
     private val seenKeys = HashSet<Int>()         // roster keys already logged this sweep
-    private var everLocked = false                // once a target has been picked/locked this follow session, class auto-pick is OFF (no wrong-person grabs)
+    @Volatile private var everLocked = false                // once a target has been picked/locked this follow session, class auto-pick is OFF (no wrong-person grabs)
     @Volatile var lastReasons: List<String> = emptyList(); private set
     @Volatile var lastCmd = VelCmd.ZERO; private set
     @Volatile var lastProposed = VelCmd.ZERO; private set
@@ -42,10 +42,10 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
     fun setFenceM(m: Float) { val v = m.coerceIn(5f, 200f); fenceM = v; safety = SafetyLayer(SafetyConfig(maxRadiusM = v)) }
 
     /** A tap-pick counts as a lock: the class auto-pick must never overwrite it. */
-    fun noteTargetPicked() { everLocked = true }
+    fun noteTargetPicked() { everLocked = true; follow.resetIdentity() }
 
     /** 'Follow <class>' pressed: allow the nearest match to pick once, then lock it in. */
-    fun resetFollowTargetSelection() { targetId = -1; everLocked = false }
+    fun resetFollowTargetSelection() { targetId = -1; everLocked = false; follow.resetIdentity() }
 
     fun onPerception(t: List<Track>, o: ObstacleInfo?) { tracks = t; obstacle = o }
 
@@ -117,7 +117,7 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
     }
 
     private fun tick(now: Long) {
-        val t = tele; val l = link
+        val t = tele; val l = link; val s = safety
         if (l == null || t == null) { stop("no link/telemetry"); return }
         val (n, e) = if (homeKnown) Geo.northEast(homeLat, homeLon, t.lat, t.lon) else Pair(0f, 0f)
         val heading = t.yaw.toFloat()
@@ -137,9 +137,9 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
         val rl = (beh as? FollowBehavior)?.consumeReLock()
         if (rl != null) { targetId = rl; recorder?.event("relock", "track $rl"); onLog("re-locked onto the same person (track $rl)") }
         if (beh.finished) { onLog("target lost too long -> hover"); targetId = -1; targetClassWanted = -1; setMode(Mode.HOLD); cmd = VelCmd.ZERO }
-        if (avoid) cmd = AvoidModifier.apply(cmd, ob, now, safety.cfg)
+        if (avoid) cmd = AvoidModifier.apply(cmd, ob, now, s.cfg)
         lastProposed = cmd
-        val res = safety.filter(cmd, SafetyInput(now, now, t.tMs, t.altM.toFloat(), n, e, heading, t.batteryPct, ob, homeKnown))
+        val res = s.filter(cmd, SafetyInput(now, now, t.tMs, t.altM.toFloat(), n, e, heading, t.batteryPct, ob, homeKnown))
         lastReasons = res.reasons; lastCmd = res.cmd
         when (res.action) {
             SafetyAction.RTH -> { onLog("SAFETY: ${res.reasons.joinToString()} -> return to home"); returnHome(); return }

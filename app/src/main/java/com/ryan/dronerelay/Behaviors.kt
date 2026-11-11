@@ -73,15 +73,18 @@ class FollowBehavior(
     private var gaveUp = false
     override val finished get() = gaveUp
 
-    private var wantCls = -1                 // class of the person we locked onto
-    private var wantEmb: FloatArray? = null  // their fingerprint, captured once the target is big enough; refreshed on re-lock
-    private var lastTarget: Track? = null    // last followed Track object (lives in the tracker, keeps exitSide/vx after loss)
-    internal var phase = Phase.CHASING; private set
+    @Volatile private var wantCls = -1                 // class of the person we locked onto
+    @Volatile private var wantEmb: FloatArray? = null  // their fingerprint, captured once the target is big enough; refreshed on re-lock
+    @Volatile private var lastTarget: Track? = null    // last followed Track object (lives in the tracker, keeps exitSide/vx after loss)
+    @Volatile internal var phase = Phase.CHASING; private set
     private var phaseStartMs = 0L
     private var accTurnDeg = 0f
     private var prevMs = 0L
-    private var lowSimStreak = 0
+    @Volatile private var lowSimStreak = 0
     @Volatile private var reLockId: Int? = null
+
+    /** Tap-retarget (UI thread): drop the captured identity so a fresh tap starts clean; the pilot thread reads these fields in step(). */
+    fun resetIdentity() { wantCls = -1; wantEmb = null; lastTarget = null; lowSimStreak = 0; phase = Phase.CHASING; phaseStartMs = 0L; accTurnDeg = 0f; lostSince = 0L; gaveUp = false; reLockId = null }
 
     /** The pilot calls this once per tick: non-null = re-lock this track id (then the behaviour resumes CHASING). */
     fun consumeReLock(): Int? = reLockId.also { reLockId = null }
