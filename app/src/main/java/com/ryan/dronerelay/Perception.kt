@@ -164,8 +164,10 @@ class PerceptionEngine(private val ctx: Context, private val onLog: (String) -> 
                     val dets = det.detect(f)
                     val nowMs = System.currentTimeMillis()
                     val tracks = tracker.update(dets, nowMs)
-                    // fresh appearance fingerprint for every matched person (cheap: 32x64 crop) so FollowBehavior can re-lock by looks
-                    for (t in tracker.tracks) if (t.cls == 0 && t.lastSeenMs == nowMs && ReID.bigEnough(f, t.box)) t.embedding = ReID.embed(f, t.box)
+                    // keep the fingerprint of every matched person fresh (32x64 crop) so FollowBehavior can re-lock by looks;
+                    // only non-null results overwrite, so a frame-edge clip never wipes the last good fingerprint. PERF NOTE: this
+                    // recomputes every matched person every frame - throttling (every Nth frame) is possible if detection fps matters.
+                    for (t in tracker.tracks) if (t.cls == 0 && t.lastSeenMs == nowMs) { val e = ReID.embed(f, t.box); if (e != null) t.embedding = e }
                     lastDetMs = det.lastMs
                     if (depthEnabled && depth != null && n % 3 == 0) { obstacle = depth!!.run(f); lastDepthMs = depth!!.lastMs }
                     frames++

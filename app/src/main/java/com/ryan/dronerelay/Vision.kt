@@ -106,11 +106,14 @@ class Track(val id: Int, var cls: Int, var box: Det, var firstMs: Long, var last
 /**
  * ByteTrack-style tracker (the idea: match high-score boxes first, then use low-score boxes to keep existing tracks alive through
  * partial occlusion). Boxes only for association, so identity can swap when two same-class objects cross — [ReID] re-checks appearance
- * before a re-lock. Tracks are KEPT LONG after loss (keepLostMs) so the same id can be resumed; maxLostMs is only the 'fresh' window
- * (update() itself returns only tracks seen on this frame).
+ * before a re-lock. Tracks are KEPT LONG after loss (keepLostMs) so the same id can be resumed (update() itself returns only tracks
+ * seen on this frame). maxLostMs is IGNORED, kept only so old callers still compile.
+ * PERF NOTE: with keepLostMs = 25 s the kept-track list can grow in busy scenes, and associate() costs O(tracks x dets) twice per
+ * update; an age guard in association (only re-associate tracks lost for less than some window) could bound that if frame rate matters.
  */
 class Tracker(private val highScore: Float = 0.5f, private val lowScore: Float = 0.15f,
-              private val maxLostMs: Long = 1500,        // 'fresh' window (kept for API compat; expiry uses keepLostMs)
+              @Deprecated("ignored, kept for API compat; expiry uses keepLostMs")
+              private val maxLostMs: Long = 1500,
               private val keepLostMs: Long = 25000) {    // a track may re-acquire until this long after its last sighting
     private var nextId = 1
     val tracks = ArrayList<Track>()
@@ -144,9 +147,9 @@ class Tracker(private val highScore: Float = 0.5f, private val lowScore: Float =
             t.lostMs = nowMs - t.lastSeenMs
             // the update where a track goes from matched to unmatched: remember which way it left the frame
             if (t.lostMs > 0 && t in aliveBefore)
-                t.exitSide = if (t.box.cx > 0.5f || t.vx > 0.1f) 1f
-                             else if (t.box.cx < 0.5f || t.vx < -0.1f) -1f
-                             else if (t.vx > 0f) 1f else if (t.vx < 0f) -1f else 1f
+                t.exitSide = if (t.vx > 0.1f) 1f
+                             else if (t.vx < -0.1f) -1f
+                             else if (t.box.cx > 0.5f) 1f else if (t.box.cx < 0.5f) -1f else 1f
         }
         tracks.removeAll { nowMs - it.lastSeenMs > keepLostMs }
         return tracks.filter { it.lastSeenMs == nowMs }

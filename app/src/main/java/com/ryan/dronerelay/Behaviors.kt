@@ -43,9 +43,10 @@ object ScanBehavior : Behavior {
  * Follow at a chosen distance (no learning): yaw to keep the target centred in the image, move forward/back to hold the estimated range
  * [desiredM] (from apparent size, see [Range]). Never closer than [minM]; no forward motion without a usable range estimate.
  * LOST-TARGET PLAN (yaw-only, no flight until re-found): hold still for [holdMs] (the person may step back into view), then TURN back
- * toward the side they left on ([exitSide], [exitTurnDeg] deg = EXIT), then sweep the rest of the view ([scanDeg] deg = SCAN) while
+ * toward the side they left on ([exitSide], [exitTurnDeg] deg = EXIT), then sweep the rest of the view (SCAN) while
  * re-locking on an APPEARANCE match only ([ReID], >= matchMin and clearly best). After [searchBudgetMs] of searching the behaviour
- * gives up (finished -> pilot hovers). [giveUpMs] is kept only for API compatibility; the search budget replaces it.
+ * gives up (finished -> pilot hovers). [scanDeg] and [giveUpMs] are IGNORED (deprecated, kept only for API compatibility): the
+ * sweep runs until the search budget expires, and the budget replaces the old give-up timeout.
  * WRONG PERSON: while chasing, if the target's fingerprint stops matching the one captured at lock ([ReID.swapBelow] for [swapAfter]
  * consecutive steps — the byte-tracker swapped identity on a crossing) the behaviour drops into the search plan with the same look.
  */
@@ -55,9 +56,11 @@ class FollowBehavior(
     private val kRange: Float = 0.35f,  // m/s per metre of range error
     private val deadband: Float = 0.06f, private val rangeBand: Float = 0.4f,
     private val minM: Float = 1.5f,
-    private val loseMs: Long = 1500, private val giveUpMs: Long = 8000,
+    private val loseMs: Long = 1500,
+    @Deprecated("ignored, kept for API compat; superseded by searchBudgetMs") private val giveUpMs: Long = 8000,
     private val searchYawDegS: Float = 15f, private val holdMs: Long = 1200,
-    private val exitTurnDeg: Float = 60f, private val scanDeg: Float = 360f,
+    private val exitTurnDeg: Float = 60f,
+    @Deprecated("ignored, kept for API compat; SCAN sweeps until searchBudgetMs expires") private val scanDeg: Float = 360f,
     private val searchBudgetMs: Long = 30000,
     private val reLockMinH: Float = 0.08f, private val reLockHits: Int = 2,
     private val swapAfter: Int = 5,

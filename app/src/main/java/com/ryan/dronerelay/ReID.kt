@@ -25,8 +25,7 @@ object ReID {
     // Wikimedia Commons smoke set (tools/fetch_reid_smoke.py) + the 2 synthetic flat-colour persons from ReidTest.
     // This is a MATCHED PAIR with the [embed] recipe above: if the crop recipe, feature layout or dataset changes,
     // recompute it (ReidEvalTest.dumpMeanEmbedding prints it). Computed 2026-11-10; do not edit by hand.
-    @JvmField
-    val center: FloatArray = floatArrayOf(
+    private val center: FloatArray = floatArrayOf(
          0.09889f,  0.06856f,  0.03342f,  0.00984f,  0.00849f,  0.01209f,  0.03681f,  0.04101f,  0.03397f,
          0.00452f,  0.00335f,  0.01170f,  0.04225f,  0.03474f,  0.01279f,  0.00444f,  0.00225f,  0.00354f,
          0.01798f,  0.01657f,  0.00141f,  0.00028f,  0.00037f,  0.00252f,  0.01226f,  0.00633f,  0.00318f,
