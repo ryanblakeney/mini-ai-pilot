@@ -1,6 +1,6 @@
 # Ground-test plan — 7a re-find + 7b look-around (Drone Relay 0.6.0)
 
-Built 2026-11-10 from commits `83cccca` (7a) and `6685e8d` (7b). APK: `~/projects/dji-relay/DroneRelay-0.6.0.apk` on sable, install on the Fold 7.
+Built 2026-11-11 from master@`6fd0ff8` (0.6.0 plus code-review fixes: tap-retarget identity reset, velocity-first exitSide, ReID global-mean fix with re-tuned thresholds — matchMin stays 0.63, swapBelow stays 0.46). APK: `~/projects/dji-relay/DroneRelay-0.6.1.apk` on sable, install on the Fold 7.
 Everything here is **props OFF** unless a stage says otherwise. Search and scan modes are **yaw-only by design** — the app never translates in these modes until Ryan explicitly OKs a later stage.
 
 ## What was already proven offline (no aircraft needed)
