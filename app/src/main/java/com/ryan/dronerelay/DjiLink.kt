@@ -21,6 +21,8 @@ import dji.common.flightcontroller.virtualstick.RollPitchControlMode
 import dji.common.flightcontroller.virtualstick.VerticalControlMode
 import dji.common.flightcontroller.virtualstick.YawControlMode
 import dji.common.util.CommonCallbacks
+import dji.common.flightcontroller.simulator.InitializationData
+import dji.common.model.LocationCoordinate2D
 import dji.sdk.flightcontroller.FlightController
 import android.media.MediaFormat
 import java.nio.ByteBuffer
@@ -43,6 +45,11 @@ class DjiLink(private val ctx: Context) : FlightLink {
     @Volatile private var goingHome = false; @Volatile private var fmode = ""; @Volatile private var motors = false
     private var controlOn = false
     @Volatile private var groundMode = false   // which roll/pitch coordinate system the virtual stick is currently set to
+    /** Props-off bench gate: virtual-stick sends are refused unless the FC-internal simulator is confirmed running (dev-only, fail closed). */
+    val simGate = SimGate()
+    /** Dev bench observability: start / start-fail / stop of the FC simulator, with SDK latency. */
+    var onSimEvent: ((kind: String, latencyMs: Long, detail: String) -> Unit)? = null
+    @Volatile private var stickRefusalLogged = false   // edge-trigger the refusal log so a 20 Hz loop cannot spam it
 
     private val main = Handler(Looper.getMainLooper())
     private var codec: DJICodecManager? = null
@@ -138,6 +145,70 @@ class DjiLink(private val ctx: Context) : FlightLink {
         override fun onResult(e: DJIError?) { val ok = e == null; log("$what: ${if (ok) "ok" else e?.description}"); done(ok, e?.description ?: "ok") }
     }
 
+    /**
+     * DEV ONLY (props-off bench): start DJI's flight-controller-internal simulator with (lat, lon) as home,
+     * 10 Hz update, 10 satellites. The virtual-stick send path stays gated until this callback CONFIRMS success.
+     * A throw and an error callback are both treated as a harmless logged failure — the gate never opens on them.
+     */
+    fun startSim(lat: Double, lon: Double, done: (Boolean, String) -> Unit) {
+        val f = fc() ?: run {
+            val m = "fc-sim start refused: no flight controller (connect the Aircraft link first)"
+            log(m); onSimEvent?.invoke("start-fail", 0L, m); done(false, m); return
+        }
+        val t0 = System.currentTimeMillis()
+        try {
+            f.simulator.start(InitializationData.createInstance(LocationCoordinate2D(lat, lon), 10, 10), object : CommonCallbacks.CompletionCallback<DJIError> {
+                override fun onResult(e: DJIError?) {
+                    val now = System.currentTimeMillis(); val ms = now - t0
+                    if (e == null) {
+                        simGate.confirmStarted(now); stickRefusalLogged = false
+                        val m = "fc-sim START ok in $ms ms (home $lat $lon) active=${simGate.simConfirmed}"
+                        log(m); onSimEvent?.invoke("start", ms, m); done(true, m)
+                    } else {
+                        val m = "fc-sim START failed in $ms ms: ${e.description}"
+                        log(m); onSimEvent?.invoke("start-fail", ms, m); done(false, m)   // gate stays closed
+                    }
+                }
+            })
+        } catch (t: Throwable) {
+            val ms = System.currentTimeMillis() - t0
+            val m = "fc-sim START threw in $ms ms: ${t.javaClass.simpleName}: ${t.message} (this aircraft may not support the FC sim)"
+            log(m); onSimEvent?.invoke("start-fail", ms, m); done(false, m)               // gate stays closed
+        }
+    }
+
+    /** DEV ONLY: stop the FC simulator. The gate closes on EVERY outcome — callback result or throw (fail closed). */
+    fun stopSim(done: (Boolean, String) -> Unit) {
+        val f = fc()
+        if (f == null) {
+            simGate.confirmStopped(); stickRefusalLogged = false
+            val m = "fc-sim STOP: no flight controller (gate closed anyway)"
+            log(m); onSimEvent?.invoke("stop", 0L, m); done(false, m); return
+        }
+        val t0 = System.currentTimeMillis()
+        try {
+            f.simulator.stop(object : CommonCallbacks.CompletionCallback<DJIError> {
+                override fun onResult(e: DJIError?) {
+                    simGate.confirmStopped(); stickRefusalLogged = false
+                    val ms = System.currentTimeMillis() - t0
+                    val m = if (e == null) "fc-sim STOP ok in $ms ms" else "fc-sim STOP reported ${e.description} in $ms ms (gate closed anyway)"
+                    log(m); onSimEvent?.invoke("stop", ms, m); done(e == null, m)
+                }
+            })
+        } catch (t: Throwable) {
+            simGate.confirmStopped(); stickRefusalLogged = false
+            val ms = System.currentTimeMillis() - t0
+            val m = "fc-sim STOP threw ${t.javaClass.simpleName} in $ms ms (gate closed anyway)"
+            log(m); onSimEvent?.invoke("stop", ms, m); done(false, m)
+        }
+    }
+
+    /** Edge-triggered refusal log: at most once per sim/control state change, never at 20 Hz. controlOn=false stays silent as before. */
+    private fun refuseStick() {
+        if (!controlOn) return
+        if (!stickRefusalLogged) { stickRefusalLogged = true; log("virtual stick refused: FC simulator not running (dev sim toggle OFF)") }
+    }
+
     /** Virtual stick ON with: velocity in the body frame (forward/right), vertical velocity, yaw as angular velocity. */
     override fun enableControl(done: (Boolean, String) -> Unit) {
         val f = fc() ?: return done(false, "no flight controller")
@@ -149,7 +220,7 @@ class DjiLink(private val ctx: Context) : FlightLink {
                     f.yawControlMode = YawControlMode.ANGULAR_VELOCITY
                     f.verticalControlMode = VerticalControlMode.VELOCITY
                     f.rollPitchCoordinateSystem = FlightCoordinateSystem.BODY
-                    controlOn = true; groundMode = false; log("virtual stick ON (velocity, body frame, yaw rate)"); done(true, "ok")
+                    controlOn = true; groundMode = false; stickRefusalLogged = false; log("virtual stick ON (velocity, body frame, yaw rate)"); done(true, "ok")
                 } catch (t: Throwable) { log("virtual stick mode setup failed: ${t.message}"); done(false, t.message ?: "mode setup failed") }
             }
         })
@@ -166,14 +237,14 @@ class DjiLink(private val ctx: Context) : FlightLink {
                     f.yawControlMode = YawControlMode.ANGULAR_VELOCITY
                     f.verticalControlMode = VerticalControlMode.VELOCITY
                     f.rollPitchCoordinateSystem = FlightCoordinateSystem.GROUND
-                    controlOn = true; groundMode = true; log("virtual stick ON (velocity, GROUND frame: roll=north, pitch=east)"); done(true, "ok")
+                    controlOn = true; groundMode = true; stickRefusalLogged = false; log("virtual stick ON (velocity, GROUND frame: roll=north, pitch=east)"); done(true, "ok")
                 } catch (t: Throwable) { log("virtual stick mode setup failed: ${t.message}"); done(false, t.message ?: "mode setup failed") }
             }
         })
     }
 
     override fun disableControl() {
-        controlOn = false; groundMode = false
+        controlOn = false; groundMode = false; stickRefusalLogged = false
         val f = fc() ?: return
         // send a zero command first so the aircraft is not left holding a stale velocity, then release
         try { f.sendVirtualStickFlightControlData(FlightControlData(0f, 0f, 0f, 0f), null) } catch (_: Throwable) {}
@@ -181,7 +252,7 @@ class DjiLink(private val ctx: Context) : FlightLink {
     }
 
     override fun sendVel(cmd: VelCmd): Boolean {
-        if (!controlOn) return false
+        if (!simGate.permitStick(simGate.simConfirmed, controlOn)) { refuseStick(); return false }
         val f = fc() ?: return false
         if (groundMode) { try { f.rollPitchCoordinateSystem = FlightCoordinateSystem.BODY; groundMode = false } catch (_: Throwable) { return false } }
         // DJI BODY + VELOCITY (guide table): the roll field is the forward (X) axis and the pitch field is the right (Y) axis;
@@ -191,7 +262,7 @@ class DjiLink(private val ctx: Context) : FlightLink {
     }
 
     override fun sendGroundVel(vn: Float, ve: Float, vd: Float, yawRate: Float): Boolean {
-        if (!controlOn) return false
+        if (!simGate.permitStick(simGate.simConfirmed, controlOn)) { refuseStick(); return false }
         val f = fc() ?: return false
         if (!groundMode) { try { f.rollPitchCoordinateSystem = FlightCoordinateSystem.GROUND; groundMode = true } catch (_: Throwable) { return false } }
         // GROUND + VELOCITY (guide table): roll+ = north, pitch+ = east; throttle positive = UP so throttle = -vd (vd is down-positive).
