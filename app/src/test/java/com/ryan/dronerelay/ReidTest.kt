@@ -7,9 +7,9 @@ import org.junit.Test
  * Synthetic ReID check: two "people" are flat-coloured rectangles (head strip + shirt + trousers) on a common ground colour;
  * the SAME person is re-rendered shifted +3 px with an 8% brightness jitter. Thresholds are >= 0.90 same, < 0.75 different
  * on the CENTRED scale [ReID.similarity] uses.
- * NOTE (measured 2026-11-10): on the old raw-cosine scale B needed dark trousers to separate from A at all (A-B raw 0.713);
- * mean-centring removes the shared background/brightness component, so on the centred scale same-person = 0.998 and
- * A-B = 0.014 — the discriminating part remains the hue x saturation histogram around the mean.
+ * NOTE (measured 2026-11-11, after the f[49..51] global-RGB fix): mean-centring removes the shared background/brightness
+ * component, so on the centred scale same-person = 0.998 and A-B = 0.004 - the discriminating part remains the
+ * hue x saturation histogram around the mean.
  */
 class ReidTest {
     private val W = 128; private val H = 96
@@ -62,11 +62,11 @@ class ReidTest {
     }
     @Test fun identicalIsOneAndPlainOrthogonalIsWrongPersonBand() {
         // Mean-centring shares the mean component between every pair, so two plain basis vectors are NOT
-        // orthogonal any more: their centred cosine sits at ||m||^2/(1+||m||^2) ~ 0.421 (measured). What
+        // orthogonal any more: their centred cosine sits at ||m||^2/(1+||m||^2) ~ 0.428 (measured). What
         // matters is where that lands: below swapBelow, i.e. a non-matching fingerprint reads as wrong person.
         val a = FloatArray(54).also { it[0] = 1f }; val b = FloatArray(54).also { it[1] = 1f }
         assertEquals(1f, ReID.similarity(a, a), 1e-6f)
-        assertEquals(0.4212f, ReID.similarity(a, b), 0.001f)
+        assertEquals(0.4277f, ReID.similarity(a, b), 0.001f)
         assertTrue(ReID.similarity(a, b) < ReID.swapBelow)
     }
 }
@@ -80,9 +80,9 @@ class SearchFollowTest {
     private fun obs(t: Track?, now: Long, all: List<Track> = emptyList()) = Observation(null, now, t, null, 0f, 0f, 0f, all)
     /**
      * A synthetic "look": mean embedding shifted by a +/- bin pair. PLAIN one-hots no longer read as different
-     * people after mean-centering (any raw-orthogonal pair lands at ~0.42, the cos-baseline of the centred
+     * people after mean-centering (any raw-orthogonal pair lands at ~0.43, the cos-baseline of the centred
      * scale); opposite bin pairs are decorrelated around the mean like real different outfits (measured:
-     * sim(look(3), look(4)) = -0.036 < swapBelow < matchMin, sim(look(3), look(5)) = 0.315 < matchMin).
+     * sim(look(3), look(4)) = -0.032 < swapBelow < matchMin, sim(look(3), look(5)) = 0.317 < matchMin).
      */
     private fun look(i: Int) = FloatArray(54) { k -> when (k) { i -> 1f; (i + 1) % 54 -> -1f; else -> 0f } }
 

@@ -222,7 +222,7 @@ class ReidEvalTest {
             println("matchMin=$t -> false-lock ${fl}/${diffCtr.size} (${100.0 * fl / diffCtr.size}%), false-reject ${fr}/${sameCtr.size} (${100.0 * fr / sameCtr.size}%)")
         }
 
-        // Structural tuning requirements on the CENTRED scale (measured 2026-11-10 on this machine):
+        // Structural tuning requirements on the CENTRED scale (measured 2026-11-11 on this machine):
         assertTrue("no separation: P95_diff=$p95d >= P05_same=$p05s", p95d < p05s)
         assertTrue("same-person P05 drifted off measured ($MEASURED_SAME_P05 +/- $DECODER_TOL): got $p05s",
             abs(p05s - MEASURED_SAME_P05) <= DECODER_TOL)
@@ -240,10 +240,10 @@ class ReidEvalTest {
         private const val VARIANTS_PER_IMAGE = 5
 
         // Hard-coded from the measured 33-photo HARD-augmentation run on the CENTRED scale (see ReID.matchMin doc).
-        // DECODER_TOL absorbs jpeg-decoder differences between machines.
-        const val MEASURED_SAME_P05 = 0.662f
+        // Re-measured 2026-11-11 after the f[49..51] global-RGB fix. DECODER_TOL absorbs jpeg-decoder differences between machines.
+        const val MEASURED_SAME_P05 = 0.666f
         const val MEASURED_P50_SAME = 0.896f
-        const val MEASURED_P95_DIFF = 0.581f
+        const val MEASURED_P95_DIFF = 0.578f
         const val DECODER_TOL = 0.012f
     }
 }

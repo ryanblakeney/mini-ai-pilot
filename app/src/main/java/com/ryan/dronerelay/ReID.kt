@@ -24,23 +24,24 @@ object ReID {
     // OFFLINE mean embedding m = element-wise mean of 35 embeddings: 33 centre-cropped person photos from the private
     // Wikimedia Commons smoke set (tools/fetch_reid_smoke.py) + the 2 synthetic flat-colour persons from ReidTest.
     // This is a MATCHED PAIR with the [embed] recipe above: if the crop recipe, feature layout or dataset changes,
-    // recompute it (ReidEvalTest.dumpMeanEmbedding prints it). Computed 2026-11-10; do not edit by hand.
+    // recompute it (ReidEvalTest.dumpMeanEmbedding prints it). Recomputed 2026-11-11 after the f[49..51] global-RGB fix; do not edit by hand.
     private val center: FloatArray = floatArrayOf(
-         0.09889f,  0.06856f,  0.03342f,  0.00984f,  0.00849f,  0.01209f,  0.03681f,  0.04101f,  0.03397f,
-         0.00452f,  0.00335f,  0.01170f,  0.04225f,  0.03474f,  0.01279f,  0.00444f,  0.00225f,  0.00354f,
-         0.01798f,  0.01657f,  0.00141f,  0.00028f,  0.00037f,  0.00252f,  0.01226f,  0.00633f,  0.00318f,
-         0.00115f,  0.00678f,  0.00321f,  0.00370f,  0.01002f,  0.00011f,  0.00004f,  0.00001f,  0.00299f,
-         0.26971f,  0.26430f,  0.24479f,  0.24800f,  0.24770f,  0.24807f,  0.22931f,  0.22275f,  0.21239f,
-         0.20059f,  0.21850f,  0.21440f,  0.20986f,  0.08049f,  0.07057f,  0.07135f,  0.13003f, -0.35314f)
+         0.09307f,  0.06436f,  0.03141f,  0.00923f,  0.00797f,  0.01137f,  0.03458f,  0.03844f,  0.03204f,
+         0.00423f,  0.00315f,  0.01110f,  0.03996f,  0.03265f,  0.01198f,  0.00416f,  0.00210f,  0.00332f,
+         0.01691f,  0.01557f,  0.00132f,  0.00026f,  0.00035f,  0.00236f,  0.01162f,  0.00594f,  0.00298f,
+         0.00108f,  0.00657f,  0.00303f,  0.00348f,  0.00952f,  0.00010f,  0.00004f,  0.00001f,  0.00281f,
+         0.25323f,  0.24818f,  0.22973f,  0.23256f,  0.23241f,  0.23280f,  0.21501f,  0.20889f,  0.19924f,
+         0.18815f,  0.20476f,  0.20097f,  0.19689f,  0.21515f,  0.21080f,  0.19982f,  0.12212f, -0.33244f)
 
     // Thresholds tuned OFFLINE on the mean-centred scale: 33 Commons photos, HARD same-person augmentation
     // (crop jitter +-8 %, shift +-4 %, scale +-10 %, brightness +-20 %, saturation +-15 %, Gaussian noise
     // sd 3.5/255 clipped +-10/255, 10-25 % edge occlusion strip) vs different-person base crops
-    // (ReidEvalTest, run 2026-11-10): same n=165 P05=0.662 P50=0.896; different n=528 P50=-0.032 P95=0.581.
-    // Required band [P95_diff+0.04, P05_same-0.02] = [0.621, 0.642] -> matchMin = 0.63: measured false-lock
-    // 17/528 different-person pairs (3.2 %), false-reject 7/165 same-person variants (4.2 %) — under the
-    // deliberately pessimistic augmentation. swapBelow = matchMin - 0.17 keeps the wrong-person alarm band:
-    // different-person P50 is -0.03 so the alarm fires reliably, while the worst same-person variant (0.478)
+    // (ReidEvalTest, run 2026-11-11 after the f[49..51] global-RGB fix): same n=165 P05=0.666 P50=0.896;
+    // different n=528 P50=-0.024 P95=0.578. Required band [P95_diff+0.04, P05_same-0.02] = [0.618, 0.646]
+    // -> matchMin = 0.63: measured false-lock 14/528 different-person pairs (2.7 %), false-reject 7/165
+    // same-person variants (4.2 %) - under the deliberately pessimistic augmentation.
+    // swapBelow = matchMin - 0.17 keeps the wrong-person alarm band:
+    // different-person P50 is -0.02 so the alarm fires reliably, while the worst same-person variant (0.483)
     // stays above it and is not flagged.
     const val matchMin = 0.63f
     const val swapBelow = 0.46f
@@ -90,9 +91,9 @@ object ReID {
         System.arraycopy(hist, 0, f, 0, 36)
         for (k in 0 until 4) f[36 + k] = (vSum[k] / (CW * CH / 4)).toFloat()
         for (k in 0 until 9) f[40 + k] = (rgbSum[k] / (CW * CH / 3)).toFloat()
-        f[49] = ((rgbSum[0] + rgbSum[1] + rgbSum[2]) / (3.0 * CW * CH)).toFloat()
-        f[50] = ((rgbSum[3] + rgbSum[4] + rgbSum[5]) / (3.0 * CW * CH)).toFloat()
-        f[51] = ((rgbSum[6] + rgbSum[7] + rgbSum[8]) / (3.0 * CW * CH)).toFloat()
+        f[49] = ((rgbSum[0] + rgbSum[3] + rgbSum[6]) / (CW * CH)).toFloat()  // global mean R
+        f[50] = ((rgbSum[1] + rgbSum[4] + rgbSum[7]) / (CW * CH)).toFloat()  // global mean G
+        f[51] = ((rgbSum[2] + rgbSum[5] + rgbSum[8]) / (CW * CH)).toFloat()  // global mean B
         val mLum = lum / nAll
         f[52] = sqrt(max(0.0, lum2 / nAll - mLum * mLum)).toFloat()
         f[53] = ((d.w / max(d.h, 1e-6f)) / 1.7f - 1f).coerceIn(-1f, 1f)
