@@ -133,7 +133,13 @@ class MainActivity : AppCompatActivity() {
         // NAV1 §1: root stacks [FlyHud, MapPage]. No setContentView swap — video surface and links stay alive under the map.
         val mp = MapPage(this, MapActions(
             video = { showHud() },
-            stop = { pilot.stop("STOP pressed"); pcLink?.stopAll("STOP pressed") }
+            stop = { pilot.stop("STOP pressed"); pcLink?.stopAll("STOP pressed") },
+            log = { s -> Diag.d("map", s); log(s) },
+            planChanged = { p -> navPlan = p; mapPage?.setPlan(p) },
+            check = { showChecklist() },
+            activate = { startAttempt() },
+            pauseToggle = { if (pilot.routePaused) pilot.routeResume() else pilot.routePause(); updateMapRouteUi() },
+            skip = { pilot.routeSkip() }
         ))
         mp.visibility = View.GONE
         mapPage = mp
@@ -155,6 +161,7 @@ class MainActivity : AppCompatActivity() {
         mp.setStatus(statusTv.text.toString())
         mp.setPlan(navPlan)
         mp.setGeofenceM(pilot.fenceM)
+        mp.setRunning(pilot.mode == Mode.ROUTE, force = true)
         mp.visibility = View.VISIBLE
         mp.bringToFront()
         showingMap = true
@@ -164,6 +171,82 @@ class MainActivity : AppCompatActivity() {
         mapPage?.visibility = View.GONE
         hud?.bringToFront()
         showingMap = false
+    }
+
+    // ---------------------------------------------------------------- NAV1 Step C: pre-flight, activation, runtime controls
+
+    /** The Check dialog (NAV1 §5): one green/red line per auto item + the mandatory airspace tick. */
+    private fun showChecklist() {
+        val plan = navPlan ?: return log("plan: add waypoints (+ WP) or Open a saved plan first")
+        if (plan.waypoints.isEmpty()) return log("plan is empty")
+        if (pilot.mode == Mode.ROUTE) return log("route already running")
+        val t = pilot.tele
+        val maxDist = prefs.getFloat("navMaxDistM", RouteLimits.MAX_DIST_DEFAULT_M).coerceIn(10f, 200f)
+        val battMin = prefs.getInt("navBattMin", RouteLimits.BATTERY_ACTIVATE_MIN)
+        val items = RoutePreflight.check(plan, t, t?.homeSet == true, pilot.fenceM, maxDist, battMin, System.currentTimeMillis())
+        val autoOk = RoutePreflight.allClear(items.map { if (it.manual) it.copy(pass = true) else it })
+        val failed = items.filter { !it.pass && !it.manual }
+        if (failed.isNotEmpty()) log("preflight: " + failed.joinToString { it.id })
+        val pad = (14 * resources.displayMetrics.density).toInt()
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(pad, pad / 2, pad, 0) }
+        for (it in items.filter { !it.manual }) col.addView(TextView(this).apply {
+            text = (if (it.pass) "PASS  " else "FAIL  ") + it.label
+            setTextColor(if (it.pass) Color.rgb(0, 150, 0) else Color.rgb(200, 30, 30)); textSize = 12.5f
+        })
+        val air = items.first { it.manual }
+        val cb = CheckBox(this).apply { text = air.label; textSize = 12.5f }
+        col.addView(cb)
+        val dlg = AlertDialog.Builder(this).setTitle("Pre-flight — ${plan.name}")
+            .setView(ScrollView(this).apply { addView(col) })
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Fly plan (hold)") { _, _ -> mapPage?.enterHoldToFly() }
+            .create()
+        dlg.setOnShowListener {
+            val fly = dlg.getButton(AlertDialog.BUTTON_POSITIVE)
+            fly.isEnabled = autoOk && cb.isChecked
+            cb.setOnCheckedChangeListener { _, _ -> fly.isEnabled = autoOk && cb.isChecked }
+        }
+        dlg.show()
+    }
+
+    /** Hold completed (1.2 s). Engage first when needed (the normal confirm runs), then start the plan. */
+    private fun startAttempt() {
+        val plan = navPlan ?: return log("no plan loaded")
+        if (plan.waypoints.isEmpty()) return log("plan is empty")
+        if (pilot.mode == Mode.ROUTE) return log("route already running")
+        if (!pilot.engaged) {
+            if (pcLink?.engaged == true) { log("PC link has control"); return }
+            confirm("Take control to fly the plan?", "The app will take the sticks, hover, then fly '${plan.name}' (${plan.waypoints.size} wp). STOP (red button or either volume key) always wins.") {
+                pilot.engage { ok, m -> runOnUiThread {
+                    if (ok) startRouteNow(plan) else { log("engage failed: $m"); refreshButtons() }
+                } }
+            }
+        } else startRouteNow(plan)
+    }
+
+    private fun startRouteNow(plan: RoutePlan) {
+        pilot.startRoute(plan) { ok, msg -> runOnUiThread {
+            log(if (ok) "route active: ${plan.name}" else "startRoute failed: $msg")
+            updateMapRouteUi()
+        } }
+    }
+
+    /** Driven by the 1 s status Runnable (and startRoute/pause actions): ROUTE progress + edit freeze. */
+    private fun updateMapRouteUi() {
+        val mp = mapPage ?: return
+        if (pilot.mode == Mode.ROUTE) {
+            val n = navPlan?.waypoints?.size ?: 0
+            mp.setActiveLeg(pilot.routeIndex)
+            mp.setStatus("ROUTE wp ${pilot.routeIndex + 1}/$n" + when {
+                pilot.routePaused -> "  PAUSED"; pilot.routeDwelling -> "  DWELL"; else -> "" })
+            mp.setRunning(true)
+            mp.setPausedUi(pilot.routePaused)
+            if (showingMap) statusTv.text = mp.statusTv.text
+        } else {
+            mp.setActiveLeg(-1)
+            mp.setRunning(false)
+            if (showingMap) mp.setStatus(statusTv.text.toString())
+        }
     }
 
     /** Bottom-left strip: H, D (haversine to home), H.S., V.S. (DJI convention: +up = -velD). */
@@ -178,7 +261,7 @@ class MainActivity : AppCompatActivity() {
         h.telemTv.text = String.format(Locale.US, "H %.1fm  D %-7s H.S. %.1fm/s  V.S. %+.1fm/s", t.altM, d, hs, -t.velD)
         h.diagTv.text = "PC: " + (pcLink?.let { if (it.connected) "connected" + (if (it.engaged) " [ENG]" else "") else "down" } ?: "off") +
             "   link: " + (link?.name ?: "none") + "   " + h.verTv.text
-        if (showingMap) mapPage?.setStatus(statusTv.text.toString())
+        if (showingMap && pilot.mode != Mode.ROUTE) mapPage?.setStatus(statusTv.text.toString())
     }
 
     private fun homeDistM(t: Telemetry): Double {
@@ -384,7 +467,7 @@ class MainActivity : AppCompatActivity() {
         statusTv.text = "${l.name}: starting"
         l.connect()
         statusTv.postDelayed(object : Runnable { override fun run() {
-            if (link === l) { statusTv.text = "${l.name}: ${l.status}   mode ${pilot.mode}"; statusTv.postDelayed(this, 1000) } } }, 1000)
+            if (link === l) { statusTv.text = "${l.name}: ${l.status}   mode ${pilot.mode}"; updateMapRouteUi(); statusTv.postDelayed(this, 1000) } } }, 1000)
     }
 
     private fun log(s: String) {

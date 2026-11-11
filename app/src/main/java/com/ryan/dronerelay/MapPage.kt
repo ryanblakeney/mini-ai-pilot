@@ -1,42 +1,71 @@
 package com.ryan.dronerelay
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Point
 import android.graphics.Typeface
+import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.GradientDrawable
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
 import android.widget.Button
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.appcompat.app.AlertDialog
 import org.osmdroid.config.Configuration
 import org.osmdroid.tileprovider.tilesource.TileSourceFactory
 import org.osmdroid.util.GeoPoint
 import org.osmdroid.views.MapView
 import org.osmdroid.views.Projection
+import org.osmdroid.views.overlay.Marker
 import org.osmdroid.views.overlay.Overlay
+import java.io.File
 import java.util.ArrayDeque
 import kotlin.math.abs
-
-/** Button plumbing for the map page (NAV1 §1). */
-data class MapActions(val video: () -> Unit, val stop: () -> Unit)
+import kotlin.math.hypot
 
 /**
- * The map page (NAV1 Step B): osmdroid tiles underneath, one custom Overlay drawing drone (rotated
- * triangle from yaw), home pin, geofence circle, planned route (numbered waypoints, active leg
- * yellow) and the blue track trail. Chrome mirrors the FlyHud style: dark scrims, white shadowed
- * text, >=48dp touch targets, and the SAME big red STOP bottom-centre so STOP is always one tap
- * from either page. Everything the layer shows lives in [FlightLayer] @Volatile fields, updated
- * from telemetry; the MapView itself is created inside runCatching so a headless/broken-tiles
- * environment still gets a working page (chrome only).
+ * Button plumbing for the map page (NAV1 §1 + Step C). The Step-B pair (video/stop) keeps its
+ * meaning; the Step-C callbacks let MainActivity stay the single source of truth (navPlan, pilot).
+ */
+data class MapActions(
+    val video: () -> Unit,
+    val stop: () -> Unit,
+    val log: (String) -> Unit = {},
+    val planChanged: (RoutePlan?) -> Unit = {},
+    val check: () -> Unit = {},
+    val activate: () -> Unit = {},
+    val pauseToggle: () -> Unit = {},
+    val skip: () -> Unit = {},
+)
+
+/**
+ * The map page (NAV1 Steps B+C): osmdroid tiles underneath, one custom Overlay drawing drone
+ * (rotated triangle from yaw), home pin, geofence circle, the planned route polyline (active leg
+ * yellow) and the blue track trail; numbered waypoint MARKERS (draggable in edit mode) sit on top.
+ * Step C adds the plan editor (+ WP at map centre, drag, long-press bottom strip with clamped
+ * height/speed/hover +/- , type cycle, delete, undo, clear, save/open via PlanStore) and the
+ * pre-flight Check + two-stage hold-to-activate (1.2 s press, release early = abort).
+ * While pilot mode is ROUTE everything edit-related freezes (setRunning). Chrome mirrors the
+ * FlyHud style: dark scrims, white shadowed text, >=48dp touch targets, and the SAME big red STOP
+ * bottom-centre — every editor row sits ABOVE STOP, which stays free. The MapView is created in
+ * runCatching so a headless/broken-tiles environment still gets a working page (chrome only).
  */
 class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) {
     companion object {
+        const val HOLD_MS = 1200L   // hold-to-activate press duration (NAV1 §6)
+
         @Volatile private var osmdroidReady = false
 
         /** Must run BEFORE any MapView is created. Once per process (guarded), never throws. */
@@ -71,7 +100,40 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
     val stopBtn: Button
     val mapView: MapView?
 
+    // --- Step C editor chrome (public for tests) ---
+    val statsTv: TextView          // live "138 m ~ 5:20"
+    val wpStrip: LinearLayout      // per-waypoint strip (shown on long-press)
+    val wpInfoTv: TextView
+    val hDecBtn: Button; val hIncBtn: Button
+    val vDecBtn: Button; val vIncBtn: Button
+    val tDecBtn: Button; val tIncBtn: Button
+    val typeBtn: Button; val delBtn: Button
+    val editBar: LinearLayout      // + WP / Undo / Clear / Save / Open
+    val addWpBtn: Button; val undoBtn: Button; val clearBtn: Button; val saveBtn: Button; val openBtn: Button
+    val checkBtn: Button           // pre-flight checklist (bottom-right, big)
+    val holdBtn: FrameLayout       // HOLD-TO-FLY replaces checkBtn after the checklist passes
+    val holdFill: View
+    val holdTv: TextView
+    val pauseBtn: Button           // Pause/Resume (ROUTE only)
+    val skipBtn: Button            // Skip waypoint (ROUTE only)
+
     private val layer = FlightLayer()
+
+    // --- editor state (single source of truth lives in MainActivity.navPlan; everything flows via setPlan) ---
+    private val undo = UndoStack<List<Waypoint>>()
+    private var selectedWp = -1
+    private var appliedPlan: RoutePlan? = null
+    private var running = false
+    private var pausedUi = false
+    private var wpMarkers = mutableListOf<Marker>()
+    private val storeDir = File(ctx.applicationContext.filesDir, "plans")
+
+    // --- hold-to-activate (1.2 s press; release early = abort) ---
+    private val holdHandler = Handler(Looper.getMainLooper())
+    private var holdStartMs = 0L
+    private var holding = false
+    private var holdDone = false
+    private val holdW: Int get() = dp(130)
 
     init {
         setBackgroundColor(Color.BLACK)
@@ -88,6 +150,7 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
             }
         }.onFailure { Log.w("MapPage", "MapView unavailable (headless env?): $it") }.getOrNull()
         if (mapView != null) addView(mapView, LayoutParams(-1, -1))
+        layer.drawWpDots = mapView == null   // markers do the circles when the real map is alive
 
         fun shade(v: TextView, size: Float, color: Int = Color.WHITE): TextView {
             v.textSize = size; v.setTextColor(color)
@@ -96,6 +159,15 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
             return v
         }
         fun strip(t: String, size: Float = 10f) = shade(TextView(ctx), size).apply { text = t; setPadding(dp(5), 0, dp(5), 0) }
+        fun smallBtn(t: String, size: Float = 9.5f) = Button(ctx).apply {
+            text = t; textSize = size; isAllCaps = false; setTextColor(Color.WHITE)
+            minWidth = 0; minHeight = 0; setPadding(0, 0, 0, 0)
+            background = GradientDrawable().apply {
+                cornerRadius = dp(8).toFloat(); setColor(Color.argb(160, 18, 18, 24))
+                setStroke(dp(1), Color.argb(180, 255, 255, 255))
+            }
+            setShadowLayer(2f, 0f, 1f, Color.BLACK); setLayerType(LAYER_TYPE_SOFTWARE, null)
+        }
 
         // ---------- top bar: Video / status / battery / sats ----------
         val topBar = LinearLayout(ctx).apply {
@@ -126,7 +198,7 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
         }
         run { val lp = LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.START); lp.setMargins(dp(4), 0, 0, dp(6)); addView(infoTv, lp) }
 
-        // ---------- STOP: exactly the FlyHud.stopBtn style/size/position (NAV1 §1) ----------
+        // ---------- STOP: exactly the FlyHud style/size/position (NAV1 §1) — always free ----------
         stopBtn = Button(ctx).apply {
             text = "STOP"; textSize = 24f; isAllCaps = false; setTextColor(Color.WHITE)
             background = GradientDrawable().apply {
@@ -137,17 +209,119 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
             setOnClickListener { actions.stop() }
         }
         run { val lp = LayoutParams(dp(200), dp(60), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL); lp.bottomMargin = dp(10); addView(stopBtn, lp) }
+
+        // ================= STEP C: editor column (stats / wp strip / edit bar), stacked ABOVE STOP =================
+        val editCol = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
+            setBackgroundColor(Color.argb(120, 0, 0, 0))
+        }
+        statsTv = shade(TextView(ctx), 10f).apply {
+            text = RouteEditor.timeLabel(null); gravity = Gravity.CENTER
+            typeface = Typeface.MONOSPACE; setPadding(dp(6), dp(2), dp(6), 0)
+        }
+        editCol.addView(statsTv, LayoutParams(-2, -2))
+
+        wpStrip = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            visibility = GONE; setPadding(dp(2), 0, dp(2), 0)
+        }
+        fun wpBtn(t: String, f: () -> Unit) = smallBtn(t).apply { setOnClickListener { if (!running) f() } }
+        wpInfoTv = shade(TextView(ctx), 9f).apply { text = "wp -/-"; setPadding(dp(4), 0, dp(4), 0) }
+        hDecBtn = wpBtn("H−") { editWp { RouteEditor.heightStep(it, selectedWp, -1) } }
+        hIncBtn = wpBtn("H+") { editWp { RouteEditor.heightStep(it, selectedWp, 1) } }
+        vDecBtn = wpBtn("v−") { editWp { RouteEditor.speedStep(it, selectedWp, -1) } }
+        vIncBtn = wpBtn("v+") { editWp { RouteEditor.speedStep(it, selectedWp, 1) } }
+        tDecBtn = wpBtn("h−") { editWp { RouteEditor.hoverStep(it, selectedWp, -5) } }
+        tIncBtn = wpBtn("h+") { editWp { RouteEditor.hoverStep(it, selectedWp, 5) } }
+        typeBtn = wpBtn("type") { editWp { RouteEditor.cycledType(it, selectedWp) } }
+        delBtn = wpBtn("del") {
+            val wps = layer.plan?.waypoints ?: return@wpBtn
+            pushUndo(); val next = RouteEditor.removed(wps, selectedWp)
+            selectedWp = if (next.isEmpty()) -1 else selectedWp.coerceAtMost(next.size - 1)
+            emit(next)
+        }
+        wpStrip.addView(wpInfoTv)
+        for (b in listOf(hDecBtn, hIncBtn, vDecBtn, vIncBtn, tDecBtn, tIncBtn, typeBtn, delBtn)) {
+            val lp = LinearLayout.LayoutParams(dp(48), dp(48)); lp.setMargins(dp(1), 0, dp(1), 0); wpStrip.addView(b, lp)
+        }
+        editCol.addView(wpStrip, LayoutParams(-2, dp(48)))
+
+        editBar = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(dp(2), 0, dp(2), dp(2)) }
+        addWpBtn = smallBtn("+ WP").apply { setOnClickListener { addWaypointAtCentre() } }
+        undoBtn = smallBtn("Undo").apply { setOnClickListener { undoClicked() } }
+        clearBtn = smallBtn("Clear").apply { setOnClickListener { clearPlan() } }
+        saveBtn = smallBtn("Save").apply { setOnClickListener { savePlanDialog() } }
+        openBtn = smallBtn("Open").apply { setOnClickListener { openPlanDialog() } }
+        for (b in listOf(addWpBtn, undoBtn, clearBtn, saveBtn, openBtn)) {
+            val lp = LinearLayout.LayoutParams(dp(64), dp(48)); lp.setMargins(dp(2), 0, dp(2), 0); editBar.addView(b, lp)
+        }
+        editCol.addView(editBar, LayoutParams(-2, dp(48)))
+        run { val lp = LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL); lp.bottomMargin = dp(76); addView(editCol, lp) }
+
+        // ---------- pre-flight Check + hold-to-fly (bottom-right, big, stacked above STOP) ----------
+        checkBtn = Button(ctx).apply {
+            text = "Check"; textSize = 13f; isAllCaps = false; setTextColor(Color.WHITE)
+            background = GradientDrawable().apply {
+                cornerRadius = dp(10).toFloat(); setColor(Color.argb(200, 16, 90, 40))
+                setStroke(dp(2), Color.argb(210, 255, 255, 255))
+            }
+            setShadowLayer(3f, 0f, 1f, Color.BLACK); setLayerType(LAYER_TYPE_SOFTWARE, null)
+            setOnClickListener { actions.check() }
+        }
+        run { val lp = LayoutParams(dp(104), dp(56), Gravity.BOTTOM or Gravity.END); lp.bottomMargin = dp(76); lp.rightMargin = dp(6); addView(checkBtn, lp) }
+
+        holdFill = View(ctx).apply { setBackgroundColor(Color.argb(190, 90, 220, 110)) }
+        holdTv = shade(TextView(ctx), 12f).apply { text = "HOLD 1.2 s"; gravity = Gravity.CENTER }
+        holdBtn = FrameLayout(ctx).apply {
+            visibility = GONE; isClickable = true
+            background = GradientDrawable().apply {
+                cornerRadius = dp(10).toFloat(); setColor(Color.argb(220, 20, 70, 30))
+                setStroke(dp(2), Color.argb(220, 255, 255, 255))
+            }
+            addView(holdFill, LayoutParams(0, -1, Gravity.START))
+            addView(holdTv, LayoutParams(-1, -1))
+            setOnTouchListener { _, ev -> onHoldTouch(ev) }
+        }
+        run { val lp = LayoutParams(dp(130), dp(56), Gravity.BOTTOM or Gravity.END); lp.bottomMargin = dp(76); lp.rightMargin = dp(6); addView(holdBtn, lp) }
+
+        pauseBtn = Button(ctx).apply {
+            text = "Pause"; textSize = 11f; isAllCaps = false; setTextColor(Color.WHITE); visibility = GONE
+            background = GradientDrawable().apply {
+                cornerRadius = dp(10).toFloat(); setColor(Color.argb(180, 30, 60, 120))
+                setStroke(dp(2), Color.argb(200, 255, 255, 255))
+            }
+            setShadowLayer(3f, 0f, 1f, Color.BLACK); setLayerType(LAYER_TYPE_SOFTWARE, null)
+        }
+        pauseBtn.setOnClickListener { pausedUi = !pausedUi; pauseBtn.text = if (pausedUi) "Resume" else "Pause"; actions.pauseToggle() }
+        run { val lp = LayoutParams(dp(104), dp(56), Gravity.BOTTOM or Gravity.END); lp.bottomMargin = dp(138); lp.rightMargin = dp(6); addView(pauseBtn, lp) }
+
+        skipBtn = Button(ctx).apply {
+            text = "Skip wp"; textSize = 11f; isAllCaps = false; setTextColor(Color.WHITE); visibility = GONE
+            background = GradientDrawable().apply {
+                cornerRadius = dp(10).toFloat(); setColor(Color.argb(180, 30, 60, 120))
+                setStroke(dp(2), Color.argb(200, 255, 255, 255))
+            }
+            setShadowLayer(3f, 0f, 1f, Color.BLACK); setLayerType(LAYER_TYPE_SOFTWARE, null)
+            setOnClickListener { actions.skip() }
+        }
+        run { val lp = LayoutParams(dp(104), dp(56), Gravity.BOTTOM or Gravity.END); lp.bottomMargin = dp(200); lp.rightMargin = dp(6); addView(skipBtn, lp) }
     }
 
     // ---------------------------------------------------------------- public surface
 
     fun setStatus(s: String) { statusTv.text = s }
 
-    /** Draw (or clear) a planned route. */
+    /** Draw (or clear) a planned route. This is the ONLY write path into the page's plan state. */
     fun setPlan(p: RoutePlan?) {
+        if (appliedPlan === p) return
+        appliedPlan = p
         layer.plan = p
         routeLabel = if (p == null) "route --" else "route ${p.name} (${p.waypoints.size})"
         infoTv.text = "trail ${layer.trailSize()} pts  $routeLabel"
+        statsTv.text = RouteEditor.timeLabel(p)
+        if (selectedWp >= (p?.waypoints?.size ?: 0)) selectedWp = -1
+        refreshWpStrip()
+        refreshMarkers()
         mapView?.postInvalidate()
     }
 
@@ -178,12 +352,206 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
     fun resumeMap() = runCatching { mapView?.onResume() }
     fun pauseMap() = runCatching { mapView?.onPause() }
 
+    // ---------------------------------------------------------------- editor edits (all via RouteEditor, all undo-pushed)
+
+    /** Exposed for the long-press handler and the render tests. */
+    fun showWpEditor(i: Int) { selectedWp = i; refreshWpStrip() }
+
+    private fun editWp(f: (List<Waypoint>) -> List<Waypoint>) {
+        val wps = layer.plan?.waypoints ?: return
+        if (selectedWp !in wps.indices) return
+        pushUndo(); emit(f(wps))
+    }
+
+    private fun addWaypointAtCentre() {
+        if (running) return
+        val mv = mapView ?: return actions.log("no map: cannot add a waypoint")
+        val pr = runCatching { mv.projection }.getOrNull() ?: return
+        val c = runCatching { pr.fromPixels(mv.width / 2, mv.height / 2) }.getOrNull() ?: return
+        val wps = layer.plan?.waypoints ?: emptyList()
+        val next = RouteEditor.added(wps, c.latitude, c.longitude)
+            ?: return actions.log("max ${RouteLimits.MAX_WAYPOINTS} waypoints")
+        pushUndo(); selectedWp = next.size - 1; emit(next)
+    }
+
+    private fun undoClicked() {
+        if (running) return
+        val prev = undo.pop()
+        if (prev == null) { actions.log("nothing to undo"); updateUndoBtn(); return }
+        selectedWp = -1; emit(prev)
+    }
+
+    private fun clearPlan() {
+        if (running) return
+        if (layer.plan?.waypoints.isNullOrEmpty()) return
+        pushUndo(); selectedWp = -1; emit(emptyList())
+    }
+
+    private fun savePlanDialog() {
+        if (running) return
+        val plan = layer.plan ?: return actions.log("nothing to save")
+        if (plan.waypoints.isEmpty()) return actions.log("plan is empty")
+        val input = EditText(context).apply { setText(plan.name); hint = "plan name" }
+        AlertDialog.Builder(context).setTitle("Save plan").setView(input)
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Save") { _, _ ->
+                val name = input.text.toString().trim()
+                val p = RoutePlan(name, plan.waypoints)
+                runCatching { PlanStore(storeDir).save(p) }
+                    .onSuccess { actions.log("saved '$name' (${plan.waypoints.size} wp)") ; emitPlan(p) }
+                    .onFailure { actions.log("save failed: ${it.message}") }
+            }.show()
+    }
+
+    private fun openPlanDialog() {
+        if (running) return
+        val store = PlanStore(storeDir)
+        val names = runCatching { store.names() }.getOrDefault(emptyList())
+        if (names.isEmpty()) return actions.log("no saved plans")
+        AlertDialog.Builder(context).setTitle("Open plan")
+            .setItems(names.toTypedArray()) { _, which ->
+                val p = runCatching { store.load(names[which]) }.getOrElse { actions.log("open failed: ${it.message}"); return@setItems }
+                pushUndo(); selectedWp = -1; emitPlan(p)
+                actions.log("opened '${p.name}' (${p.waypoints.size} wp)")
+            }.show()
+    }
+
+    private fun pushUndo() { undo.push(layer.plan?.waypoints ?: emptyList()); updateUndoBtn() }
+    private fun updateUndoBtn() { undoBtn.text = if (undo.size > 0) "Undo ${undo.size}" else "Undo" }
+
+    /** The one mutation exit: apply locally AND tell MainActivity (navPlan = the new plan). */
+    private fun emit(wp: List<Waypoint>) = emitPlan(RoutePlan(layer.plan?.name?.ifEmpty { "Plan" } ?: "Plan", wp))
+    private fun emitPlan(p: RoutePlan) { setPlan(p); actions.planChanged(p) }
+
+    private fun refreshWpStrip() {
+        val wp = layer.plan?.waypoints.orEmpty()
+        if (selectedWp in wp.indices && !running) {
+            val w = wp[selectedWp]
+            wpInfoTv.text = "wp ${selectedWp + 1}/${wp.size}  H ${w.heightM.toInt()}m  " +
+                "v%.1fm/s  hover ${w.hoverSec}s".format(w.speedMps) +
+                if (w.type != WaypointType.NORMAL) "  ${w.type}" else ""
+            wpStrip.visibility = VISIBLE
+        } else wpStrip.visibility = GONE
+    }
+
+    // ---------------------------------------------------------------- waypoint markers (drag in edit mode)
+
+    private fun wpIcon(n: Int): BitmapDrawable {
+        val size = dp(30).coerceAtLeast(24)
+        val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val c = Canvas(bmp)
+        val p = Paint(Paint.ANTI_ALIAS_FLAG)
+        p.color = Color.argb(235, 255, 255, 255); c.drawCircle(size / 2f, size / 2f, size / 2f - 1.5f, p)
+        p.style = Paint.Style.STROKE; p.strokeWidth = 2f; p.color = Color.rgb(200, 40, 40); c.drawCircle(size / 2f, size / 2f, size / 2f - 2f, p)
+        p.style = Paint.Style.FILL; p.color = Color.BLACK
+        p.textSize = size * 0.55f; p.textAlign = Paint.Align.CENTER
+        c.drawText(n.toString(), size / 2f, size / 2f + size * 0.19f, p)
+        return BitmapDrawable(context.resources, bmp).apply { setBounds(0, 0, size, size) }
+    }
+
+    private val dragListener = object : Marker.OnMarkerDragListener {
+        override fun onMarkerDragStart(m: Marker) { if (!running) pushUndo() }
+        override fun onMarkerDrag(m: Marker) {}
+        override fun onMarkerDragEnd(m: Marker) {
+            if (running) return
+            val i = wpMarkers.indexOf(m)
+            if (i < 0 || i >= (layer.plan?.waypoints?.size ?: 0)) return
+            emit(RouteEditor.moved(layer.plan!!.waypoints, i, m.position.latitude, m.position.longitude))
+        }
+    }
+
+    /** Rebuilds the draggable numbered markers after every plan change (edit mode) / freezes them (ROUTE). */
+    private fun refreshMarkers() {
+        val mv = mapView ?: return
+        for (m in wpMarkers) mv.overlays.remove(m)
+        wpMarkers.clear()
+        for ((i, w) in layer.plan?.waypoints.orEmpty().withIndex()) {
+            val mk = Marker(mv).apply {
+                setIcon(wpIcon(i + 1)); setAnchor(0.5f, 0.5f); setPanToView(false)
+                setPosition(GeoPoint(w.lat, w.lon))
+                setDraggable(!running)
+                setOnMarkerDragListener(dragListener)
+            }
+            wpMarkers += mk; mv.overlays.add(mk)
+        }
+        mv.postInvalidate()
+    }
+
+    // ---------------------------------------------------------------- hold-to-activate (NAV1 §6 two-step)
+
+    /** Checklist passed -> the Check button becomes the HOLD-TO-FLY button. */
+    fun enterHoldToFly() {
+        if (running) return
+        checkBtn.visibility = GONE
+        holdBtn.visibility = VISIBLE
+        resetHoldVisual()
+    }
+
+    fun exitHoldToFly() {
+        holding = false; holdHandler.removeCallbacks(holdTick)
+        holdBtn.visibility = GONE
+        if (!running) checkBtn.visibility = VISIBLE
+        resetHoldVisual()
+    }
+
+    private fun resetHoldVisual() {
+        val lp = holdFill.layoutParams; lp.width = 0; holdFill.layoutParams = lp
+        holdTv.text = "HOLD 1.2 s"
+    }
+
+    private fun onHoldTouch(ev: MotionEvent): Boolean {
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> if (!holding) { holding = true; holdDone = false; holdStartMs = SystemClock.uptimeMillis(); holdHandler.post(holdTick) }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> if (holding) {
+                holding = false; holdHandler.removeCallbacks(holdTick)
+                if (!holdDone) actions.log("activation released early")
+                exitHoldToFly()
+            }
+        }
+        return true
+    }
+
+    private val holdTick = object : Runnable {
+        override fun run() {
+            if (!holding) return
+            val f = (SystemClock.uptimeMillis() - holdStartMs).toFloat() / HOLD_MS
+            val lp = holdFill.layoutParams; lp.width = (holdW * f.coerceAtMost(1f)).toInt(); holdFill.layoutParams = lp
+            if (f >= 1f) {
+                holding = false; holdDone = true
+                actions.log("hold complete — activating plan")
+                actions.activate()
+                exitHoldToFly()
+            } else holdHandler.postDelayed(this, 40)
+        }
+    }
+
+    // ---------------------------------------------------------------- edit freeze while the route runs
+
+    /** MainActivity's poll drives this from pilot.mode. true = ROUTE running: editor frozen, Pause/Skip live. */
+    fun setRunning(r: Boolean, force: Boolean = false) {
+        if (running == r && !force) return
+        running = r
+        val en = !r
+        for (b in listOf(addWpBtn, undoBtn, clearBtn, saveBtn, openBtn)) b.isEnabled = en
+        checkBtn.isEnabled = en
+        checkBtn.text = if (r) "route running" else "Check"
+        if (r) { selectedWp = -1; exitHoldToFly(); holdBtn.visibility = GONE } else if (checkBtn.visibility != VISIBLE) checkBtn.visibility = VISIBLE
+        pauseBtn.visibility = if (r) VISIBLE else GONE
+        skipBtn.visibility = if (r) VISIBLE else GONE
+        for (m in wpMarkers) runCatching { m.setDraggable(en) }
+        refreshWpStrip()
+    }
+
+    /** Keeps the Pause/Resume label honest (MainActivity's poll knows the pilot's true state). */
+    fun setPausedUi(p: Boolean) { pausedUi = p; pauseBtn.text = if (p) "Resume" else "Pause" }
+
     // ---------------------------------------------------------------- the one custom overlay
 
     /**
-     * Draws EVERY map content on each pass: geofence circle, track trail, planned route (red,
-     * numbered circles, active leg yellow), home pin, drone triangle (rotated by yaw). All state
-     * is @Volatile / lock-guarded so telemetry threads only need to set fields.
+     * Draws EVERY map content on each pass: geofence circle, track trail, planned route polyline
+     * (active leg yellow), home pin, drone triangle (rotated by yaw). Waypoint circles are drawn
+     * here only when there is no real MapView (headless fallback); live pages use draggable Markers.
+     * All state is @Volatile / lock-guarded so telemetry threads only need to set fields.
      */
     inner class FlightLayer : Overlay() {
         @Volatile var droneLat = Double.NaN
@@ -195,6 +563,7 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
         @Volatile var plan: RoutePlan? = null
         @Volatile var geofenceM = 40f
         @Volatile var activeLeg = -1
+        @Volatile var drawWpDots = false
 
         private val trailLock = Any()
         private val trailDeque = ArrayDeque<GeoPoint>()
@@ -223,6 +592,22 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
             runCatching { drawSafe(c, p) }.onFailure { Log.w("MapPage", "map layer draw failed: $it") }
         }
 
+        /** Long-press a waypoint (>= edit mode only) -> open the bottom editor strip for it. */
+        override fun onLongPress(e: MotionEvent, mv: MapView): Boolean {
+            if (running) return false
+            val wps = plan?.waypoints ?: return false
+            val pr = runCatching { mv.projection }.getOrNull() ?: return false
+            var best = -1; var bestD = Float.MAX_VALUE
+            for ((i, w) in wps.withIndex()) {
+                runCatching { pr.toPixels(GeoPoint(w.lat, w.lon), p1) }
+                val d = hypot((p1.x - e.x).toDouble(), (p1.y - e.y).toDouble()).toFloat()
+                if (d < dp(30).toFloat() && d < bestD) { best = i; bestD = d }
+            }
+            if (best < 0) return false
+            showWpEditor(best)
+            return true
+        }
+
         private fun drawSafe(c: Canvas, p: Projection) {
             // --- geofence circle (translucent white stroke around home) ---
             if (homeKnown && geofenceM > 0f) {
@@ -241,7 +626,7 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
                 c.drawText("H", p1.x.toFloat(), p1.y.toFloat() + dp(3).toFloat(), txt)
             }
 
-            // --- planned route: red polyline + numbered waypoint circles, active leg yellow ---
+            // --- planned route: red polyline (+ active leg yellow), numbered waypoint circles as fallback ---
             val wp = plan?.waypoints.orEmpty()
             if (wp.size >= 1) {
                 paint.style = Paint.Style.STROKE; paint.strokeWidth = dp(3).toFloat()
@@ -259,13 +644,15 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
                         c.drawLine(p1.x.toFloat(), p1.y.toFloat(), p2.x.toFloat(), p2.y.toFloat(), paint)
                     }
                 }
-                val rPx = dp(14).toFloat()   // ~28 px diameter on the density-1 test canvas
-                for ((i, w) in wp.withIndex()) {
-                    p.toPixels(GeoPoint(w.lat, w.lon), p1)
-                    paint.style = Paint.Style.FILL; paint.color = Color.argb(150, 255, 255, 255)
-                    c.drawCircle(p1.x.toFloat(), p1.y.toFloat(), rPx, paint)
-                    txt.color = Color.BLACK; txt.textSize = rPx
-                    c.drawText((i + 1).toString(), p1.x.toFloat(), p1.y.toFloat() + rPx * 0.35f, txt)
+                if (drawWpDots) {
+                    val rPx = dp(14).toFloat()   // ~28 px diameter on the density-1 test canvas
+                    for ((i, w) in wp.withIndex()) {
+                        p.toPixels(GeoPoint(w.lat, w.lon), p1)
+                        paint.style = Paint.Style.FILL; paint.color = Color.argb(150, 255, 255, 255)
+                        c.drawCircle(p1.x.toFloat(), p1.y.toFloat(), rPx, paint)
+                        txt.color = Color.BLACK; txt.textSize = rPx
+                        c.drawText((i + 1).toString(), p1.x.toFloat(), p1.y.toFloat() + rPx * 0.35f, txt)
+                    }
                 }
             }
 

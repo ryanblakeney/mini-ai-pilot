@@ -71,6 +71,7 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
         if (plan.waypoints.isEmpty()) return onDone(false, "plan is empty")
         route = RouteBehavior.forPlan(plan, homeLat, homeLon, onLog)
         setMode(Mode.ROUTE)
+        routeIndex = 0
         onDone(true, "route active")
     }
 
@@ -78,6 +79,11 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
     fun routePause() { if (mode == Mode.ROUTE) route?.pause() }
     fun routeResume() { if (mode == Mode.ROUTE) route?.resume() }
     fun routeSkip() { if (mode == Mode.ROUTE) route?.skip() }
+
+    /** NAV1 C: live progress for the map page (maintained on the pilot tick; -1 when no route). */
+    @Volatile var routeIndex: Int = -1; private set
+    val routePaused get() = mode == Mode.ROUTE && route?.paused == true
+    val routeDwelling get() = mode == Mode.ROUTE && route?.phase == RouteBehavior.Phase.DWELL
 
     fun setMode(m: Mode) {
         if (m == mode) return
@@ -94,7 +100,7 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
     /** STOP: zero command, give the aircraft back to the remote's sticks. Always works, from any thread. */
     fun stop(reason: String) {
         val was = mode
-        mode = Mode.MANUAL; run = false; route = null
+        mode = Mode.MANUAL; run = false; route = null; routeIndex = -1
         val l = link
         try { l?.sendVel(VelCmd.ZERO) } catch (_: Throwable) {}
         try { l?.disableControl() } catch (_: Throwable) {}
@@ -156,8 +162,9 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
         if (rl != null) { targetId = rl; recorder?.event("relock", "track $rl"); onLog("re-locked onto the same person (track $rl)") }
         if (mode == Mode.ROUTE) {
             val r = route
+            if (r != null) routeIndex = r.waypointIndex
             if (r != null && r.finished) {
-                route = null
+                route = null; routeIndex = -1
                 if (r.finishedLand) {
                     onLog("route complete -> landing"); stop("route complete")
                     link?.land { ok, msg -> onLog(if (ok) "landing started" else "land FAILED: $msg") }
