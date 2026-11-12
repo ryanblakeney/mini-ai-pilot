@@ -42,6 +42,7 @@ import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.ArrayDeque
+import java.util.Locale
 import java.util.concurrent.CancellationException
 import kotlin.math.abs
 import kotlin.math.hypot
@@ -421,7 +422,9 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
         val plan = OfflineTiles.bboxPlan(br.latitude, tl.longitude, tl.latitude, br.longitude, z)
         if (plan.refs.isEmpty()) return actions.log("no tiles in view")
         if (plan.skipped > 0) actions.log("area too big: ${plan.requested} tiles — keeping ${plan.refs.size} (stride subset)")
-        val bounds = "${tl.longitude},${br.latitude},${br.longitude},${tl.latitude}"
+        // %.6f not plain Double.toString: tiny near-zero coords would print as exponential
+        // ("8.0E-4") and fail the BOUNDS_RE validation gate in OfflineTiles.createStatements
+        val bounds = String.format(Locale.US, "%.6f,%.6f,%.6f,%.6f", tl.longitude, br.latitude, br.longitude, tl.latitude)
         savingTiles = true; saveAreaBtn.isEnabled = false
         actions.log("offline: ${plan.refs.size} tiles at z$z …")
         val t = Thread {

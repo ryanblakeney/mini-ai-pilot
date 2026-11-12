@@ -144,4 +144,12 @@ class OfflineTilesTest {
             OfflineTiles.createStatements("1.0,2.0,3.0,4.0') ; DROP TABLE tiles;--")
         }
     }
+
+    @Test fun boundsFormattedSixDecimalsPassGate() {
+        // inputs that Double.toString renders in exponential notation (|v| < 1e-3 near the
+        // Greenwich meridian / equator) are normalised by %.6f and must pass BOUNDS_RE
+        OfflineTiles.createStatements(
+            String.format(java.util.Locale.US, "%.6f,%.6f,%.6f,%.6f", -0.0001234, 0.0, 0.0000001, 0.0001)
+        )
+    }
 }
