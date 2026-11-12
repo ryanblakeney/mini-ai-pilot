@@ -62,7 +62,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var pilot: Pilot
     private lateinit var engine: PerceptionEngine
     private lateinit var recorder: Recorder
-    private var airSince: Long? = null; private var groundSince = 0L; private var autoRec = false; private val autoRecDone = false
+    private lateinit var autoRecState: AutoRecordState
 
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
@@ -71,6 +71,7 @@ class MainActivity : AppCompatActivity() {
         Range.c = prefs.getFloat("rangeC", Range.c)
         pilot = Pilot({ s -> Diag.d("pilot", s); runOnUiThread { log(s) } }, { refreshButtons() })
         recorder = Recorder(applicationContext) { s -> Diag.d("rec", s); runOnUiThread { log(s) } }
+        autoRecState = AutoRecordState(isRecording = { recorder.recording }, start = { recorder.start() }, stop = { recorder.stop() }, onLog = { s -> runOnUiThread { log(s) } })
         pilot.recorder = recorder
         pilot.followFt = prefs.getFloat("followFt", 15f)
         pilot.setFenceM(prefs.getFloat("fenceM", 40f))   // stored geofence applied before anything can fly
@@ -378,7 +379,7 @@ class MainActivity : AppCompatActivity() {
         if (!overlay.showTrack) { pilot.targetId = -1; pilot.targetClassWanted = -1; if (pilot.mode == Mode.FOLLOW) pilot.setMode(Mode.HOLD) }
         refreshButtons()
     }
-    private fun toggleRecord() { if (recorder.recording) recorder.stop() else recorder.start(); refreshButtons() }
+    private fun toggleRecord() { if (recorder.recording) { recorder.stop(); autoRecState.manualStopped() } else { recorder.start(); autoRecState.manualStarted() }; refreshButtons() }
     private fun toggleBoxes() { overlay.showBoxes = !overlay.showBoxes; prefs.edit().putBoolean("boxes", overlay.showBoxes).apply(); refreshButtons() }
     /** Stand the selected target at a measured distance, enter it, and the range estimate is scaled to match. */
     private fun calibrateRange() {
@@ -428,6 +429,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun startInner(sim: Boolean) {
         pilot.stop("switching link")
+        autoRecState.reset()
         pcLink?.stopAll("switching link")
         link?.disconnect()
         pcLink?.notifyLinkGone()
@@ -471,9 +473,7 @@ class MainActivity : AppCompatActivity() {
         }
         l.onTelemetry = { t ->
             pilot.tele = t
-            // Auto-record each flight: start when airborne, stop + upload 4 s after landing.
-            if (t.flying) { airSince = airSince ?: t.tMs; groundSince = 0L; if (!recorder.recording && !autoRecDone) { recorder.start(); autoRec = true } }
-            else if (autoRec && recorder.recording) { if (groundSince == 0L) groundSince = t.tMs else if (t.tMs - groundSince > 4000) { recorder.stop(); autoRec = false } }
+            autoRecState.autoRecord(t)   // auto-record each flight (ownership lives in AutoRecordState)
             recorder.telemetry(t)
             server.publish(t)
             pcLink?.onTelemetry(t)
@@ -508,7 +508,7 @@ class MainActivity : AppCompatActivity() {
         setStatus("${l.name}: starting")
         l.connect()
         statusTv.postDelayed(object : Runnable { override fun run() {
-            if (link === l) { setStatus("${l.name}: ${l.status}   mode ${pilot.mode}"); updateMapRouteUi(); statusTv.postDelayed(this, 1000) } } }, 1000)
+            if (link === l) { autoRecState.watchdog(); setStatus("${l.name}: ${l.status}   mode ${pilot.mode}"); updateMapRouteUi(); statusTv.postDelayed(this, 1000) } } }, 1000)
     }
 
     /** Draw one converted camera frame as the preview. */
@@ -528,7 +528,7 @@ class MainActivity : AppCompatActivity() {
         if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN || keyCode == KeyEvent.KEYCODE_VOLUME_UP) { pilot.stop("volume key"); pcLink?.stopAll("volume key"); return true }
         return super.onKeyDown(keyCode, e)
     }
-    override fun onPause() { super.onPause(); mapPage?.pauseMap(); if (pilot.engaged) pilot.stop("app left the screen"); pcLink?.stopAll("app left the screen") }
+    override fun onPause() { super.onPause(); autoRecState.pause(); mapPage?.pauseMap(); if (pilot.engaged) pilot.stop("app left the screen"); pcLink?.stopAll("app left the screen") }
     override fun onResume() { super.onResume(); mapPage?.resumeMap() }
     override fun onDestroy() { pilot.stop("app closing"); pcLink?.stop(); recorder.stop(); engine.stop(); mapPage?.cancelTileSave(); super.onDestroy(); link?.disconnect(); server.stop() }
 }

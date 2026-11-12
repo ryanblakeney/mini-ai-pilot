@@ -23,6 +23,7 @@ class SimLink(private val host: String, private val port: Int = 9930) : FlightLi
     override var onLog: ((String) -> Unit)? = null
     override var onSticks: ((Float, Float, Float, Float) -> Unit)? = null
     @Volatile private var controlOn = false
+    @Volatile private var flyingFlag = false   // set by takeoff()/land(): the sim payload may omit 'flying', and the default must not be forever-true
     @Volatile private var lastYaw = 0f   // latest telemetry heading, for NED->body conversion of PC commands
     @Volatile private var sock: Socket? = null
     @Volatile private var out: DataOutputStream? = null
@@ -68,7 +69,7 @@ class SimLink(private val host: String, private val port: Int = 9930) : FlightLi
             j.optDouble("pitch"), j.optDouble("roll"), j.optDouble("yaw"),
             j.optDouble("lat"), j.optDouble("lon"), j.optDouble("alt"),
             j.optDouble("vn"), j.optDouble("ve"), j.optDouble("vd"),
-            j.optInt("batt", 100), j.optDouble("gimbal"), j.optBoolean("flying", true), j.optInt("sats", 12),
+            j.optInt("batt", 100), j.optDouble("gimbal"), j.optBoolean("flying", flyingFlag), j.optInt("sats", 12),
             homeLat = j.optDouble("homeLat", 0.0), homeLon = j.optDouble("homeLon", 0.0),
             homeSet = j.optBoolean("homeSet", false)))
     }
@@ -86,8 +87,8 @@ class SimLink(private val host: String, private val port: Int = 9930) : FlightLi
         val (f, r, d) = Geo.nedToBody(vn, ve, vd, lastYaw)
         return sendVel(VelCmd(f, r, d, yawRate))
     }
-    override fun takeoff(done: (Boolean, String) -> Unit) = control("takeoff", done)
-    override fun land(done: (Boolean, String) -> Unit) = control("land", done)
+    override fun takeoff(done: (Boolean, String) -> Unit) = control("takeoff") { ok, m -> if (ok) flyingFlag = true; done(ok, m) }
+    override fun land(done: (Boolean, String) -> Unit) = control("land") { ok, m -> if (ok) flyingFlag = false; done(ok, m) }
     override fun goHome(done: (Boolean, String) -> Unit) = control("home", done)
     override fun cancelGoHome(done: (Boolean, String) -> Unit) = control("cancel_home", done)
 
