@@ -34,20 +34,33 @@ object Diag {
         Thread { sender() }.also { it.isDaemon = true }.start()
         streamLogcat()
         d("boot", "Drone Relay ${Build.MANUFACTURER} ${Build.MODEL} Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) abi=${Build.SUPPORTED_ABIS.joinToString()}")
-        try { // why did the last run end?
+        try { // why did the last run end? (each exit reported ONCE: remember the newest timestamp already sent)
             if (Build.VERSION.SDK_INT >= 30) {
                 val am = ctx.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-                am.getHistoricalProcessExitReasons(ctx.packageName, 0, 3).forEach { i ->
+                val sp = ctx.getSharedPreferences("diag", Context.MODE_PRIVATE)
+                val seen = sp.getLong("lastExitTs", 0L)
+                val fresh = am.getHistoricalProcessExitReasons(ctx.packageName, 0, 5).filter { it.timestamp > seen }
+                fresh.sortedBy { it.timestamp }.forEach { i ->
                     d("exit", "previous process: reason=${i.reason} status=${i.status} desc=${i.description} at ${i.timestamp}")
-                    i.traceInputStream?.use { s -> d("exit-trace", String(s.readBytes(), Charsets.UTF_8).take(6000)) }
+                    i.traceInputStream?.use { st -> d("exit-trace", printable(st.readBytes()).take(6000)) }
                 }
+                fresh.maxOfOrNull { it.timestamp }?.let { sp.edit().putLong("lastExitTs", it).apply() }
             }
         } catch (e: Throwable) { d("exit", "exit-info error ${e.message}") }
         try { // our own app's recent system log (includes native 'Fatal signal' lines and SDK errors)
             val p = Runtime.getRuntime().exec(arrayOf("logcat", "-d", "-t", "500", "-v", "threadtime"))
             val txt = p.inputStream.bufferedReader().readText()
-            if (txt.isNotBlank()) d("logcat", "---- last 500 lines ----\n" + txt.takeLast(60000))
+            // drop our own tag: those lines were already streamed live, and re-sending them nests old dumps inside new ones
+            val other = txt.lineSequence().filter { !it.contains("DroneRelay:") }.joinToString("\n")
+            if (other.isNotBlank()) d("logcat", "---- last 500 lines (other tags) ----\n" + other.takeLast(60000))
         } catch (e: Throwable) { d("logcat", "logcat error ${e.message}") }
+    }
+
+    /** Native-crash traces are binary tombstone protos: keep readable runs (frames, lib names, abort messages) only. */
+    internal fun printable(b: ByteArray): String {
+        val txt = String(b, Charsets.UTF_8)
+        if (txt.count { it == '\uFFFD' } * 20 < txt.length) return txt          // already text (Java/ANR traces)
+        return Regex("[\\x20-\\x7E]{6,}").findAll(String(b, Charsets.ISO_8859_1)).joinToString("\n") { it.value }
     }
 
     /** Live stream of this app's own system log (errors/warnings and DJI/USB lines) so SDK-side events are visible as they happen. */
