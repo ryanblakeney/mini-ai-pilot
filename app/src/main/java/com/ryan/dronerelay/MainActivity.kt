@@ -483,5 +483,5 @@ class MainActivity : AppCompatActivity() {
     }
     override fun onPause() { super.onPause(); mapPage?.pauseMap(); if (pilot.engaged) pilot.stop("app left the screen"); pcLink?.stopAll("app left the screen") }
     override fun onResume() { super.onResume(); mapPage?.resumeMap() }
-    override fun onDestroy() { pilot.stop("app closing"); pcLink?.stop(); recorder.stop(); engine.stop(); super.onDestroy(); link?.disconnect(); server.stop() }
+    override fun onDestroy() { pilot.stop("app closing"); pcLink?.stop(); recorder.stop(); engine.stop(); mapPage?.cancelTileSave(); super.onDestroy(); link?.disconnect(); server.stop() }
 }

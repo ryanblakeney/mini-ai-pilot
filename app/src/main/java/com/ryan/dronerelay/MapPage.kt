@@ -25,7 +25,6 @@ import android.widget.TextView
 import androidx.appcompat.app.AlertDialog
 import org.osmdroid.config.Configuration
 import org.osmdroid.tileprovider.IRegisterReceiver
-import org.osmdroid.tileprovider.MapTileProviderBase
 import org.osmdroid.tileprovider.MapTileProviderBasic
 import org.osmdroid.tileprovider.modules.IArchiveFile
 import org.osmdroid.tileprovider.modules.MBTilesFileArchive
@@ -34,6 +33,7 @@ import org.osmdroid.tileprovider.modules.MapTileFileStorageProviderBase
 import org.osmdroid.tileprovider.tilesource.ITileSource
 import org.osmdroid.tileprovider.tilesource.TileSourceFactory
 import org.osmdroid.util.GeoPoint
+import org.osmdroid.util.MapTileIndex
 import org.osmdroid.views.MapView
 import org.osmdroid.views.Projection
 import org.osmdroid.views.overlay.Marker
@@ -42,6 +42,7 @@ import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.ArrayDeque
+import java.util.concurrent.CancellationException
 import kotlin.math.abs
 import kotlin.math.hypot
 
@@ -133,9 +134,10 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
 
     private val offlineFile = File(ctx.applicationContext.filesDir, "offline.mbtiles")
     private val offlineTmp = File(ctx.applicationContext.filesDir, "offline.tmp.mbtiles")
-    private var onlineProvider: MapTileProviderBase? = null   // the provider created at init, kept for restore
     private var offlineOn = false
+    private var offlineToggling = false        // toggle re-entry guard (main thread only)
     @Volatile private var savingTiles = false
+    @Volatile private var tileSaveCancelled = false
 
     private val layer = FlightLayer()
 
@@ -160,8 +162,9 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
         initOsmdroid(ctx)   // MUST precede MapView creation
 
         mapView = runCatching {
-            // Step D: our own provider so an MBTiles archive can be attached later (see ArchivingProvider).
-            val provider = ArchivingProvider(ctx.applicationContext, TileSourceFactory.MAPNIK, emptyList())
+            // Plain ONLINE provider — it never carries archives; the offline MBTiles provider is
+            // built fresh on each toggle (newOfflineTileProvider) and swapped via setTileProvider.
+            val provider = MapTileProviderBasic(ctx.applicationContext, TileSourceFactory.MAPNIK)
             MapView(ctx, provider).apply {
                 setTileSource(TileSourceFactory.MAPNIK)
                 setUseDataConnection(true)
@@ -171,7 +174,6 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
                 overlays.add(layer)
             }
         }.onFailure { Log.w("MapPage", "MapView unavailable (headless env?): $it") }.getOrNull()
-        onlineProvider = runCatching { mapView?.tileProvider }.getOrNull()
         if (mapView != null) addView(mapView, LayoutParams(-1, -1))
         layer.drawWpDots = mapView == null   // markers do the circles when the real map is alive
 
@@ -423,6 +425,7 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
         savingTiles = true; saveAreaBtn.isEnabled = false
         actions.log("offline: ${plan.refs.size} tiles at z$z …")
         val t = Thread {
+            tileSaveCancelled = false
             var written = 0
             val res = runCatching {
                 if (offlineTmp.exists()) offlineTmp.delete()
@@ -430,14 +433,29 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
                 try {
                     written = OfflineTiles.write(
                         exec = exec, refs = plan.refs, bounds = bounds,
-                        fetch = { ref -> fetchTile(ref) },
+                        fetch = { ref ->
+                            // checked BEFORE the write side-effects: a cancelled save leaves the
+                            // existing offline.mbtiles untouched (we are still on the tmp file)
+                            if (tileSaveCancelled) throw CancellationException("offline save cancelled")
+                            fetchTile(ref)
+                        },
                         onProgress = { done ->
                             if (done % 50 == 0 || done == plan.refs.size) post { actions.log("offline $done/${plan.refs.size}") }
                         },
                     )
                 } finally { exec.close() }
-                if (offlineFile.exists()) offlineFile.delete()
-                if (!offlineTmp.renameTo(offlineFile)) error("could not move offline.mbtiles into place")
+                // rename-first: move the current map aside (.bak) instead of deleting it, so a
+                // failed rename of the new file can never leave the user with NO offline map.
+                val bak = File(offlineFile.parentFile, "offline.mbtiles.bak")
+                runCatching { bak.delete() }
+                if (offlineFile.exists() && !offlineFile.renameTo(bak)) error("could not move the existing offline map aside")
+                val moved = runCatching { offlineTmp.renameTo(offlineFile) }.getOrNull() == true
+                if (!moved) {
+                    runCatching { offlineTmp.delete() }
+                    if (!bak.renameTo(offlineFile)) error("could not move offline.mbtiles into place; old map in offline.mbtiles.bak")
+                    error("could not move offline.mbtiles into place")
+                }
+                runCatching { bak.delete() }
             }
             res.onFailure { try { offlineTmp.delete() } catch (ignored: Exception) {} }
             post {
@@ -449,48 +467,74 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
         t.isDaemon = true; t.start()
     }
 
-    /** One OSM tile over HTTP with the policy User-Agent; null on any failure (tile simply skipped). */
+    /** One OSM tile over HTTP with the policy User-Agent; null on any failure (tile simply skipped).
+     *  disconnect() is in a finally so a DNS/IO throw can never leak the connection. */
     private fun fetchTile(ref: OfflineTiles.TileRef): ByteArray? = runCatching {
         Thread.sleep(120)   // OSM tile-usage policy: gentle pacing
         val conn = URL("https://tile.openstreetmap.org/${ref.z}/${ref.x}/${ref.y}.png").openConnection() as HttpURLConnection
-        conn.setRequestProperty("User-Agent", Configuration.getInstance().userAgentValue ?: "DroneRelay/0.8")
-        conn.connectTimeout = 15_000; conn.readTimeout = 15_000
-        val bytes = if (conn.responseCode == 200) conn.inputStream.use { it.readBytes() } else null
-        conn.disconnect()
-        bytes
+        try {
+            conn.setRequestProperty("User-Agent", Configuration.getInstance().userAgentValue ?: "DroneRelay/0.8")
+            conn.connectTimeout = 15_000; conn.readTimeout = 15_000
+            if (conn.responseCode == 200) conn.inputStream.use { it.readBytes() } else null
+        } finally { conn.disconnect() }
     }.getOrNull()
 
+    /** Stop an in-flight saveVisibleArea download (called from MainActivity.onDestroy). The
+     *  worker's fetch lambda throws CancellationException, which fails the runCatching block
+     *  BEFORE the rename step, so the existing offline map survives. */
+    fun cancelTileSave() { tileSaveCancelled = true }
+
     /**
-     * Tile-source toggle. ON: a fresh provider whose archive list is the MBTiles file +
-     * setUseDataConnection(false). OFF: restore the online provider created at init + re-enable data.
-     * osmdroid 6.1.18 GOTCHA: the library has NO MBTilesFileProvider tile source (that class is from
-     * osmdroid's sample app); the supported hook is MBTilesFileArchive attached to the provider's
-     * archive chain — see ArchivingProvider. The archive must setIgnoreTileSource(true) or it only
-     * answers for the tile-source name recorded in the file. Any failure logs and stays online.
+     * Tile-source toggle.
+     * OFF -> ON: the ENTIRE heavy block (SQLite COUNT(*), MBTiles handle open, provider build)
+     * runs on a daemon thread and posts back to main to swap the provider — no disk I/O on the
+     * UI thread. Any failure logs and stays online (setUseDataConnection is never touched before
+     * the swap succeeds).
+     * ON -> OFF: builds a FRESH online provider and swaps that in.
+     * osmdroid 6.1.18 GOTCHA: setTileProvider DETACHES the provider it replaces (module executors
+     * shut down — non-restartable; archives closed). A detached provider can NEVER be reused, so
+     * the init provider must not be restored after offline was installed; a FRESH provider per
+     * switch is the leak-free pattern — osmdroid recycles whatever it replaces.
+     * The library has NO MBTilesFileProvider tile source (sample-app class); the supported hook
+     * is MBTilesFileArchive attached to the archive chain — see OfflineArchivingProvider below.
      */
     private fun toggleOffline() {
         val mv = mapView ?: return actions.log("no map: offline tiles unavailable")
+        if (offlineToggling) return
         if (!offlineOn) {
             val f = offlineFile
             if (!f.exists() || f.length() == 0L) return actions.log("no offline map yet — press Save area first")
-            runCatching {
-                val n = OfflineTiles.countTilesOnDisk(f)
-                if (n <= 0) error("offline.mbtiles holds no tiles")
-                val arch = MBTilesFileArchive.getDatabaseFileArchive(f).apply { setIgnoreTileSource(true) }
-                mv.setTileProvider(ArchivingProvider(context.applicationContext, TileSourceFactory.MAPNIK, listOf(arch)))
-                mv.setUseDataConnection(false)
-                n
-            }.onSuccess { n ->
-                offlineOn = true; offlineBtn.text = "Offline: on"
-                actions.log("offline map ON ($n tiles)")
-                mv.postInvalidate()
-            }.onFailure {
-                actions.log("offline map failed: ${it.message} — staying online")
-                runCatching { mv.setUseDataConnection(true) }
+            offlineToggling = true
+            offlineBtn.isEnabled = false
+            val worker = Thread {
+                // countTilesOnDisk + MBTiles open + provider construction — all off the main thread
+                val res = runCatching {
+                    val n = OfflineTiles.countTilesOnDisk(f)
+                    if (n <= 0) error("offline.mbtiles holds no tiles")
+                    val prov = newOfflineTileProvider(context.applicationContext, f)
+                    n to prov
+                }
+                post {
+                    offlineToggling = false
+                    offlineBtn.isEnabled = true
+                    res.onSuccess { (n, prov) ->
+                        mv.setTileProvider(prov)
+                        mv.setUseDataConnection(false)
+                        offlineOn = true; offlineBtn.text = "Offline: on"
+                        actions.log("offline map ON ($n tiles)")
+                        mv.postInvalidate()
+                    }.onFailure {
+                        actions.log("offline map failed: ${it.message} — staying online")
+                        // never left setUseDataConnection(false) in any failure path: still online
+                    }
+                }
             }
+            worker.isDaemon = true; worker.start()
         } else {
             runCatching {
-                onlineProvider?.let { mv.setTileProvider(it) }
+                // NEVER restore the init provider — it was detached when offline was installed.
+                val online = MapTileProviderBasic(context.applicationContext, TileSourceFactory.MAPNIK)
+                mv.setTileProvider(online)
                 mv.setUseDataConnection(true)
             }.onFailure { actions.log("restore online provider failed: ${it.message}") }
             offlineOn = false; offlineBtn.text = "Offline: off"
@@ -833,17 +877,52 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
 }
 
 /**
- * MapTileProviderBasic whose archive chain includes the given IArchiveFiles (offline MBTiles).
- * GOTCHA (verified on the 6.1.18 artifact): osmdroid-android itself has NO MBTilesFileProvider
- * tile source — that class only exists in osmdroid's sample app. The library's supported hook is
- * MBTilesFileArchive (an IArchiveFile) via createArchiveProvider, whose query uses plain XYZ y.
- * The base constructor runs BEFORE `archives` is initialised, hence the null-safe access.
+ * The MapTileProviderBasic that ACTUALLY serves an MBTiles archive in osmdroid 6.1.18.
+ * 6.1.18 registers IArchiveFiles ONLY in the MapTileFileArchiveProvider constructor, and the base
+ * ctor runs createArchiveProvider BEFORE any subclass property is assigned (the old
+ * ArchivingProvider passed `archives` as a ctor property and silently registered none — the
+ * offline toggle never served tiles). Fix: capture the ctor args in lateinits (lateinit props have
+ * no constructor initializer, so an assignment made during super-init survives), then swap the
+ * empty default archive module out of mTileProviderList once the real archive is known.
  */
-private class ArchivingProvider(
-    ctx: Context,
-    src: ITileSource,
-    private val archives: List<IArchiveFile>?,
-) : MapTileProviderBasic(ctx, src) {
-    override fun createArchiveProvider(receiver: IRegisterReceiver, source: ITileSource): MapTileFileStorageProviderBase =
-        MapTileFileArchiveProvider(receiver, source, archives?.toTypedArray() ?: emptyArray())
+internal class OfflineArchivingProvider(ctx: Context, src: ITileSource) : MapTileProviderBasic(ctx, src) {
+    private lateinit var capReceiver: IRegisterReceiver
+    private lateinit var capSource: ITileSource
+    private lateinit var defaultArchiveModule: MapTileFileStorageProviderBase
+    lateinit var archiveModule: ArchiveModule
+        private set
+
+    override fun createArchiveProvider(r: IRegisterReceiver, s: ITileSource): MapTileFileStorageProviderBase =
+        super.createArchiveProvider(r, s).also { capReceiver = r; capSource = s; defaultArchiveModule = it }
+
+    fun attachArchives(archs: List<IArchiveFile>) {
+        val module = ArchiveModule(capReceiver, capSource, archs.toTypedArray())
+        val i = mTileProviderList.indexOf(defaultArchiveModule)
+        check(i >= 0) { "archive module missing from provider chain" }
+        synchronized(mTileProviderList) { mTileProviderList[i] = module }
+        archiveModule = module
+    }
+
+    /** JVM-test probe: ask our archive module directly for a tile (synchronous). */
+    fun probeArchiveTile(x: Int, y: Int, z: Int): android.graphics.drawable.Drawable? =
+        archiveModule.loadFromArchives(MapTileIndex.getTileIndex(z, x, y))
+}
+
+/** Archive module pinned to OUR archives (never the base-path scan). ignoreTileSource: our
+ *  metadata name is 'offline', not the tile-source name. NOTE: 6.1.18 uses
+ *  MapTileIndex.getTileIndex(zoom, x, y) — there is no MapTileIndex.get(...). */
+internal class ArchiveModule(r: IRegisterReceiver, s: ITileSource, archs: Array<IArchiveFile>) :
+    MapTileFileArchiveProvider(r, s, archs, true) {   // 4th arg = ignoreTileSource
+    fun loadFromArchives(idx: Long): android.graphics.drawable.Drawable? = tileLoader.loadTile(idx)
+}
+
+/** Fresh offline provider for an MBTiles file. Opens the SQLite handle + spins up provider
+ *  threads — call OFF the main thread. getDatabaseFileArchive is platform-nullable and may
+ *  throw SQLiteException; callers wrap in runCatching. */
+internal fun newOfflineTileProvider(app: Context, mbtiles: File): OfflineArchivingProvider {
+    val arch = MBTilesFileArchive.getDatabaseFileArchive(mbtiles)
+        ?: error("could not open ${mbtiles.name} as MBTiles")
+    arch.setIgnoreTileSource(true)
+    return OfflineArchivingProvider(app, TileSourceFactory.MAPNIK)
+        .apply { attachArchives(listOf(arch)) }
 }
