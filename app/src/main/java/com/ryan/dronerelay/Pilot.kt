@@ -4,7 +4,7 @@ import android.os.Handler
 import android.os.Looper
 import java.util.Locale
 
-enum class Mode { MANUAL, HOLD, FOLLOW, POLICY, SCAN }
+enum class Mode { MANUAL, HOLD, FOLLOW, POLICY, SCAN, ROUTE }
 
 /**
  * The supervisor. Perception + a behaviour propose; the safety layer disposes; the link sends. Runs at 20 Hz while engaged.
@@ -33,6 +33,7 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
     private var thread: Thread? = null
     @Volatile private var run = false
     private var follow = FollowBehavior({ followFt / Range.FT })
+    @Volatile private var route: RouteBehavior? = null   // NAV1: active plan in ROUTE mode, null when none loaded
     private var homeLat = 0.0; private var homeLon = 0.0; private var homeKnown = false
     private val main = Handler(Looper.getMainLooper())
     var recorder: Recorder? = null
@@ -63,6 +64,28 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
         }
     }
 
+    /** Fly a plan (NAV1). Must already be engaged (hovering): the plan replaces the hover hold. UI thread. */
+    fun startRoute(plan: RoutePlan, onDone: (Boolean, String) -> Unit) {
+        if (!engaged) return onDone(false, "engage first")
+        if (tele == null) return onDone(false, "no telemetry yet")
+        if (!homeKnown) return onDone(false, "home not set")
+        if (plan.waypoints.isEmpty()) return onDone(false, "plan is empty")
+        route = RouteBehavior.forPlan(plan, homeLat, homeLon, onLog)
+        setMode(Mode.ROUTE)
+        routeIndex = 0
+        onDone(true, "route active")
+    }
+
+    /** ROUTE controls (UI thread; the behaviour fields are volatile, read on the pilot tick). */
+    fun routePause() { if (mode == Mode.ROUTE) route?.pause() }
+    fun routeResume() { if (mode == Mode.ROUTE) route?.resume() }
+    fun routeSkip() { if (mode == Mode.ROUTE) route?.skip() }
+
+    /** NAV1 C: live progress for the map page (maintained on the pilot tick; -1 when no route). */
+    @Volatile var routeIndex: Int = -1; private set
+    val routePaused get() = mode == Mode.ROUTE && route?.paused == true
+    val routeDwelling get() = mode == Mode.ROUTE && route?.phase == RouteBehavior.Phase.DWELL
+
     fun setMode(m: Mode) {
         if (m == mode) return
         if (m == Mode.FOLLOW) follow = FollowBehavior({ followFt / Range.FT })
@@ -71,13 +94,14 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
             if (p == null || !p.available) { onLog("policy not available"); return }
             if (t != null) { val (n, e) = Geo.northEast(homeLat, homeLon, t.lat, t.lon); p.setHold(n, e, t.altM.toFloat()) }
         }
+        if (m == Mode.ROUTE && route == null) { onLog("no route loaded"); return }
         mode = m; onLog("mode -> $m"); recorder?.event("mode", m.name); post()
     }
 
     /** STOP: zero command, give the aircraft back to the remote's sticks. Always works, from any thread. */
     fun stop(reason: String) {
         val was = mode
-        mode = Mode.MANUAL; run = false
+        mode = Mode.MANUAL; run = false; route = null; routeIndex = -1
         val l = link
         try { l?.sendVel(VelCmd.ZERO) } catch (_: Throwable) {}
         try { l?.disableControl() } catch (_: Throwable) {}
@@ -133,10 +157,22 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
         val ob = obstacle
         if (mode == Mode.SCAN) updateRoster(heading, now)
         val obs = Observation(t, now, target, ob, n, e, heading, tracks)
-        val beh: Behavior = when (mode) { Mode.FOLLOW -> follow; Mode.SCAN -> ScanBehavior; Mode.POLICY -> policy ?: HoldBehavior; else -> HoldBehavior }
+        val beh: Behavior = when (mode) { Mode.FOLLOW -> follow; Mode.SCAN -> ScanBehavior; Mode.POLICY -> policy ?: HoldBehavior; Mode.ROUTE -> route ?: HoldBehavior; else -> HoldBehavior }
         var cmd = beh.step(obs)
         val rl = (beh as? FollowBehavior)?.consumeReLock()
         if (rl != null) { targetId = rl; recorder?.event("relock", "track $rl"); onLog("re-locked onto the same person (track $rl)") }
+        if (mode == Mode.ROUTE) {
+            val r = route
+            if (r != null) routeIndex = r.waypointIndex
+            if (r != null && r.finished) {
+                route = null; routeIndex = -1
+                if (r.finishedLand) {
+                    onLog("route complete -> landing"); stop("route complete")
+                    link?.land { ok, msg -> onLog(if (ok) "landing started" else "land FAILED: $msg") }
+                } else { onLog("route complete -> hover"); setMode(Mode.HOLD) }
+                return
+            }
+        }
         if (beh.finished) { onLog("target lost too long -> hover"); targetId = -1; targetClassWanted = -1; setMode(Mode.HOLD); cmd = VelCmd.ZERO }
         if (avoid) cmd = AvoidModifier.apply(cmd, ob, now, s.cfg)
         lastProposed = cmd

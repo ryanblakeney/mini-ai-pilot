@@ -17,13 +17,19 @@ android {
         minSdk 26
         targetSdk 33
         versionCode Integer.parseInt(new Date().format('yyMMddHH'))
-        versionName "0.6.2-dev"
+        versionName "0.9.0"
         ndk { abiFilters 'arm64-v8a' }
         manifestPlaceholders = [DJI_APP_KEY: appKey]
         multiDexEnabled true
     }
     compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
     kotlinOptions { jvmTarget = '17' }
+    testOptions {
+        unitTests.includeAndroidResources = true
+        unitTests.all {
+            systemProperty 'screenshots.dir', new File(rootDir, 'docs/screenshots').absolutePath
+        }
+    }
     packagingOptions {
         jniLibs { useLegacyPackaging = true }
         doNotStrip "*/*/libdjivideo.so"
@@ -52,7 +58,9 @@ dependencies {
     implementation 'com.dji:dji-sdk:4.18'
     implementation 'org.apache.httpcomponents:httpclient-android:4.3.5.1'
     implementation 'com.microsoft.onnxruntime:onnxruntime-android:1.20.0'
+    implementation 'org.osmdroid:osmdroid-android:6.1.18'
     testImplementation 'junit:junit:4.13.2'
     testImplementation 'org.json:json:20240303'
+    testImplementation 'org.robolectric:robolectric:4.13'
     compileOnly 'com.dji:dji-sdk-provided:4.18'
 }

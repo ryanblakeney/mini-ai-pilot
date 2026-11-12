@@ -1,0 +1,125 @@
+package com.ryan.dronerelay
+
+import android.app.Application
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Rect
+import android.view.View
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import java.io.File
+import java.io.FileOutputStream
+
+/**
+ * Lays out the DJI Fly-style HUD at two Fold-7-ish landscape sizes (density 1 so 1 px == 1 dp):
+ * cover screen ~954x415dp and inner screen ~1020x394dp. Asserts every control is on screen, >=48dp,
+ * and that STOP never collides with the button columns, telemetry strip, top bar or the open panel.
+ * Renders real screenshots (View.draw -> Canvas -> Bitmap -> PNG) into docs/screenshots/.
+ * NATIVE graphics mode is REQUIRED for the screenshots: in Robolectric's default LEGACY mode view
+ * drawing is a no-op stub, so the PNGs would be empty.
+ */
+@RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@Config(sdk = [34], application = Application::class, qualifiers = "land")
+class HudRenderTest {
+    private fun stubActions() = HudActions(
+        engage = {}, takeoff = {}, land = {}, rth = {}, stop = {}, record = {}, track = {},
+        follow = {}, scan = {}, mode = {}, avoid = {}, boxes = {}, followMinus = {}, followPlus = {},
+        calibrate = {}, fenceMinus = {}, fencePlus = {}, connect = {}, map = {}, legacyLayout = {}
+    )
+
+    private fun rectOf(v: View): Rect {
+        // Robolectric's getLocationOnScreen ignores the (detached) parent chain, so accumulate
+        // left/top (+ translation) up to the HUD root. Same rect the on-screen view would report.
+        var x = 0; var y = 0
+        var cur: View? = v
+        while (cur != null) {
+            x += cur.left + cur.translationX.toInt()
+            y += cur.top + cur.translationY.toInt()
+            cur = cur.parent as? View
+        }
+        return Rect(x, y, x + v.width, y + v.height)
+    }
+
+    private fun build(ctx: Context, w: Int, h: Int): FlyHud {
+        val hud = FlyHud(ctx, stubActions())
+        hud.setVideo(View(ctx).apply { setBackgroundColor(Color.rgb(40, 60, 40)) })
+        hud.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY))
+        hud.layout(0, 0, w, h)
+        return hud
+    }
+
+    private fun fakeState(h: FlyHud) {
+        h.statusTv.text = "USB: connected   mode HOLD   [batt low]"
+        h.batteryTv.text = "72%"; h.satsTv.text = "GPS 14"; h.signalTv.text = "video 128442"
+        h.recDotTv.visibility = View.VISIBLE
+        h.engageBtn.text = "ENGAGED: HOLD"
+        h.rthBtn.text = "Cancel return"
+        h.telemTv.text = "H 12.4m  D 34m     H.S. 1.8m/s  V.S. -0.4m/s"
+        h.diagTv.text = "PC: connected   link: USB   v0.7.0"
+        h.panelTelemTv.text = "alt 12.4 m  v(N,E,D) 0.2 -1.8 0.4  yaw 210  batt 72%  gimbal 0  sats 14  FLYING RTH"
+        h.logTv.text = "12:00:01 engaged\n12:00:04 target: person #3"
+    }
+
+    private fun shot(h: FlyHud, w: Int, hgt: Int, name: String) {
+        val dir = File(System.getProperty("screenshots.dir") ?: "docs/screenshots")
+        dir.mkdirs()
+        val bmp = Bitmap.createBitmap(w, hgt, Bitmap.Config.ARGB_8888)
+        bmp.eraseColor(Color.BLACK)
+        h.draw(Canvas(bmp))
+        FileOutputStream(File(dir, name)).use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+        assertTrue("screenshot written", File(dir, name).length() > 1000)
+    }
+
+    private fun assertLayout(w: Int, hgt: Int, png: String, panelOpen: Boolean, popupOpen: Boolean) {
+        val hud = build(RuntimeEnvironment.getApplication(), w, hgt)
+        fakeState(hud)
+        if (popupOpen) hud.toggleFollowPopup()
+        if (panelOpen) hud.openPanel(animate = false)
+        // re-measure: the popup/panel were GONE during build(), so they need a fresh measure to get real sizes
+        hud.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(hgt, View.MeasureSpec.EXACTLY))
+        hud.layout(0, 0, w, hgt)
+
+        val core = listOf(hud.engageBtn, hud.takeoffBtn, hud.landBtn, hud.rthBtn, hud.recBtn, hud.trackBtn, hud.followBtn, hud.scanBtn, hud.gearBtn, hud.stopBtn)
+        for (v in core) {
+            val r = rectOf(v)
+            assertTrue("control ${r.toShortString()} inside ${w}x$hgt", r.left >= 0 && r.top >= 0 && r.right <= w && r.bottom <= hgt)
+            assertTrue("control ${r.toShortString()} is >=48dp (${r.width()}x${r.height()})", r.width() >= 48 && r.height() >= 48)
+        }
+        val stop = rectOf(hud.stopBtn)
+        val blockers = listOf(hud.leftCol, hud.rightCol, hud.telemTv, hud.topBar) +
+            (if (popupOpen) listOf(hud.followPopup) else emptyList()) +
+            (if (panelOpen) listOf(hud.panel) else emptyList())
+        for (b in blockers) assertFalse("STOP overlaps ${b.javaClass.simpleName}", Rect.intersects(stop, rectOf(b)))
+        if (popupOpen) {
+            val p = rectOf(hud.followPopup)
+            assertTrue("popup inside", p.left >= 0 && p.top >= 0 && p.right <= w && p.bottom <= hgt)
+        }
+        if (panelOpen) {
+            val p = rectOf(hud.panel)
+            assertTrue("panel inside", p.left >= 0 && p.top >= 0 && p.right <= w && p.bottom <= hgt)
+        }
+        shot(hud, w, hgt, png)
+    }
+
+    @Test fun coverScreen() = assertLayout(954, 415, "hud_cover.png", panelOpen = false, popupOpen = false)
+    @Test fun innerScreen() = assertLayout(1020, 394, "hud_inner.png", panelOpen = false, popupOpen = false)
+    @Test fun coverScreenPanelOpen() = assertLayout(954, 415, "hud_cover_panel.png", panelOpen = true, popupOpen = false)
+    @Test fun innerScreenFollowPopup() = assertLayout(1020, 394, "hud_inner_follow.png", panelOpen = false, popupOpen = true)
+
+    @Test fun mapButtonOnScreenNotColliding() {
+        val hud = build(RuntimeEnvironment.getApplication(), 954, 415)
+        val m = rectOf(hud.mapBtn)
+        assertTrue("map button on screen", m.left >= 0 && m.top >= 0 && m.right <= 954 && m.bottom <= 415)
+        assertTrue("map button >=48dp (${m.width()}x${m.height()})", m.width() >= 48 && m.height() >= 48)
+        assertFalse("map button does not collide with gear", Rect.intersects(m, rectOf(hud.gearBtn)))
+        assertFalse("map button does not collide with STOP", Rect.intersects(m, rectOf(hud.stopBtn)))
+    }
+}

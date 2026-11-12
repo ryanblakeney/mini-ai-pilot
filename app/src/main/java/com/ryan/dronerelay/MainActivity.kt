@@ -12,21 +12,26 @@ import android.view.WindowManager
 import android.widget.*
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import java.text.SimpleDateFormat
 import java.util.*
+import kotlin.math.sqrt
 
 /**
  * Drone Relay: connection, live video with detections, and the flight controls.
  * Safety design: STOP (on screen, or either volume key) always works, releases the aircraft back to the remote's sticks, and the
  * app also stops if it leaves the screen, loses telemetry, or sees the remote's sticks move. Nothing flies until ENGAGE is confirmed.
+ * Two layouts: the DJI Fly-style full-screen HUD (default) and the legacy scrollable screen (pref layout=legacy).
  */
 class MainActivity : AppCompatActivity() {
     private lateinit var statusTv: TextView
-    private lateinit var telemTv: TextView
-    private lateinit var visionTv: TextView
-    private lateinit var logTv: TextView
+    private var telemTv: TextView? = null
+    private var visionTv: TextView? = null
+    private var logTv: TextView? = null
     private lateinit var tex: TextureView
-    private lateinit var simHost: EditText
+    private var simHost: EditText? = null
     private lateinit var simImg: ImageView
     private lateinit var overlay: Overlay
     private lateinit var rthBtn: Button
@@ -37,6 +42,13 @@ class MainActivity : AppCompatActivity() {
     private lateinit var trackBtn: Button
     private lateinit var distTv: TextView
     private lateinit var fenceTv: TextView
+    private var hud: FlyHud? = null
+    private var mapPage: MapPage? = null
+    private var showingMap = false
+    private var lastMapMs = 0L
+    /** Route the user is editing/flies (NAV1 C wires it). Kept here so the map page can draw it. */
+    var navPlan: RoutePlan? = null
+    private val useFlyLayout get() = prefs.getString("layout", "fly") != "legacy"
     private val prefs by lazy { getSharedPreferences("relay", MODE_PRIVATE) }
     private var link: FlightLink? = null
     private var dji: DjiLink? = null
@@ -65,15 +77,211 @@ class MainActivity : AppCompatActivity() {
         engine = PerceptionEngine(applicationContext, { s -> Diag.d("vision", s); runOnUiThread { log(s) } }) { tracks, dets, ob, stats ->
             pilot.onPerception(tracks, ob)
             overlay.tracks = tracks; overlay.dets = dets; overlay.targetId = pilot.targetId; overlay.goalFt = pilot.followFt
-            runOnUiThread { visionTv.text = stats + (ob?.let { "  obstacle F%.2f L%.2f R%.2f".format(it.front, it.left, it.right) } ?: "  (no depth)"); overlay.invalidate() }
+            runOnUiThread { visionTv?.text = stats + (ob?.let { "  obstacle F%.2f L%.2f R%.2f".format(it.front, it.left, it.right) } ?: "  (no depth)"); overlay.invalidate() }
         }
         engine.start()
 
+        if (useFlyLayout) buildFlyHud() else buildLegacyUi()
+        server.start()
+        pcLink = PcLink({ link }, { s -> Diag.d("pc", s); runOnUiThread { log(s) } }, { pilot.engaged })
+        pcLink!!.start()
+        logTv?.text = logLines.joinToString("\n")
+        Diag.d("ui", "MainActivity created (" + (if (useFlyLayout) "fly hud" else "legacy") + ")")
+        refreshButtons()
+    }
+
+    // ---------------------------------------------------------------- new DJI Fly-style HUD
+    private fun buildFlyHud() {
+        tex = TextureView(this); simImg = ImageView(this).apply { visibility = View.GONE }
+        overlay = Overlay(this) { nx, ny -> pickTarget(nx, ny) }
+        overlay.showBoxes = prefs.getBoolean("boxes", true); overlay.showTrack = prefs.getBoolean("track", true)
+        val video = FrameLayout(this)
+        video.addView(tex, FrameLayout.LayoutParams(-1, -1))
+        video.addView(simImg, FrameLayout.LayoutParams(-1, -1))
+        video.addView(overlay, FrameLayout.LayoutParams(-1, -1))
+        val h = FlyHud(this, HudActions(
+            engage = { confirmEngage() },
+            takeoff = { confirm("Take off?", "The aircraft will take off and hover. Area clear, props on?") { link?.takeoff { ok, m -> log("takeoff: $m") } } },
+            land = { confirm("Land now?", "The aircraft will descend and land where it is.") { pilot.stop("landing"); link?.land { ok, m -> log("land: $m") } } },
+            rth = { rth() },
+            stop = { pilot.stop("STOP pressed"); pcLink?.stopAll("STOP pressed") },
+            record = { toggleRecord() },
+            track = { toggleTrack() },
+            follow = { cls -> follow(cls) },
+            scan = { needEngaged { pilot.setMode(Mode.SCAN) } },
+            mode = { m -> needEngaged { pilot.setMode(m) } },
+            avoid = { pilot.avoid = !pilot.avoid; refreshButtons() },
+            boxes = { toggleBoxes() },
+            followMinus = { setFollowFt(pilot.followFt - 5f) },
+            followPlus = { setFollowFt(pilot.followFt + 5f) },
+            calibrate = { calibrateRange() },
+            fenceMinus = { setFence(pilot.fenceM - 5f) },
+            fencePlus = { setFence(pilot.fenceM + 5f) },
+            connect = { sim -> start(sim) },
+            map = { showMap() },
+            legacyLayout = { prefs.edit().putString("layout", "legacy").apply(); recreate() }
+        ))
+        h.setVideo(video)
+        // Wire the shared fields onto HUD widgets so every existing handler keeps working unchanged.
+        hud = h
+        statusTv = h.statusTv
+        telemTv = h.panelTelemTv          // the full monospace dump lives inside the settings panel
+        visionTv = h.visionTv
+        logTv = h.logTv
+        simHost = h.simHost
+        engageBtn = h.engageBtn; rthBtn = h.rthBtn; recBtn = h.recBtn; trackBtn = h.trackBtn
+        avoidBtn = h.panelAvoidBtn; boxesBtn = h.panelBoxesBtn; distTv = h.panelDistTv; fenceTv = h.panelFenceTv
+        // NAV1 §1: root stacks [FlyHud, MapPage]. No setContentView swap — video surface and links stay alive under the map.
+        val mp = MapPage(this, MapActions(
+            video = { showHud() },
+            stop = { pilot.stop("STOP pressed"); pcLink?.stopAll("STOP pressed") },
+            log = { s -> Diag.d("map", s); log(s) },
+            planChanged = { p -> navPlan = p; mapPage?.setPlan(p) },
+            check = { showChecklist() },
+            activate = { startAttempt() },
+            pauseToggle = { if (pilot.routePaused) pilot.routeResume() else pilot.routePause(); updateMapRouteUi() },
+            skip = { pilot.routeSkip() }
+        ))
+        mp.visibility = View.GONE
+        mapPage = mp
+        val root = FrameLayout(this)
+        root.addView(h, FrameLayout.LayoutParams(-1, -1))
+        root.addView(mp, FrameLayout.LayoutParams(-1, -1))
+        setContentView(root)
+        // immersive: hide system bars, transient on swipe
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            hide(WindowInsetsCompat.Type.systemBars())
+        }
+    }
+
+    // ---------------------------------------------------------------- page switching (NAV1 §1)
+    private fun showMap() {
+        val mp = mapPage ?: return
+        mp.setStatus(statusTv.text.toString())
+        mp.setPlan(navPlan)
+        mp.setGeofenceM(pilot.fenceM)
+        mp.setRunning(pilot.mode == Mode.ROUTE, force = true)
+        mp.visibility = View.VISIBLE
+        mp.bringToFront()
+        showingMap = true
+    }
+
+    private fun showHud() {
+        mapPage?.visibility = View.GONE
+        hud?.bringToFront()
+        showingMap = false
+    }
+
+    // ---------------------------------------------------------------- NAV1 Step C: pre-flight, activation, runtime controls
+
+    /** The Check dialog (NAV1 §5): one green/red line per auto item + the mandatory airspace tick. */
+    private fun showChecklist() {
+        val plan = navPlan ?: return log("plan: add waypoints (+ WP) or Open a saved plan first")
+        if (plan.waypoints.isEmpty()) return log("plan is empty")
+        if (pilot.mode == Mode.ROUTE) return log("route already running")
+        val t = pilot.tele
+        val maxDist = prefs.getFloat("navMaxDistM", RouteLimits.MAX_DIST_DEFAULT_M).coerceIn(10f, 200f)
+        val battMin = prefs.getInt("navBattMin", RouteLimits.BATTERY_ACTIVATE_MIN)
+        val items = RoutePreflight.check(plan, t, t?.homeSet == true, pilot.fenceM, maxDist, battMin, System.currentTimeMillis())
+        val autoOk = RoutePreflight.allClear(items.map { if (it.manual) it.copy(pass = true) else it })
+        val failed = items.filter { !it.pass && !it.manual }
+        if (failed.isNotEmpty()) log("preflight: " + failed.joinToString { it.id })
+        val pad = (14 * resources.displayMetrics.density).toInt()
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(pad, pad / 2, pad, 0) }
+        for (it in items.filter { !it.manual }) col.addView(TextView(this).apply {
+            text = (if (it.pass) "PASS  " else "FAIL  ") + it.label
+            setTextColor(if (it.pass) Color.rgb(0, 150, 0) else Color.rgb(200, 30, 30)); textSize = 12.5f
+        })
+        val air = items.first { it.manual }
+        val cb = CheckBox(this).apply { text = air.label; textSize = 12.5f }
+        col.addView(cb)
+        val dlg = AlertDialog.Builder(this).setTitle("Pre-flight — ${plan.name}")
+            .setView(ScrollView(this).apply { addView(col) })
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Fly plan (hold)") { _, _ -> mapPage?.enterHoldToFly() }
+            .create()
+        dlg.setOnShowListener {
+            val fly = dlg.getButton(AlertDialog.BUTTON_POSITIVE)
+            fly.isEnabled = autoOk && cb.isChecked
+            cb.setOnCheckedChangeListener { _, _ -> fly.isEnabled = autoOk && cb.isChecked }
+        }
+        dlg.show()
+    }
+
+    /** Hold completed (1.2 s). Engage first when needed (the normal confirm runs), then start the plan. */
+    private fun startAttempt() {
+        val plan = navPlan ?: return log("no plan loaded")
+        if (plan.waypoints.isEmpty()) return log("plan is empty")
+        if (pilot.mode == Mode.ROUTE) return log("route already running")
+        if (!pilot.engaged) {
+            if (pcLink?.engaged == true) { log("PC link has control"); return }
+            confirm("Take control to fly the plan?", "The app will take the sticks, hover, then fly '${plan.name}' (${plan.waypoints.size} wp). STOP (red button or either volume key) always wins.") {
+                pilot.engage { ok, m -> runOnUiThread {
+                    if (ok) startRouteNow(plan) else { log("engage failed: $m"); refreshButtons() }
+                } }
+            }
+        } else startRouteNow(plan)
+    }
+
+    private fun startRouteNow(plan: RoutePlan) {
+        pilot.startRoute(plan) { ok, msg -> runOnUiThread {
+            log(if (ok) "route active: ${plan.name}" else "startRoute failed: $msg")
+            updateMapRouteUi()
+        } }
+    }
+
+    /** Driven by the 1 s status Runnable (and startRoute/pause actions): ROUTE progress + edit freeze. */
+    private fun updateMapRouteUi() {
+        val mp = mapPage ?: return
+        if (pilot.mode == Mode.ROUTE) {
+            val n = navPlan?.waypoints?.size ?: 0
+            mp.setActiveLeg(pilot.routeIndex)
+            mp.setStatus("ROUTE wp ${pilot.routeIndex + 1}/$n" + when {
+                pilot.routePaused -> "  PAUSED"; pilot.routeDwelling -> "  DWELL"; else -> "" })
+            mp.setRunning(true)
+            mp.setPausedUi(pilot.routePaused)
+            if (showingMap) statusTv.text = mp.statusTv.text
+        } else {
+            mp.setActiveLeg(-1)
+            mp.setRunning(false)
+            if (showingMap) mp.setStatus(statusTv.text.toString())
+        }
+    }
+
+    /** Bottom-left strip: H, D (haversine to home), H.S., V.S. (DJI convention: +up = -velD). */
+    private fun updateFlyChrome(t: Telemetry) {
+        val h = hud ?: return
+        h.batteryTv.text = "${t.batteryPct}%"
+        h.satsTv.text = "GPS ${t.sats}"
+        h.signalTv.text = dji?.let { "video ${it.videoPackets}" } ?: "sim link"
+        h.recDotTv.visibility = if (recorder.recording) View.VISIBLE else View.INVISIBLE
+        val hs = sqrt(t.velN * t.velN + t.velE * t.velE)
+        val d = if (t.homeSet) "%.0fm".format(homeDistM(t)) else "--"
+        h.telemTv.text = String.format(Locale.US, "H %.1fm  D %-7s H.S. %.1fm/s  V.S. %+.1fm/s", t.altM, d, hs, -t.velD)
+        h.diagTv.text = "PC: " + (pcLink?.let { if (it.connected) "connected" + (if (it.engaged) " [ENG]" else "") else "down" } ?: "off") +
+            "   link: " + (link?.name ?: "none") + "   " + h.verTv.text
+        if (showingMap && pilot.mode != Mode.ROUTE) mapPage?.setStatus(statusTv.text.toString())
+    }
+
+    private fun homeDistM(t: Telemetry): Double {
+        val r = 6_371_000.0
+        val dLat = Math.toRadians(t.lat - t.homeLat); val dLon = Math.toRadians(t.lon - t.homeLon)
+        val a = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+            Math.cos(Math.toRadians(t.homeLat)) * Math.cos(Math.toRadians(t.lat)) * Math.sin(dLon / 2) * Math.sin(dLon / 2)
+        return 2 * r * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a))
+    }
+
+    // ---------------------------------------------------------------- legacy scrollable screen (kept reachable via pref layout=legacy)
+    private fun buildLegacyUi() {
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(16, 24, 16, 8); setBackgroundColor(Color.rgb(24, 24, 28)) }
-        statusTv = TextView(this).apply { textSize = 17f; text = "Drone Relay 0.6.2-dev" ; setTextColor(Color.WHITE) }
-        telemTv = TextView(this).apply { textSize = 12f; typeface = android.graphics.Typeface.MONOSPACE; setTextColor(Color.LTGRAY) }
-        visionTv = TextView(this).apply { textSize = 12f; setTextColor(Color.LTGRAY) }
-        root.addView(statusTv); root.addView(telemTv); root.addView(visionTv)
+        statusTv = TextView(this).apply { textSize = 17f; text = "Drone Relay 0.6" ; setTextColor(Color.WHITE) }
+        val telem = TextView(this).apply { textSize = 12f; typeface = android.graphics.Typeface.MONOSPACE; setTextColor(Color.LTGRAY) }
+        telemTv = telem
+        val vis = TextView(this).apply { textSize = 12f; setTextColor(Color.LTGRAY) }
+        visionTv = vis
+        root.addView(statusTv); root.addView(telem); root.addView(vis)
 
         val video = AspectFrame(this)
         tex = TextureView(this); video.addView(tex, FrameLayout.LayoutParams(-1, -1))
@@ -84,19 +292,20 @@ class MainActivity : AppCompatActivity() {
 
         fun row(vararg v: View) = LinearLayout(this).apply { v.forEach { addView(it, LinearLayout.LayoutParams(0, -2, 1f)) } }
         fun btn(t: String, f: () -> Unit) = Button(this).apply { text = t; textSize = 12f; isAllCaps = false; setOnClickListener { f() } }
-        simHost = EditText(this).apply { hint = "laptop IP (sim)"; textSize = 12f }
+        val host = EditText(this).apply { hint = "laptop IP (sim)"; textSize = 12f }
+        simHost = host
         val aircraftBtn = btn("Aircraft") { start(false) }
         aircraftBtn.setOnLongClickListener { devSimDialog(); true }   // DEV: FC-simulator bench dialog (props-off only)
-        root.addView(row(aircraftBtn, btn("Simulator") { start(true) }, simHost))
+        root.addView(row(aircraftBtn, btn("Simulator") { start(true) }, host))
         engageBtn = btn("ENGAGE (hover)") { confirmEngage() }
         avoidBtn = btn("Avoid: off") { pilot.avoid = !pilot.avoid; refreshButtons() }
-        recBtn = btn("Record: off") { if (recorder.recording) recorder.stop() else recorder.start(); refreshButtons() }
+        recBtn = btn("Record: off") { toggleRecord() }
         root.addView(row(engageBtn, btn("Hold") { needEngaged { pilot.setMode(Mode.HOLD) } }, btn("Policy") { needEngaged { pilot.setMode(Mode.POLICY) } }))
         root.addView(row(btn("Follow person") { follow(0) }, btn("Follow bike") { follow(1) }, btn("Follow car") { follow(2) }, btn("Look around") { needEngaged { pilot.setMode(Mode.SCAN) } }))
         rthBtn = btn("Return home") { rth() }
         root.addView(row(btn("Take off") { confirm("Take off?", "The aircraft will take off and hover. Area clear, props on?") { link?.takeoff { ok, m -> log("takeoff: $m") } } },
             btn("Land") { confirm("Land now?", "The aircraft will descend and land where it is.") { pilot.stop("landing"); link?.land { ok, m -> log("land: $m") } } }, rthBtn))
-        boxesBtn = btn("Boxes") { overlay.showBoxes = !overlay.showBoxes; prefs.edit().putBoolean("boxes", overlay.showBoxes).apply(); refreshButtons() }
+        boxesBtn = btn("Boxes") { toggleBoxes() }
         trackBtn = btn("Track") { toggleTrack() }
         root.addView(row(boxesBtn, trackBtn, avoidBtn, recBtn))
         distTv = TextView(this).apply { textSize = 14f; setTextColor(Color.WHITE); gravity = android.view.Gravity.CENTER }
@@ -108,17 +317,13 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { pilot.stop("STOP pressed"); pcLink?.stopAll("STOP pressed") }
         }
         root.addView(stop, LinearLayout.LayoutParams(-1, 220).apply { topMargin = 12; bottomMargin = 8 })
-        logTv = TextView(this).apply { textSize = 10f; setTextColor(Color.GRAY) }
-        root.addView(ScrollView(this).apply { addView(logTv) }, LinearLayout.LayoutParams(-1, 600))
+        val l = TextView(this).apply { textSize = 10f; setTextColor(Color.GRAY) }
+        logTv = l
+        root.addView(ScrollView(this).apply { addView(l) }, LinearLayout.LayoutParams(-1, 600))
         setContentView(ScrollView(this).apply { addView(root) })
-        server.start()
-        pcLink = PcLink({ link }, { s -> Diag.d("pc", s); runOnUiThread { log(s) } }, { pilot.engaged })
-        pcLink!!.start()
-        logTv.text = logLines.joinToString("\n")
-        Diag.d("ui", "MainActivity created")
-        refreshButtons()
     }
 
+    // ---------------------------------------------------------------- shared behaviour (unchanged)
     private fun confirm(title: String, msg: String, ok: () -> Unit) {
         AlertDialog.Builder(this).setTitle(title).setMessage(msg).setNegativeButton("Cancel", null).setPositiveButton("Yes") { _, _ -> ok() }.show()
     }
@@ -172,6 +377,8 @@ class MainActivity : AppCompatActivity() {
         if (!overlay.showTrack) { pilot.targetId = -1; pilot.targetClassWanted = -1; if (pilot.mode == Mode.FOLLOW) pilot.setMode(Mode.HOLD) }
         refreshButtons()
     }
+    private fun toggleRecord() { if (recorder.recording) recorder.stop() else recorder.start(); refreshButtons() }
+    private fun toggleBoxes() { overlay.showBoxes = !overlay.showBoxes; prefs.edit().putBoolean("boxes", overlay.showBoxes).apply(); refreshButtons() }
     /** Stand the selected target at a measured distance, enter it, and the range estimate is scaled to match. */
     private fun calibrateRange() {
         val t = overlay.tracks.firstOrNull { it.id == pilot.targetId } ?: return log("Tap a target first, with it at a distance you know")
@@ -190,6 +397,7 @@ class MainActivity : AppCompatActivity() {
         if (t?.goingHome == true) link?.cancelGoHome { _, m -> runOnUiThread { log("cancel RTH: $m") } } else pilot.returnHome()
     }
     private fun pickTarget(nx: Float, ny: Float) {
+        hud?.let { if (it.isPanelOpen) { it.closePanel(); return } }
         if (!overlay.showTrack) return
         val hit = pilot.let { engine; overlay.tracks }.filter { nx in it.box.x1..it.box.x2 && ny in it.box.y1..it.box.y2 }.minByOrNull { it.box.w * it.box.h } ?: return
         pilot.targetId = hit.id; pilot.targetClassWanted = -1; pilot.noteTargetPicked()
@@ -209,6 +417,7 @@ class MainActivity : AppCompatActivity() {
         overlay.postInvalidate()
         rthBtn.text = if (pilot.tele?.goingHome == true) "Cancel return" else "Return home"
         if (::statusTv.isInitialized) statusTv.text = statusBase + simTag()   // keeps "FC-SIM ON" honest on every refresh
+        hud?.let { it.recDotTv.visibility = if (recorder.recording) View.VISIBLE else View.INVISIBLE }
     }
 
     private fun start(sim: Boolean) {
@@ -223,7 +432,7 @@ class MainActivity : AppCompatActivity() {
         pcLink?.notifyLinkGone()
         val l: FlightLink = if (sim) {
             tex.visibility = View.GONE; simImg.visibility = View.VISIBLE
-            SimLink(simHost.text.toString().trim().ifEmpty { "192.168.0.2" })
+            SimLink(simHost?.text?.toString()?.trim()?.ifEmpty { "192.168.0.2" } ?: "192.168.0.2")
         } else {
             tex.visibility = View.VISIBLE; simImg.visibility = View.GONE
             DjiLink(applicationContext).also { d ->
@@ -267,6 +476,8 @@ class MainActivity : AppCompatActivity() {
             server.publish(t)
             pcLink?.onTelemetry(t)
             val now = System.currentTimeMillis()
+            // The map page accrues its trail at ~5 Hz regardless of which page is showing (its own guard, outside the 200 ms UI throttle).
+            if (now - lastMapMs >= 200) { lastMapMs = now; runOnUiThread { mapPage?.onTelemetry(t) } }
             if (now - lastUi > 200) {
                 lastUi = now
                 runOnUiThread {
@@ -275,11 +486,12 @@ class MainActivity : AppCompatActivity() {
                         (if (pilot.mode == Mode.SCAN && pilot.rosterEntries.isNotEmpty()) "  here: ${ScanRoster.summary(pilot.rosterEntries)}" else ""))
                     overlay.headingDeg = t.yaw.toFloat(); overlay.fenceM = pilot.fenceM
                     overlay.roster = if (pilot.mode == Mode.SCAN) pilot.rosterEntries else emptyList()
-                    telemTv.text = String.format(Locale.US,
+                    telemTv?.text = String.format(Locale.US,
                         "alt %.1f m  v(N,E,D) %.1f %.1f %.1f  yaw %.0f  batt %d%%  gimbal %.0f  sats %d  %s%s\ncmd fwd %.2f right %.2f down %.2f yaw %.0f%s",
                         t.altM, t.velN, t.velE, t.velD, t.yaw, t.batteryPct, t.gimbalPitch, t.sats, if (t.flying) "FLYING" else "on ground", if (t.goingHome) " RTH" else "",
                         pilot.lastCmd.fwd, pilot.lastCmd.right, pilot.lastCmd.down, pilot.lastCmd.yawRate,
                         dji?.let { "   video ${it.videoPackets}" } ?: "")
+                    updateFlyChrome(t)
                 }
                 refreshButtons()
             }
@@ -293,13 +505,13 @@ class MainActivity : AppCompatActivity() {
         setStatus("${l.name}: starting")
         l.connect()
         statusTv.postDelayed(object : Runnable { override fun run() {
-            if (link === l) { setStatus("${l.name}: ${l.status}   mode ${pilot.mode}"); statusTv.postDelayed(this, 1000) } } }, 1000)
+            if (link === l) { setStatus("${l.name}: ${l.status}   mode ${pilot.mode}"); updateMapRouteUi(); statusTv.postDelayed(this, 1000) } } }, 1000)
     }
 
     private fun log(s: String) {
         logLines.addFirst("${SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())} $s")
         while (logLines.size > 60) logLines.removeLast()
-        if (::logTv.isInitialized) logTv.text = logLines.joinToString("\n")
+        logTv?.text = logLines.joinToString("\n")
     }
 
     // Either volume key is a hardware STOP.
@@ -307,6 +519,7 @@ class MainActivity : AppCompatActivity() {
         if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN || keyCode == KeyEvent.KEYCODE_VOLUME_UP) { pilot.stop("volume key"); pcLink?.stopAll("volume key"); return true }
         return super.onKeyDown(keyCode, e)
     }
-    override fun onPause() { super.onPause(); if (pilot.engaged) pilot.stop("app left the screen"); pcLink?.stopAll("app left the screen") }
-    override fun onDestroy() { pilot.stop("app closing"); pcLink?.stop(); recorder.stop(); engine.stop(); super.onDestroy(); link?.disconnect(); server.stop() }
+    override fun onPause() { super.onPause(); mapPage?.pauseMap(); if (pilot.engaged) pilot.stop("app left the screen"); pcLink?.stopAll("app left the screen") }
+    override fun onResume() { super.onResume(); mapPage?.resumeMap() }
+    override fun onDestroy() { pilot.stop("app closing"); pcLink?.stop(); recorder.stop(); engine.stop(); mapPage?.cancelTileSave(); super.onDestroy(); link?.disconnect(); server.stop() }
 }
