@@ -103,8 +103,9 @@ class MainActivity : AppCompatActivity() {
         video.addView(overlay, FrameLayout.LayoutParams(-1, -1))
         val h = FlyHud(this, HudActions(
             engage = { confirmEngage() },
-            takeoff = { confirm("Take off?", "The aircraft will take off and hover. Area clear, props on?") { link?.takeoff { ok, m -> log("takeoff: $m") } } },
-            land = { confirm("Land now?", "The aircraft will descend and land where it is.") { pilot.stop("landing"); link?.land { ok, m -> log("land: $m") } } },
+            // the HUD's press-and-hold IS the confirmation (DJI Fly pattern), so no dialog here
+            takeoff = { link?.takeoff { ok, m -> log("takeoff: $m") } },
+            land = { pilot.stop("landing"); link?.land { ok, m -> log("land: $m") } },
             rth = { rth() },
             stop = { pilot.stop("STOP pressed"); pcLink?.stopAll("STOP pressed") },
             record = { toggleRecord() },
@@ -255,14 +256,21 @@ class MainActivity : AppCompatActivity() {
 
     /** Bottom-left strip: H, D (haversine to home), H.S., V.S. (DJI convention: +up = -velD). */
     private fun updateFlyChrome(t: Telemetry) {
+        lastTeleWallMs = System.currentTimeMillis()
         val h = hud ?: return
+        updateAnnunciator()
         h.batteryTv.text = "${t.batteryPct}%"
         h.satsTv.text = "GPS ${t.sats}"
-        h.signalTv.text = dji?.let { "video ${it.videoPackets}" } ?: "sim link"
+        h.signalTv.text = dji?.let { d ->
+            val now = System.currentTimeMillis()
+            if (d.videoPackets != lastVideoPackets) { lastVideoPackets = d.videoPackets; lastVideoWallMs = now }
+            if (now - lastVideoWallMs < 2000) "VIDEO" else "NO VIDEO"
+        } ?: "SIM"
+        h.signalTv.setTextColor(if (h.signalTv.text == "NO VIDEO") android.graphics.Color.rgb(255, 90, 90) else android.graphics.Color.WHITE)
         h.recDotTv.visibility = if (recorder.recording) View.VISIBLE else View.INVISIBLE
         val hs = sqrt(t.velN * t.velN + t.velE * t.velE)
         val d = if (t.homeSet) "%.0fm".format(homeDistM(t)) else "--"
-        h.telemTv.text = String.format(Locale.US, "H %.1fm  D %-7s H.S. %.1fm/s  V.S. %+.1fm/s", t.altM, d, hs, -t.velD)
+        h.telemTv.text = String.format(Locale.US, "H %5.1fm   D %s\nH.S. %.1f  V.S. %+.1f m/s", t.altM, d, hs, -t.velD)
         h.diagTv.text = "PC: " + (pcLink?.let { if (it.connected) "connected" + (if (it.engaged) " [ENG]" else "") else "down" } ?: "off") +
             "   link: " + (link?.name ?: "none") + "   " + h.verTv.text
         if (showingMap && pilot.mode != Mode.ROUTE) mapPage?.setStatus(statusTv.text.toString())
@@ -408,6 +416,26 @@ class MainActivity : AppCompatActivity() {
         if (pilot.engaged) pilot.setMode(Mode.FOLLOW)
     }
 
+    @Volatile private var lastTeleWallMs = 0L
+    private var lastVideoPackets = -1L; private var lastVideoWallMs = 0L
+    private var tone: android.media.ToneGenerator? = null
+
+    /** Who-is-flying pill + alert banner. Plays a short tone + haptic whenever WHO changes (mode-change awareness). */
+    private fun updateAnnunciator() = runOnUiThread {
+        val h = hud ?: return@runOnUiThread
+        val t = pilot.tele
+        val age = if (lastTeleWallMs == 0L) null else System.currentTimeMillis() - lastTeleWallMs
+        val linkUp = link != null && age != null && age <= HudState.STALE_MS
+        val a = HudState.annunciate(linkUp, pilot.engaged, pilot.mode, pcLink?.engaged == true, t?.goingHome == true, dji?.simGate?.simConfirmed == true)
+        if (h.setAnnunciation(a)) {
+            h.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+            runCatching { (tone ?: android.media.ToneGenerator(android.media.AudioManager.STREAM_NOTIFICATION, 80).also { tone = it })
+                .startTone(android.media.ToneGenerator.TONE_PROP_BEEP2, 250) }
+        }
+        val home = if (t != null && t.homeSet) homeDistM(t) else null
+        h.setAlerts(HudState.alerts(t, if (link != null) age else null, home, pilot.fenceM, RouteLimits.MIN_SATS))
+    }
+
     private fun refreshButtons() = runOnUiThread {
         if (!::engageBtn.isInitialized || !::rthBtn.isInitialized || !::fenceTv.isInitialized) return@runOnUiThread
         engageBtn.text = if (pilot.engaged) "ENGAGED: ${pilot.mode}" else "ENGAGE (hover)"
@@ -419,6 +447,8 @@ class MainActivity : AppCompatActivity() {
         fenceTv.text = "Fence: ${pilot.fenceM.toInt()} m"
         overlay.postInvalidate()
         rthBtn.text = if (pilot.tele?.goingHome == true) "Cancel return" else "Return home"
+        hud?.rthNeedsHold = pilot.tele?.goingHome != true      // starting RTH = hold; cancelling it = one tap
+        updateAnnunciator()
         if (::statusTv.isInitialized) statusTv.text = statusBase + simTag()   // keeps "FC-SIM ON" honest on every refresh
         hud?.let { it.recDotTv.visibility = if (recorder.recording) View.VISIBLE else View.INVISIBLE }
     }
@@ -509,7 +539,7 @@ class MainActivity : AppCompatActivity() {
         setStatus("${l.name}: starting")
         l.connect()
         statusTv.postDelayed(object : Runnable { override fun run() {
-            if (link === l) { autoRecState.watchdog(); setStatus("${l.name}: ${l.status}   mode ${pilot.mode}"); updateMapRouteUi(); statusTv.postDelayed(this, 1000) } } }, 1000)
+            if (link === l) { autoRecState.watchdog(); updateAnnunciator(); setStatus("${l.name}: ${l.status}" + if (hud == null) "   mode ${pilot.mode}" else ""); updateMapRouteUi(); statusTv.postDelayed(this, 1000) } } }, 1000)
     }
 
     /** Draw one converted camera frame as the preview. */
@@ -531,5 +561,5 @@ class MainActivity : AppCompatActivity() {
     }
     override fun onPause() { super.onPause(); autoRecState.pause(); mapPage?.pauseMap(); if (pilot.engaged) pilot.stop("app left the screen"); pcLink?.stopAll("app left the screen") }
     override fun onResume() { super.onResume(); mapPage?.resumeMap() }
-    override fun onDestroy() { pilot.stop("app closing"); pcLink?.stop(); recorder.stop(); engine.stop(); mapPage?.cancelTileSave(); super.onDestroy(); link?.disconnect(); server.stop() }
+    override fun onDestroy() { pilot.stop("app closing"); pcLink?.stop(); recorder.stop(); engine.stop(); mapPage?.cancelTileSave(); tone?.release(); super.onDestroy(); link?.disconnect(); server.stop() }
 }

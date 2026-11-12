@@ -73,6 +73,12 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
     val followPopup: LinearLayout
     // --- always-visible STOP ---
     val stopBtn: Button
+    // --- who-is-flying pill + alert banner (UI research 2026-11-12) ---
+    val modePill: TextView
+    val alertTv: TextView
+    /** true = Return home needs a press-and-hold (start); false = single tap (cancel an RTH in progress). */
+    var rthNeedsHold = true
+    private var lastWho: Who? = null
     // --- settings slide-in panel ---
     val panel: FrameLayout
     val panelAvoidBtn: Button
@@ -96,12 +102,12 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
             v.setLayerType(LAYER_TYPE_SOFTWARE, null)
             return v
         }
-        fun strip(t: String, size: Float = 10f) = shade(TextView(ctx), size).apply { text = t; setPadding(dp(5), 0, dp(5), 0) }
+        fun strip(t: String, size: Float = 13f) = shade(TextView(ctx), size).apply { text = t; setPadding(dp(5), 0, dp(5), 0) }
         fun round(label: String, sizeDp: Int, onClick: () -> Unit): Button = Button(ctx).apply {
-            text = label; textSize = 8.5f; isAllCaps = false; setTextColor(Color.WHITE)
+            text = label; textSize = 11f; isAllCaps = false; setTextColor(Color.WHITE); typeface = Typeface.DEFAULT_BOLD
             minWidth = 0; minHeight = 0; setPadding(0, 0, 0, 0)
             background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL; setColor(Color.argb(150, 18, 18, 24))
+                shape = GradientDrawable.OVAL; setColor(Color.argb(205, 18, 18, 24))
                 setStroke(dp(2), Color.argb(210, 255, 255, 255))
             }
             setShadowLayer(3f, 0f, 1f, Color.BLACK); setLayerType(LAYER_TYPE_SOFTWARE, null)
@@ -119,10 +125,10 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
         // ---------- top bar ----------
         topBar = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.argb(150, 0, 0, 0)); setPadding(dp(6), dp(2), dp(6), dp(2))
+            setBackgroundColor(Color.argb(205, 0, 0, 0)); setPadding(dp(6), dp(2), dp(6), dp(2))
             layoutParams = LayoutParams(-1, -2, Gravity.TOP)
         }
-        statusTv = strip("Drone Relay", 10.5f).apply { layoutParams = LinearLayout.LayoutParams(0, -2, 1f) }
+        statusTv = strip("Drone Relay", 12f).apply { layoutParams = LinearLayout.LayoutParams(0, -2, 1f) }
         batteryTv = strip("--%"); satsTv = strip("GPS --"); signalTv = strip("video --")
         recDotTv = shade(TextView(ctx), 12f, Color.rgb(255, 40, 40)).apply { text = "●"; setPadding(dp(4), 0, 0, 0); visibility = INVISIBLE }
         verTv = strip("v", 8f).apply { setTextColor(Color.argb(200, 220, 220, 220)) }
@@ -134,9 +140,9 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
         addView(topBar)
 
         // ---------- telemetry strip (bottom-left) ----------
-        telemTv = shade(TextView(ctx), 10.5f).apply {
-            typeface = Typeface.MONOSPACE; text = "H --  D --  H.S. --  V.S. --"
-            setPadding(dp(6), dp(3), dp(8), dp(3)); setBackgroundColor(Color.argb(150, 0, 0, 0))
+        telemTv = shade(TextView(ctx), 14f).apply {
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD); text = "H --   D --\nH.S. --  V.S. --"
+            setPadding(dp(6), dp(3), dp(8), dp(3)); setBackgroundColor(Color.argb(205, 0, 0, 0))
         }
         run { val lp = LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.START); lp.setMargins(dp(4), 0, 0, dp(6)); addView(telemTv, lp) }
 
@@ -146,11 +152,11 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
             // symmetric top/bottom margins keep the column centred in the band between the top bar and STOP
             layoutParams = LayoutParams(-2, -2, Gravity.START or Gravity.CENTER_VERTICAL).apply { leftMargin = dp(4); topMargin = dp(44); bottomMargin = dp(44) }
         }
-        engageBtn = round("ENGAGE", 56) { actions.engage() }
-        takeoffBtn = round("Take off", 56) { actions.takeoff() }
-        landBtn = round("Land", 56) { actions.land() }
-        rthBtn = round("Return home", 56) { actions.rth() }
-        listOf(engageBtn, takeoffBtn, landBtn, rthBtn).forEach { inCol(leftCol, it, 56) }
+        engageBtn = round("ENGAGE", 64) { actions.engage() }
+        takeoffBtn = round("Take off", 64) { }.also { holdToConfirm(it, "Hold to take off") { actions.takeoff() } }
+        landBtn = round("Land", 64) { }.also { holdToConfirm(it, "Hold to land") { actions.land() } }
+        rthBtn = round("Return home", 64) { }.also { holdToConfirm(it, "Hold to return home", needsHold = { rthNeedsHold }) { actions.rth() } }
+        listOf(engageBtn, takeoffBtn, landBtn, rthBtn).forEach { inCol(leftCol, it, 64) }
         addView(leftCol)
 
         // ---------- right column ----------
@@ -158,24 +164,38 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
             orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_VERTICAL
             layoutParams = LayoutParams(-2, -2, Gravity.END or Gravity.CENTER_VERTICAL).apply { rightMargin = dp(4); topMargin = dp(44); bottomMargin = dp(44) }
         }
-        recBtn = round("Record", 56) { actions.record() }
-        trackBtn = round("Track", 56) { actions.track() }
-        followBtn = round("Follow", 56) { toggleFollowPopup() }
-        scanBtn = round("Look around", 56) { actions.scan() }
-        listOf(recBtn, trackBtn, followBtn, scanBtn).forEach { inCol(rightCol, it, 56) }
+        recBtn = round("Record", 64) { actions.record() }
+        trackBtn = round("Track", 64) { actions.track() }
+        followBtn = round("Follow", 64) { toggleFollowPopup() }
+        scanBtn = round("Look around", 64) { actions.scan() }
+        listOf(recBtn, trackBtn, followBtn, scanBtn).forEach { inCol(rightCol, it, 64) }
         addView(rightCol)
 
         // ---------- follow pop-out ----------
         followPopup = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL; visibility = GONE
             setBackgroundColor(Color.argb(180, 18, 18, 24)); setPadding(dp(3), dp(3), dp(3), dp(3))
-            layoutParams = LayoutParams(-2, -2, Gravity.END or Gravity.CENTER_VERTICAL).apply { rightMargin = dp(64); topMargin = dp(44); bottomMargin = dp(44) }
+            layoutParams = LayoutParams(-2, -2, Gravity.END or Gravity.CENTER_VERTICAL).apply { rightMargin = dp(72); topMargin = dp(44); bottomMargin = dp(44) }
         }
         for ((label, cls) in listOf("Person" to 0, "Bike" to 1, "Car" to 2)) {
             val b = round(label, 48) { actions.follow(cls); toggleFollowPopup() }
             val lp = LinearLayout.LayoutParams(dp(48), dp(48)); lp.setMargins(0, dp(2), 0, dp(2)); followPopup.addView(b, lp)
         }
         addView(followPopup)
+
+        // ---------- who-is-flying pill (top centre, always visible) ----------
+        modePill = TextView(ctx).apply {
+            textSize = 17f; typeface = Typeface.DEFAULT_BOLD; setTextColor(Color.WHITE); gravity = Gravity.CENTER
+            setPadding(dp(14), dp(4), dp(14), dp(4)); text = "NO AIRCRAFT"
+            background = GradientDrawable().apply { cornerRadius = dp(18).toFloat(); setColor(Color.rgb(90, 90, 90)); setStroke(dp(2), Color.WHITE) }
+        }
+        run { val lp = LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL); lp.topMargin = dp(58); addView(modePill, lp) }
+        // ---------- alert banner (worst problem first; hidden when all is well) ----------
+        alertTv = TextView(ctx).apply {
+            textSize = 15f; typeface = Typeface.DEFAULT_BOLD; setTextColor(Color.WHITE); gravity = Gravity.CENTER
+            setPadding(dp(12), dp(3), dp(12), dp(3)); visibility = GONE
+        }
+        run { val lp = LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL); lp.topMargin = dp(100); addView(alertTv, lp) }
 
         // ---------- STOP (always visible, same spot, never in a menu) ----------
         stopBtn = Button(ctx).apply {
@@ -222,6 +242,55 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
         panel.addView(panelScroll, LayoutParams(-1, -1))
         addView(panel)
     }
+
+    /** Press-and-hold confirmation (DJI Fly pattern): the ring fills over HOLD_MS; release early = nothing happens. */
+    private fun holdToConfirm(b: Button, hint: String, needsHold: () -> Boolean = { true }, fire: () -> Unit) {
+        val ring = b.background as GradientDrawable
+        var armed: Runnable? = null
+        b.setOnClickListener(null)
+        b.setOnTouchListener { v, e ->
+            when (e.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN -> {
+                    if (!needsHold()) { v.performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY); fire(); return@setOnTouchListener true }
+                    ring.setStroke(dp(4), Color.rgb(255, 196, 0))
+                    armed = Runnable { armed = null; ring.setStroke(dp(2), Color.argb(210, 255, 255, 255))
+                        v.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS); fire() }
+                    v.postDelayed(armed, HOLD_MS)
+                }
+                android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> {
+                    armed?.let { v.removeCallbacks(it); armed = null
+                        ring.setStroke(dp(2), Color.argb(210, 255, 255, 255))
+                        if (e.actionMasked == android.view.MotionEvent.ACTION_UP) showHint(hint) }
+                }
+            }
+            true
+        }
+    }
+
+    private fun showHint(t: String) {
+        alertTv.text = t; alertTv.setBackgroundColor(Color.rgb(60, 60, 70)); alertTv.visibility = VISIBLE
+        alertTv.removeCallbacks(clearHint); alertTv.postDelayed(clearHint, 1500)
+    }
+    private val clearHint = Runnable { if (alertTv.text.startsWith("Hold to")) alertTv.visibility = GONE }
+
+    /** Who is flying. Returns true when it CHANGED (caller plays the tone/haptic). */
+    fun setAnnunciation(a: Annunciation): Boolean {
+        modePill.text = if (a.sim) a.label + "  ·  FC-SIM" else a.label
+        (modePill.background as GradientDrawable).setColor(a.color.toInt())
+        val changed = lastWho != null && lastWho != a.who
+        lastWho = a.who
+        return changed
+    }
+
+    fun setAlerts(list: List<HudAlert>) {
+        if (list.isEmpty()) { if (!alertTv.text.startsWith("Hold to")) alertTv.visibility = GONE; return }
+        val top = list.first()
+        alertTv.text = top.text + if (list.size > 1) "   (+${list.size - 1})" else ""
+        alertTv.setBackgroundColor(if (top.level == AlertLevel.DANGER) Color.rgb(198, 40, 40) else Color.rgb(176, 104, 0))
+        alertTv.visibility = VISIBLE
+    }
+
+    companion object { const val HOLD_MS = 900L }
 
     /** The video goes underneath everything. */
     fun setVideo(v: View) { addView(v, 0, LayoutParams(-1, -1)) }

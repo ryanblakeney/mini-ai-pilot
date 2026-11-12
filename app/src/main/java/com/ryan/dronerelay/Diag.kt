@@ -33,7 +33,9 @@ object Diag {
         }
         Thread { sender() }.also { it.isDaemon = true }.start()
         streamLogcat()
-        d("boot", "Drone Relay ${Build.MANUFACTURER} ${Build.MODEL} Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) abi=${Build.SUPPORTED_ABIS.joinToString()}")
+        val cfg = ctx.resources.configuration; val dm = ctx.resources.displayMetrics
+        d("boot", "Drone Relay ${Build.MANUFACTURER} ${Build.MODEL} Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) abi=${Build.SUPPORTED_ABIS.joinToString()}" +
+            " screen=${cfg.screenWidthDp}x${cfg.screenHeightDp}dp sw=${cfg.smallestScreenWidthDp}dp density=${dm.density}")
         try { // why did the last run end? (each exit reported ONCE: remember the newest timestamp already sent)
             if (Build.VERSION.SDK_INT >= 30) {
                 val am = ctx.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager

@@ -57,15 +57,17 @@ class HudRenderTest {
     }
 
     private fun fakeState(h: FlyHud) {
-        h.statusTv.text = "USB: connected   mode HOLD   [batt low]"
-        h.batteryTv.text = "72%"; h.satsTv.text = "GPS 14"; h.signalTv.text = "video 128442"
+        h.statusTv.text = "USB: connected"
+        h.batteryTv.text = "72%"; h.satsTv.text = "GPS 14"; h.signalTv.text = "VIDEO"
         h.recDotTv.visibility = View.VISIBLE
         h.engageBtn.text = "ENGAGED: HOLD"
         h.rthBtn.text = "Cancel return"
-        h.telemTv.text = "H 12.4m  D 34m     H.S. 1.8m/s  V.S. -0.4m/s"
+        h.telemTv.text = "H  12.4m   D 134m\nH.S. 1.8  V.S. -0.4 m/s"
         h.diagTv.text = "PC: connected   link: USB   v0.7.0"
         h.panelTelemTv.text = "alt 12.4 m  v(N,E,D) 0.2 -1.8 0.4  yaw 210  batt 72%  gimbal 0  sats 14  FLYING RTH"
         h.logTv.text = "12:00:01 engaged\n12:00:04 target: person #3"
+        h.setAnnunciation(HudState.annunciate(true, true, Mode.FOLLOW, false, false, false))
+        h.setAlerts(listOf(HudAlert(AlertLevel.WARN, "BATTERY 32%"), HudAlert(AlertLevel.WARN, "WEAK GPS · 8 sats")))
     }
 
     private fun shot(h: FlyHud, w: Int, hgt: Int, name: String) {
@@ -94,6 +96,13 @@ class HudRenderTest {
             assertTrue("control ${r.toShortString()} is >=48dp (${r.width()}x${r.height()})", r.width() >= 48 && r.height() >= 48)
         }
         val stop = rectOf(hud.stopBtn)
+        // the who-is-flying pill and alert banner must never sit on a button column, the top bar or STOP
+        for (v in listOf(hud.modePill, hud.alertTv)) {
+            val r = rectOf(v)
+            assertTrue("${'$'}{v.javaClass.simpleName} inside", r.left >= 0 && r.top >= 0 && r.right <= w && r.bottom <= hgt)
+            for (b in listOf(hud.leftCol, hud.rightCol, hud.topBar, hud.stopBtn) + (if (popupOpen) listOf(hud.followPopup) else emptyList()))
+                assertFalse("pill/alert overlaps a control", Rect.intersects(r, rectOf(b)))
+        }
         val blockers = listOf(hud.leftCol, hud.rightCol, hud.telemTv, hud.topBar) +
             (if (popupOpen) listOf(hud.followPopup) else emptyList()) +
             (if (panelOpen) listOf(hud.panel) else emptyList())
@@ -109,10 +118,12 @@ class HudRenderTest {
         shot(hud, w, hgt, png)
     }
 
-    @Test fun coverScreen() = assertLayout(954, 415, "hud_cover.png", panelOpen = false, popupOpen = false)
-    @Test fun innerScreen() = assertLayout(1020, 394, "hud_inner.png", panelOpen = false, popupOpen = false)
-    @Test fun coverScreenPanelOpen() = assertLayout(954, 415, "hud_cover_panel.png", panelOpen = true, popupOpen = false)
-    @Test fun innerScreenFollowPopup() = assertLayout(1020, 394, "hud_inner_follow.png", panelOpen = false, popupOpen = true)
+    // Galaxy Z Fold 7 (SM-F966U1), landscape, default display size: cover 2520x1080 px and inner ~2184x1968 px at
+    // ~2.625 density -> cover ~960x411 dp, inner ~832x750 dp (nearly square). The old 1020x394 'inner' was wrong.
+    @Test fun coverScreen() = assertLayout(960, 411, "hud_cover.png", panelOpen = false, popupOpen = false)
+    @Test fun innerScreen() = assertLayout(832, 750, "hud_inner.png", panelOpen = false, popupOpen = false)
+    @Test fun coverScreenPanelOpen() = assertLayout(960, 411, "hud_cover_panel.png", panelOpen = true, popupOpen = false)
+    @Test fun innerScreenFollowPopup() = assertLayout(832, 750, "hud_inner_follow.png", panelOpen = false, popupOpen = true)
 
     @Test fun mapButtonOnScreenNotColliding() {
         val hud = build(RuntimeEnvironment.getApplication(), 954, 415)
