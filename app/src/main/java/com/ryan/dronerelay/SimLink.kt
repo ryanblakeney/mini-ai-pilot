@@ -62,12 +62,15 @@ class SimLink(private val host: String, private val port: Int = 9930) : FlightLi
     private fun parseTelemetry(js: String) {
         val j = JSONObject(js)
         lastYaw = j.optDouble("yaw", 0.0).toFloat()
+        // The sim has no FC home; the bridge supplies homeSet/homeLat/homeLon in the telemetry JSON.
         onTelemetry?.invoke(Telemetry(
             j.optLong("t", System.currentTimeMillis()), "sim",
             j.optDouble("pitch"), j.optDouble("roll"), j.optDouble("yaw"),
             j.optDouble("lat"), j.optDouble("lon"), j.optDouble("alt"),
             j.optDouble("vn"), j.optDouble("ve"), j.optDouble("vd"),
-            j.optInt("batt", 100), j.optDouble("gimbal"), j.optBoolean("flying", true), j.optInt("sats", 12)))
+            j.optInt("batt", 100), j.optDouble("gimbal"), j.optBoolean("flying", true), j.optInt("sats", 12),
+            homeLat = j.optDouble("homeLat", 0.0), homeLon = j.optDouble("homeLon", 0.0),
+            homeSet = j.optBoolean("homeSet", false)))
     }
 
     private fun send(type: Char, json: String): Boolean {
