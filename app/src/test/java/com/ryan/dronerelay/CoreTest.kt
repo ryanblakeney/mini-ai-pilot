@@ -115,6 +115,16 @@ class FollowTest {
         assertFalse(b.finished)
         b.step(obs(mid, 5f, now = 9000, seen = 1000)); assertTrue(b.finished)      // 4 s of searching > 3 s budget
     }
+    @Test fun resetIdentityClearsGiveUpAndPhase() {
+        val b = FollowBehavior({ 5f }, searchBudgetMs = 3000)
+        b.step(obs(mid, 5f, now = 5000, seen = 1000))                               // lost -> HOLD
+        b.step(obs(mid, 5f, now = 9000, seen = 1000))                               // budget expired -> DONE
+        assertTrue(b.finished); assertEquals(FollowBehavior.Phase.DONE, b.phase)
+        b.resetIdentity()                                                           // fresh tap starts clean
+        assertFalse(b.finished)
+        assertEquals(FollowBehavior.Phase.CHASING, b.phase)
+        assertTrue(b.step(obs(mid, 10f, now = 9500, seen = 9500)).fwd > 0.5f)        // chasing again: too far -> forward
+    }
 }
 
 class RangeTest {

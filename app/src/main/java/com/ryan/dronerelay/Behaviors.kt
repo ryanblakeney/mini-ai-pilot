@@ -69,16 +69,16 @@ class FollowBehavior(
 
     enum class Phase { CHASING, HOLD, EXIT, SCAN, DONE }
 
-    private var lostSince = 0L
-    private var gaveUp = false
+    @Volatile private var lostSince = 0L
+    @Volatile private var gaveUp = false
     override val finished get() = gaveUp
 
     @Volatile private var wantCls = -1                 // class of the person we locked onto
     @Volatile private var wantEmb: FloatArray? = null  // their fingerprint, captured once the target is big enough; refreshed on re-lock
     @Volatile private var lastTarget: Track? = null    // last followed Track object (lives in the tracker, keeps exitSide/vx after loss)
     @Volatile internal var phase = Phase.CHASING; private set
-    private var phaseStartMs = 0L
-    private var accTurnDeg = 0f
+    @Volatile private var phaseStartMs = 0L
+    @Volatile private var accTurnDeg = 0f
     private var prevMs = 0L
     @Volatile private var lowSimStreak = 0
     @Volatile private var reLockId: Int? = null
