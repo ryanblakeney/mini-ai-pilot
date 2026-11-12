@@ -62,8 +62,9 @@ class Overlay(ctx: Context, private val onPick: (Float, Float) -> Unit) : View(c
             c.drawCircle(cx, cy, rad, ring); c.drawCircle(cx, cy, rad * 0.5f, ring)
             var n = 0
             for (e in roster) {
-                if (n >= 10) break; n++
                 if (e.rangeM.isNaN()) continue
+                if (n >= 10) break
+                n++
                 val rel = Math.toRadians(norm360(e.bearingDeg - headingDeg).toDouble())
                 val rr = (e.rangeM / fenceM).coerceAtMost(1f) * rad
                 c.drawCircle(cx + kotlin.math.sin(rel).toFloat() * rr, cy - kotlin.math.cos(rel).toFloat() * rr, 6f, dot)

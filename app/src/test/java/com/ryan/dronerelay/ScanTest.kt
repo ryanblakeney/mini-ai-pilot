@@ -2,6 +2,7 @@ package com.ryan.dronerelay
 
 import org.junit.Assert.*
 import org.junit.Test
+import java.util.Locale
 import kotlin.math.abs
 
 class ScanRosterTest {
@@ -93,6 +94,29 @@ class ScanRosterTest {
         r.update(listOf(person(0.5f, range = 8.2f)), 34f, 0L)          // bearing 034, known range
         val es = r.update(listOf(person(0.5f, id = 2)), 121f, 50L)     // most recent first, range unknown -> '?'
         assertEquals("121° ?m  034° 8.2m", ScanRoster.summary(es))
+    }
+
+    @Test fun summaryIsLocaleIndependent() {
+        val r = ScanRoster()
+        r.update(listOf(person(0.5f, range = 8.2f)), 34f, 0L)          // bearing 034, known range 8.2 m
+        val es = r.update(listOf(person(0.5f, id = 2)), 121f, 50L)
+        val old = Locale.getDefault()
+        Locale.setDefault(Locale.GERMANY)                               // German locale would print "8,2m" without Locale.US
+        try {
+            val s = ScanRoster.summary(es)
+            assertTrue("expected '8.2m' in \"$s\"", s.contains("8.2m"))
+            assertFalse("decimal comma leaked: \"$s\"", s.contains("8,2m"))
+        } finally { Locale.setDefault(old) }
+    }
+
+    @Test fun updateReturnsSnapshots() {
+        val r = ScanRoster()
+        val es1 = r.update(listOf(person(0.5f, range = 10f)), 0f, 0L)
+        val es2 = r.update(listOf(person(0.5f, range = 11f, id = 2)), 0f, 100L)  // merges: same bearing, ranges within 40 %
+        assertNotSame(es1, es2)
+        assertNotSame(es1[0], es2[0])                                   // per-entry copies, not the live internal object
+        assertEquals(10f, es1[0].rangeM, 1e-6f)                        // snapshot NOT mutated by the later EMA merge
+        assertEquals(10.3f, es2[0].rangeM, 0.01f)                      // merged value 0.7*10 + 0.3*11
     }
 }
 

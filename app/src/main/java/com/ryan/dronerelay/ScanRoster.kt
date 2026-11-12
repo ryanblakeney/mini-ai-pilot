@@ -1,5 +1,6 @@
 package com.ryan.dronerelay
 
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.atan
 import kotlin.math.max
@@ -48,7 +49,7 @@ class ScanRoster(
     fun bearingOf(d: Det, headingDeg: Float): Float =
         norm360(headingDeg + Math.toDegrees(atan(2.0 * (d.cx - 0.5) * tan(Math.toRadians(hFOVdeg / 2.0)))).toFloat())
 
-    /** Fold this tick's fresh person tracks into the roster; returns entries sorted by most-recently-seen first (expired dropped). */
+    /** Fold this tick's fresh person tracks into the roster; returns per-entry snapshot copies sorted by most-recently-seen first (expired dropped). The snapshots are safe to hand to the UI thread: the pilot thread keeps mutating only its own internal entries. */
     fun update(personTracks: List<Track>, headingDeg: Float, nowMs: Long): List<PersonEntry> {
         for (t in personTracks) {
             val b = bearingOf(t.box, headingDeg)
@@ -77,7 +78,7 @@ class ScanRoster(
             }
         }
         entries.removeAll { nowMs - it.lastMs > expiryMs }
-        return entries.sortedByDescending { it.lastMs }
+        return entries.sortedByDescending { it.lastMs }.map { it.copy() }
     }
 
     /** Rough-range agreement: both unknown, or within 40 % of each other (monocular range is +-20-30 % even when good). */
@@ -89,6 +90,6 @@ class ScanRoster(
     companion object {
         /** Compact status line: 'here: 034° 8.2m  121° 15m  267° ?m' (top entries, '?' = range unknown). */
         fun summary(es: List<ScanRoster.PersonEntry>, top: Int = 3): String =
-            es.take(top).joinToString("  ") { "%03.0f°".format(it.bearingDeg) + if (it.rangeM.isNaN()) " ?m" else " %.1fm".format(it.rangeM) }
+            es.take(top).joinToString("  ") { String.format(Locale.US, "%03.0f°", it.bearingDeg) + if (it.rangeM.isNaN()) " ?m" else String.format(Locale.US, " %.1fm", it.rangeM) }
     }
 }

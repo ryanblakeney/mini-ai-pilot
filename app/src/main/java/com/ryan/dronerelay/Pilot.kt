@@ -2,6 +2,7 @@ package com.ryan.dronerelay
 
 import android.os.Handler
 import android.os.Looper
+import java.util.Locale
 
 enum class Mode { MANUAL, HOLD, FOLLOW, POLICY, SCAN }
 
@@ -97,8 +98,8 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
     private fun updateRoster(headingDeg: Float, now: Long) {
         val es = roster.update(tracks.filter { it.cls == 0 }, headingDeg, now)
         for (e in es) if (seenKeys.add(e.key)) {
-            onLog("scan: person ${"%.0f".format(e.bearingDeg)}° ${if (e.rangeM.isNaN()) "?" else "%.1f m".format(e.rangeM)}")
-            recorder?.event("scan", "person ${"%.0f".format(e.bearingDeg)} deg ${if (e.rangeM.isNaN()) "?" else "%.1f".format(e.rangeM)} m")
+            onLog("scan: person ${String.format(Locale.US, "%.0f", e.bearingDeg)}° ${if (e.rangeM.isNaN()) "?" else String.format(Locale.US, "%.1f m", e.rangeM)}")
+            recorder?.event("scan", "person ${String.format(Locale.US, "%.0f", e.bearingDeg)} deg ${if (e.rangeM.isNaN()) "?" else String.format(Locale.US, "%.1f", e.rangeM)} m")
         }
         rosterEntries = es
     }
