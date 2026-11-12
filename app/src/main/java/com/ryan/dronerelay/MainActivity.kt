@@ -121,7 +121,8 @@ class MainActivity : AppCompatActivity() {
             fencePlus = { setFence(pilot.fenceM + 5f) },
             connect = { sim -> start(sim) },
             map = { showMap() },
-            legacyLayout = { prefs.edit().putString("layout", "legacy").apply(); recreate() }
+            legacyLayout = { prefs.edit().putString("layout", "legacy").apply(); recreate() },
+            devSim = { devSimDialog() }
         ))
         h.setVideo(video)
         // Wire the shared fields onto HUD widgets so every existing handler keeps working unchanged.

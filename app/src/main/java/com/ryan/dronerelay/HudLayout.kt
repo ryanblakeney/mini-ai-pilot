@@ -30,6 +30,7 @@ class HudActions(
     val connect: (Boolean) -> Unit,
     val map: () -> Unit,
     val legacyLayout: () -> Unit,
+    val devSim: () -> Unit = {},   // S9b: long-press Aircraft opens the props-off FC-simulator bench dialog
 )
 
 /**
@@ -209,7 +210,7 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
         panelFenceTv = shade(TextView(ctx), 12f).apply { gravity = Gravity.CENTER; text = "-- m" }
         col.addView(panelRow(flat("-5 m") { actions.fenceMinus() }, panelFenceTv, flat("+5 m") { actions.fencePlus() }))
         simHost = EditText(ctx).apply { hint = "laptop IP (sim)"; textSize = 12f }
-        col.addView(panelRow(flat("Aircraft") { actions.connect(false) }, flat("Simulator") { actions.connect(true) }))
+        col.addView(panelRow(flat("Aircraft") { actions.connect(false) }.apply { setOnLongClickListener { actions.devSim(); true } }, flat("Simulator") { actions.connect(true) }))
         col.addView(simHost)
         col.addView(flat("legacy layout") { actions.legacyLayout() })
         visionTv = shade(TextView(ctx), 10f, Color.LTGRAY)
