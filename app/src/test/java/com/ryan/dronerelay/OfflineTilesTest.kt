@@ -109,4 +109,39 @@ class OfflineTilesTest {
         val fake = FakeExec().apply { countResult = 42 }
         assertEquals(42, OfflineTiles.countTiles(fake))
     }
+
+    // ---------------------------------------------------------------- review-fix regressions
+
+    @Test fun xyzZoomClamped() {
+        // z is coerced to 0..18 before the shift (public API guard: 1L shl z can never mask-shift)
+        assertEquals(OfflineTiles.xyzToTileXY(0.0, 0.0, 18), OfflineTiles.xyzToTileXY(0.0, 0.0, 25))
+        assertEquals(Pair(0, 0), OfflineTiles.xyzToTileXY(0.0, 0.0, -3))
+    }
+
+    @Test fun bboxPlanHugeBboxNoMaterialization() {
+        // a z14 region grid far exceeds CAP; the plan must be sized BEFORE materialising and
+        // keep BOTH corner tiles (top-left first, bottom-right last)
+        val plan = OfflineTiles.bboxPlan(40.0, -10.0, 50.0, 30.0, 14)
+        assertTrue("hard cap", plan.refs.size <= OfflineTiles.CAP)
+        assertTrue("grid really exceeded the cap", plan.requested > OfflineTiles.CAP)
+        val (xa, ya) = OfflineTiles.xyzToTileXY(50.0, -10.0, 14)   // top-left (same recipe as bboxKnownGeometryAtZoom15)
+        val (xb, yb) = OfflineTiles.xyzToTileXY(40.0, 30.0, 14)    // bottom-right
+        assertEquals(OfflineTiles.TileRef(14, xa, ya), plan.refs.first())
+        assertEquals(OfflineTiles.TileRef(14, xb, yb), plan.refs.last())
+    }
+
+    @Test fun cappedKeepsLastRef() {
+        // stride-divides-n case: the old drop set hit n-1 and lost the bottom-right corner
+        val all = synthetic(1000)
+        val plan = OfflineTiles.capped(all)
+        assertEquals(900, plan.refs.size)
+        assertEquals("bottom-right corner survives the stride", all.last(), plan.refs.last())
+    }
+
+    @Test fun boundsValidated() {
+        OfflineTiles.createStatements("1.0,2.0,3.0,4.0")   // a plain number quadruple is fine
+        assertThrows(IllegalArgumentException::class.java) {
+            OfflineTiles.createStatements("1.0,2.0,3.0,4.0') ; DROP TABLE tiles;--")
+        }
+    }
 }
