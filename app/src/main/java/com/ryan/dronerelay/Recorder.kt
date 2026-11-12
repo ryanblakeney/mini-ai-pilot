@@ -51,6 +51,8 @@ class Recorder(private val ctx: Context, private val onLog: (String) -> Unit) {
         line("""{"k":"s","t":${System.currentTimeMillis()},"lx":$lx,"ly":$ly,"rx":$rx,"ry":$ry}""")
     }
     fun event(kind: String, info: String) { line("""{"k":"e","t":${System.currentTimeMillis()},"e":"$kind","i":"${info.replace("\"", "'")}"}""") }
+    /** Dev bench FC-simulator lifecycle: start / start-fail / stop with SDK latency, for the plant model. */
+    fun simEvent(kind: String, latencyMs: Long, detail: String) { line("""{"k":"sim","t":${System.currentTimeMillis()},"kind":"$kind","latencyMs":$latencyMs,"detail":"${detail.replace("\"", "'")}"}""") }
 
     private fun upload(f: File): Boolean = try {
         val c = URL("http://100.115.127.16:8233/file?name=${f.name}").openConnection() as HttpURLConnection

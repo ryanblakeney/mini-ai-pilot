@@ -40,6 +40,7 @@ class MainActivity : AppCompatActivity() {
     private val prefs by lazy { getSharedPreferences("relay", MODE_PRIVATE) }
     private var link: FlightLink? = null
     private var dji: DjiLink? = null
+    private var statusBase = ""   // current status line WITHOUT the FC-SIM tag, so refreshButtons can re-render it
     private val server = TelemetryServer()
     private var pcLink: PcLink? = null
     private val logLines = ArrayDeque<String>()
@@ -69,7 +70,7 @@ class MainActivity : AppCompatActivity() {
         engine.start()
 
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(16, 24, 16, 8); setBackgroundColor(Color.rgb(24, 24, 28)) }
-        statusTv = TextView(this).apply { textSize = 17f; text = "Drone Relay 0.6" ; setTextColor(Color.WHITE) }
+        statusTv = TextView(this).apply { textSize = 17f; text = "Drone Relay 0.6.2-dev" ; setTextColor(Color.WHITE) }
         telemTv = TextView(this).apply { textSize = 12f; typeface = android.graphics.Typeface.MONOSPACE; setTextColor(Color.LTGRAY) }
         visionTv = TextView(this).apply { textSize = 12f; setTextColor(Color.LTGRAY) }
         root.addView(statusTv); root.addView(telemTv); root.addView(visionTv)
@@ -84,7 +85,9 @@ class MainActivity : AppCompatActivity() {
         fun row(vararg v: View) = LinearLayout(this).apply { v.forEach { addView(it, LinearLayout.LayoutParams(0, -2, 1f)) } }
         fun btn(t: String, f: () -> Unit) = Button(this).apply { text = t; textSize = 12f; isAllCaps = false; setOnClickListener { f() } }
         simHost = EditText(this).apply { hint = "laptop IP (sim)"; textSize = 12f }
-        root.addView(row(btn("Aircraft") { start(false) }, btn("Simulator") { start(true) }, simHost))
+        val aircraftBtn = btn("Aircraft") { start(false) }
+        aircraftBtn.setOnLongClickListener { devSimDialog(); true }   // DEV: FC-simulator bench dialog (props-off only)
+        root.addView(row(aircraftBtn, btn("Simulator") { start(true) }, simHost))
         engageBtn = btn("ENGAGE (hover)") { confirmEngage() }
         avoidBtn = btn("Avoid: off") { pilot.avoid = !pilot.avoid; refreshButtons() }
         recBtn = btn("Record: off") { if (recorder.recording) recorder.stop() else recorder.start(); refreshButtons() }
@@ -119,6 +122,35 @@ class MainActivity : AppCompatActivity() {
     private fun confirm(title: String, msg: String, ok: () -> Unit) {
         AlertDialog.Builder(this).setTitle(title).setMessage(msg).setNegativeButton("Cancel", null).setPositiveButton("Yes") { _, _ -> ok() }.show()
     }
+    /** DEV bench (props-off only): start/stop DJI's flight-controller-internal simulator. Long-press the Aircraft button to open. */
+    private fun devSimDialog() {
+        val d = dji ?: return log("connect the Aircraft link first")
+        val t = pilot.tele
+        val (preLat, preLon) = when {
+            t != null && t.homeSet -> t.homeLat.toString() to t.homeLon.toString()
+            t != null && t.sats > 0 && t.lat != 0.0 -> t.lat.toString() to t.lon.toString()
+            else -> (prefs.getString("simHomeLat", "") ?: "") to (prefs.getString("simHomeLon", "") ?: "")
+        }
+        val num = android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL or android.text.InputType.TYPE_NUMBER_FLAG_SIGNED
+        val latEt = EditText(this).apply { hint = "home latitude"; inputType = num; setText(preLat) }
+        val lonEt = EditText(this).apply { hint = "home longitude"; inputType = num; setText(preLon) }
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(48, 12, 48, 0); addView(latEt); addView(lonEt) }
+        AlertDialog.Builder(this).setTitle("DEV — FC simulator (props-off bench only)").setView(box)
+            .setPositiveButton("Start FC sim") { _, _ ->
+                val lat = latEt.text.toString().toDoubleOrNull()
+                val lon = lonEt.text.toString().toDoubleOrNull()
+                if (lat == null || lon == null || lat == 0.0 || lon == 0.0 || lat !in -90.0..90.0 || lon !in -180.0..180.0) {
+                    log("DEV FC sim: enter a valid non-zero home latitude and longitude"); return@setPositiveButton
+                }
+                prefs.edit().putString("simHomeLat", lat.toString()).putString("simHomeLon", lon.toString()).apply()
+                d.startSim(lat, lon) { _, m -> runOnUiThread { log(m); refreshButtons() } }
+            }
+            .setNegativeButton("Stop FC sim") { _, _ -> d.stopSim { _, m -> runOnUiThread { log(m); refreshButtons() } } }
+            .setNeutralButton("Cancel", null).show()
+    }
+    /** The dev bench FC-sim flag appended to the status line whenever the SDK confirmed the simulator running. */
+    private fun simTag() = if (dji?.simGate?.simConfirmed == true) "  FC-SIM ON" else ""
+    private fun setStatus(s: String) { statusBase = s; if (::statusTv.isInitialized) statusTv.text = s + simTag() }
     private fun needEngaged(f: () -> Unit) { if (!pilot.engaged) log("Engage first") else f() }
     private fun confirmEngage() {
         if (pilot.engaged) return
@@ -176,6 +208,7 @@ class MainActivity : AppCompatActivity() {
         fenceTv.text = "Fence: ${pilot.fenceM.toInt()} m"
         overlay.postInvalidate()
         rthBtn.text = if (pilot.tele?.goingHome == true) "Cancel return" else "Return home"
+        if (::statusTv.isInitialized) statusTv.text = statusBase + simTag()   // keeps "FC-SIM ON" honest on every refresh
     }
 
     private fun start(sim: Boolean) {
@@ -195,6 +228,11 @@ class MainActivity : AppCompatActivity() {
             tex.visibility = View.VISIBLE; simImg.visibility = View.GONE
             DjiLink(applicationContext).also { d ->
                 dji = d
+                d.onSimEvent = { kind, latMs, detail ->
+                    recorder.simEvent(kind, latMs, detail)
+                    Diag.d("sim", "$kind ${latMs}ms: $detail")
+                    runOnUiThread { log("fc-sim $kind: $detail") }
+                }
                 d.onYuv = { fmt, buf, w, h ->
                     val now = System.currentTimeMillis()
                     if (now - lastFrameMs >= 90) { lastFrameMs = now; YuvConverter.toRgb(fmt, buf, w, h, 640, 360) { s -> Diag.d("vision", s) }?.let { f ->
@@ -232,9 +270,9 @@ class MainActivity : AppCompatActivity() {
             if (now - lastUi > 200) {
                 lastUi = now
                 runOnUiThread {
-                    statusTv.text = "${l.name}: ${l.status}   mode ${pilot.mode}" + (if (pilot.lastReasons.isNotEmpty()) "   [${pilot.lastReasons.joinToString()}]" else "") +
+                    setStatus("${l.name}: ${l.status}   mode ${pilot.mode}" + (if (pilot.lastReasons.isNotEmpty()) "   [${pilot.lastReasons.joinToString()}]" else "") +
                         (pcLink?.let { "   PC:${if (it.connected) "1" else "0"}${if (it.engaged) "[ENG]" else ""}" } ?: "") +
-                        (if (pilot.mode == Mode.SCAN && pilot.rosterEntries.isNotEmpty()) "  here: ${ScanRoster.summary(pilot.rosterEntries)}" else "")
+                        (if (pilot.mode == Mode.SCAN && pilot.rosterEntries.isNotEmpty()) "  here: ${ScanRoster.summary(pilot.rosterEntries)}" else ""))
                     overlay.headingDeg = t.yaw.toFloat(); overlay.fenceM = pilot.fenceM
                     overlay.roster = if (pilot.mode == Mode.SCAN) pilot.rosterEntries else emptyList()
                     telemTv.text = String.format(Locale.US,
@@ -252,10 +290,10 @@ class MainActivity : AppCompatActivity() {
             if (now - lastFrameMs >= 90) { lastFrameMs = now; engine.submit(YuvConverter.fromBitmap(bmp, 640, 360)) }
         }
         link = l; pilot.link = l
-        statusTv.text = "${l.name}: starting"
+        setStatus("${l.name}: starting")
         l.connect()
         statusTv.postDelayed(object : Runnable { override fun run() {
-            if (link === l) { statusTv.text = "${l.name}: ${l.status}   mode ${pilot.mode}"; statusTv.postDelayed(this, 1000) } } }, 1000)
+            if (link === l) { setStatus("${l.name}: ${l.status}   mode ${pilot.mode}"); statusTv.postDelayed(this, 1000) } } }, 1000)
     }
 
     private fun log(s: String) {
