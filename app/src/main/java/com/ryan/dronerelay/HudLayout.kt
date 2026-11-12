@@ -167,7 +167,7 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
         recBtn = round("Record", 64) { actions.record() }
         trackBtn = round("Track", 64) { actions.track() }
         followBtn = round("Follow", 64) { toggleFollowPopup() }
-        scanBtn = round("Look around", 64) { actions.scan() }
+        scanBtn = round("Look\naround", 64) { actions.scan() }
         listOf(recBtn, trackBtn, followBtn, scanBtn).forEach { inCol(rightCol, it, 64) }
         addView(rightCol)
 
