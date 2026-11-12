@@ -9,11 +9,27 @@ PC over the Tailscale network.
 ```bash
 cd ~/projects/dji-relay
 ./build.sh :app:assembleDebug          # wrapped gradle with a memory cap; takes a few minutes
-cp app/build/outputs/apk/debug/app-debug.apk ~/projects/dji-relay/DroneRelay-0.4.0.apk
+cp app/build/outputs/apk/debug/app-debug.apk apks/DroneRelay-<version>.apk
 ```
 
-Install the APK on the phone via a Messenger file link, or `adb install -r DroneRelay-0.4.0.apk`.
+Build from THIS checkout, not a `.worktrees/` copy: the ONNX models (`app/src/main/assets/models/`, fetched by
+`tools/fetch_models.sh`) are gitignored, so a fresh worktree builds an APK with no vision models (~25 MB smaller).
+APKs live in `apks/` (gitignored). Install via a Messenger file link, or `adb install -r apks/DroneRelay-<version>.apk`.
 Unit tests: `./build.sh :app:testDebugUnitTest` (JVM only, no device needed).
+
+**Merge rule:** a card's `wt/*` branch is not "done" until it is merged into master and an APK is built from master.
+0.9.0 (2026-11-12) merged eight finished-but-stranded branches at once (UI1 Fly HUD, NAV1 map/route/offline maps,
+NAV1-R emulator guard, S9b FC-simulator bench, auto-record state machine, preview lifecycle guard, @Volatile reset fix).
+
+## What's in 0.9.0
+
+- **Full-screen DJI Fly-style HUD** (default). The old scrolling screen is still in Settings -> legacy layout.
+- **Map page** (HUD map button): drone, home, geofence, route, trail; route editor with drag/undo/save/load,
+  pre-flight checklist, hold-to-fly, pause/skip; offline map areas (MBTiles).
+- **Props-off FC simulator** (S9b): Settings -> long-press **Aircraft** opens the dev bench dialog; status shows `FC-SIM ON`.
+- **Auto-record** per flight with a link-loss watchdog; the Record button and auto-record no longer fight.
+- **Diagnostics:** each crash is reported once (not on every launch), native crash dumps are readable, the startup
+  log dump no longer re-sends its own earlier dumps.
 
 ## PC control link (port 8721)
 
