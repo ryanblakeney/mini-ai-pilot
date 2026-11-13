@@ -254,7 +254,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /** Bottom-left strip: H, D (haversine to home), H.S., V.S. (DJI convention: +up = -velD). */
+    /** Top-strip flight numbers: H, D (haversine to home), H.S., V.S. (DJI convention: +up = -velD). */
     private fun updateFlyChrome(t: Telemetry) {
         lastTeleWallMs = System.currentTimeMillis()
         val h = hud ?: return
@@ -270,7 +270,7 @@ class MainActivity : AppCompatActivity() {
         h.recDotTv.visibility = if (recorder.recording) View.VISIBLE else View.INVISIBLE
         val hs = sqrt(t.velN * t.velN + t.velE * t.velE)
         val d = if (t.homeSet) "%.0fm".format(homeDistM(t)) else "--"
-        h.telemTv.text = String.format(Locale.US, "H %5.1fm   D %s\nH.S. %.1f  V.S. %+.1f m/s", t.altM, d, hs, -t.velD)
+        h.telemTv.text = String.format(Locale.US, "H %.1fm   D %s   H.S. %.1f   V.S. %+.1f", t.altM, d, hs, -t.velD)   // one line in the top strip
         h.diagTv.text = "PC: " + (pcLink?.let { if (it.connected) "connected" + (if (it.engaged) " [ENG]" else "") else "down" } ?: "off") +
             "   link: " + (link?.name ?: "none") + "   " + h.verTv.text
         if (showingMap && pilot.mode != Mode.ROUTE) mapPage?.setStatus(statusTv.text.toString())
