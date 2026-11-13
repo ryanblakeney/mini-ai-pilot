@@ -35,6 +35,7 @@ class HudActions(
     val map: () -> Unit,
     val legacyLayout: () -> Unit,
     val devSim: () -> Unit = {},   // S9b: props-off FC-simulator bench dialog (button in Settings + long-press Aircraft)
+    val tacHud: () -> Unit = {},   // tactical HUD on/off (Settings > Display)
 )
 
 /** Line icons drawn in code (no drawable resources in this project). All drawn in a 24-unit box. */
@@ -230,6 +231,7 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
     val panel: FrameLayout
     val panelAvoidBtn: Button
     val panelBoxesBtn: Button
+    val panelTacBtn: Button
     val panelDistTv: TextView
     val panelFenceTv: TextView
     val panelCloseBtn: Button
@@ -395,7 +397,9 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
         col.addView(header("Display"))
         panelAvoidBtn = flat("Avoid: off") { actions.avoid() }
         panelBoxesBtn = flat("Boxes") { actions.boxes() }
-        col.addView(panelRow(panelAvoidBtn, panelBoxesBtn))
+        panelTacBtn = flat("HUD: ON") { actions.tacHud() }
+        col.addView(panelRow(panelTacBtn, panelBoxesBtn))
+        col.addView(panelRow(panelAvoidBtn))
         col.addView(panelRow(flat("legacy layout") { actions.legacyLayout() }))
         col.addView(header("Diagnostics"))
         visionTv = shade(TextView(ctx), 10f, Color.LTGRAY)

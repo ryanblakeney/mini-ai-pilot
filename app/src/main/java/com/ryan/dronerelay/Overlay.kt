@@ -30,6 +30,7 @@ class Overlay(ctx: Context, private val onPick: (Float, Float) -> Unit) : View(c
     @Volatile var roster: List<ScanRoster.PersonEntry> = emptyList()   // tiny scan radar (7b): non-empty only in SCAN mode
     @Volatile var headingDeg = 0f
     @Volatile var fenceM = 40f
+    @Volatile var hudOwnsTarget = false   // the TacticalHud draws the followed target (brackets + data block) instead
     private val box = Paint().apply { style = Paint.Style.STROKE; strokeWidth = 3f }
     private val txt = Paint().apply { textSize = 28f; color = Color.WHITE; setShadowLayer(4f, 0f, 0f, Color.BLACK) }
     private val big = Paint().apply { textSize = 34f; color = Color.WHITE; isFakeBoldText = true; setShadowLayer(5f, 0f, 0f, Color.BLACK) }
@@ -47,6 +48,7 @@ class Overlay(ctx: Context, private val onPick: (Float, Float) -> Unit) : View(c
         }
         if (showTrack) for (t in tracks) {
             val b = t.box
+            if (t.id == targetId && hudOwnsTarget) continue
             if (t.id == targetId) {
                 box.color = Color.RED; box.strokeWidth = 9f
                 c.drawRect(b.x1 * w, b.y1 * h, b.x2 * w, b.y2 * h, box)

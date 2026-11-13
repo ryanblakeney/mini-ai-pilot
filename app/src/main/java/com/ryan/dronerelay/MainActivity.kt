@@ -44,6 +44,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var distTv: TextView
     private lateinit var fenceTv: TextView
     private var hud: FlyHud? = null
+    private var tac: TacticalHud? = null      // live tactical HUD over the video (fly layout only)
     private var mapPage: MapPage? = null
     private var showingMap = false
     private var lastMapMs = 0L
@@ -79,7 +80,8 @@ class MainActivity : AppCompatActivity() {
         engine = PerceptionEngine(applicationContext, { s -> Diag.d("vision", s); runOnUiThread { log(s) } }) { tracks, dets, ob, stats ->
             pilot.onPerception(tracks, ob)
             overlay.tracks = tracks; overlay.dets = dets; overlay.targetId = pilot.targetId; overlay.goalFt = pilot.followFt
-            runOnUiThread { visionTv?.text = stats + (ob?.let { "  obstacle F%.2f L%.2f R%.2f".format(it.front, it.left, it.right) } ?: "  (no depth)"); overlay.invalidate() }
+            tac?.let { th -> th.tracks = tracks; th.targetId = pilot.targetId; th.following = pilot.engaged && pilot.mode == Mode.FOLLOW }
+            runOnUiThread { visionTv?.text = stats + (ob?.let { "  obstacle F%.2f L%.2f R%.2f".format(it.front, it.left, it.right) } ?: "  (no depth)"); overlay.invalidate(); tac?.invalidate() }
         }
         engine.start()
 
@@ -101,6 +103,9 @@ class MainActivity : AppCompatActivity() {
         video.addView(tex, FrameLayout.LayoutParams(-1, -1))
         video.addView(simImg, FrameLayout.LayoutParams(-1, -1))
         video.addView(overlay, FrameLayout.LayoutParams(-1, -1))
+        // tactical HUD layer: display only (never takes touches), drawn above the boxes and under every control
+        tac = TacticalHud(this).also { th -> th.enabled_ = prefs.getBoolean("tachud", true); overlay.hudOwnsTarget = th.enabled_
+            video.addView(th, FrameLayout.LayoutParams(-1, -1)) }
         val h = FlyHud(this, HudActions(
             engage = { confirmEngage() },
             // the HUD's press-and-hold IS the confirmation (DJI Fly pattern), so no dialog here
@@ -123,7 +128,8 @@ class MainActivity : AppCompatActivity() {
             connect = { sim -> start(sim) },
             map = { showMap() },
             legacyLayout = { prefs.edit().putString("layout", "legacy").apply(); recreate() },
-            devSim = { devSimDialog() }
+            devSim = { devSimDialog() },
+            tacHud = { toggleTacHud() }
         ))
         h.setVideo(video)
         // Wire the shared fields onto HUD widgets so every existing handler keeps working unchanged.
@@ -389,6 +395,11 @@ class MainActivity : AppCompatActivity() {
         refreshButtons()
     }
     private fun toggleRecord() { if (recorder.recording) { recorder.stop(); autoRecState.manualStopped() } else { recorder.start(); autoRecState.manualStarted() }; refreshButtons() }
+    private fun toggleTacHud() {
+        val th = tac ?: return
+        th.enabled_ = !th.enabled_; overlay.hudOwnsTarget = th.enabled_
+        prefs.edit().putBoolean("tachud", th.enabled_).apply(); th.invalidate(); refreshButtons()
+    }
     private fun toggleBoxes() { overlay.showBoxes = !overlay.showBoxes; prefs.edit().putBoolean("boxes", overlay.showBoxes).apply(); refreshButtons() }
     /** Stand the selected target at a measured distance, enter it, and the range estimate is scaled to match. */
     private fun calibrateRange() {
@@ -442,6 +453,7 @@ class MainActivity : AppCompatActivity() {
         avoidBtn.text = "Avoid: " + if (pilot.avoid) "ON" else "off"
         recBtn.text = "Record: " + if (recorder.recording) "ON" else "off"
         boxesBtn.text = "Boxes: " + if (overlay.showBoxes) "ON" else "off"
+        hud?.panelTacBtn?.text = "HUD: " + if (tac?.enabled_ == true) "ON" else "off"
         trackBtn.text = "Track: " + if (overlay.showTrack) "ON" else "off"
         distTv.text = "Follow at ${pilot.followFt.toInt()} ft"
         fenceTv.text = "Fence: ${pilot.fenceM.toInt()} m"
@@ -518,6 +530,7 @@ class MainActivity : AppCompatActivity() {
                         (pcLink?.let { "   PC:${if (it.connected) "1" else "0"}${if (it.engaged) "[ENG]" else ""}" } ?: "") +
                         (if (pilot.mode == Mode.SCAN && pilot.rosterEntries.isNotEmpty()) "  here: ${ScanRoster.summary(pilot.rosterEntries)}" else ""))
                     overlay.headingDeg = t.yaw.toFloat(); overlay.fenceM = pilot.fenceM
+                    tac?.let { th -> th.onTelemetry(t); th.fenceM = pilot.fenceM; th.invalidate() }
                     overlay.roster = if (pilot.mode == Mode.SCAN) pilot.rosterEntries else emptyList()
                     telemTv?.text = String.format(Locale.US,
                         "alt %.1f m  v(N,E,D) %.1f %.1f %.1f  yaw %.0f  batt %d%%  gimbal %.0f  sats %d  %s%s\ncmd fwd %.2f right %.2f down %.2f yaw %.0f%s",
