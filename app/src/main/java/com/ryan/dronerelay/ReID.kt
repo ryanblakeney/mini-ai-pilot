@@ -45,6 +45,22 @@ object ReID {
     // stays above it and is not flagged.
     const val matchMin = 0.63f
     const val swapBelow = 0.46f
+
+    // ---- deep re-ID (OSNet x1.0, 512-d, L2-normalised; ReIdNet in Perception.kt) - Claude Code 2026-11-13 ----
+    // Ryan's bench test: the colour fingerprint re-locked onto 4 different people in 13 s. Measured on Market-1501 TEST
+    // identities, cross-camera, gallery of 4 crops (tools/reid_onnx/eval_market.py): colour fingerprint accepts 8.6 % of
+    // true returns at a 1 % impostor rate; OSNet x1.0 (MSMT17+Duke+CUHK03 weights) accepts 75 % (x0.25: 63 %).
+    // Impostor max-cosine P50 0.50 / P99 0.715 / P99.9 0.81; same person P05 0.62 / P50 0.77.
+    // deepMatchMin = the 1 % single-frame impostor point; TargetIdentity then needs 3 consecutive embeddings + a margin
+    // over every other person in view + over known bystanders, so a wrong lock needs three 1-in-100 events in a row.
+    const val DEEP_DIM = 512
+    const val deepMatchMin = 0.72f
+    const val deepSwapBelow = 0.45f
+    const val deepAddMin = 0.60f
+    fun isDeep(e: FloatArray) = e.size == DEEP_DIM
+    fun matchMinFor(e: FloatArray) = if (isDeep(e)) deepMatchMin else matchMin
+    fun swapBelowFor(e: FloatArray) = if (isDeep(e)) deepSwapBelow else swapBelow
+    fun addMinFor(e: FloatArray) = if (isDeep(e)) deepAddMin else 0.50f
     private const val CW = 32
     private const val CH = 64
 
@@ -110,6 +126,11 @@ object ReID {
      * Callers (Behaviors re-lock / wrong-person alarm) treat the result on the CENTRED [-1,1] scale.
      */
     fun similarity(a: FloatArray, b: FloatArray): Float {
+        if (a.size == DEEP_DIM && b.size == DEEP_DIM) {      // deep embeddings are L2-normalised: cosine = dot product
+            var d = 0f
+            for (i in 0 until DEEP_DIM) d += a[i] * b[i]
+            return d.coerceIn(-1f, 1f)
+        }
         if (a.size != b.size || a.size != center.size) return -1f
         var dot = 0.0; var na = 0.0; var nb = 0.0
         for (i in a.indices) {

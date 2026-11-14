@@ -50,6 +50,7 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
     fun resetFollowTargetSelection() { targetId = -1; everLocked = false; follow.resetIdentity() }
 
     fun onPerception(t: List<Track>, o: ObstacleInfo?) { tracks = t; obstacle = o }
+    private var lastIdReport = ""; private var lastIdReportMs = 0L
 
     /** Take command: virtual stick on, hover. */
     fun engage(done: (Boolean, String) -> Unit) {
@@ -160,7 +161,12 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
         val beh: Behavior = when (mode) { Mode.FOLLOW -> follow; Mode.SCAN -> ScanBehavior; Mode.POLICY -> policy ?: HoldBehavior; Mode.ROUTE -> route ?: HoldBehavior; else -> HoldBehavior }
         var cmd = beh.step(obs)
         val rl = (beh as? FollowBehavior)?.consumeReLock()
-        if (rl != null) { targetId = rl; recorder?.event("relock", "track $rl"); onLog("re-locked onto the same person (track $rl)") }
+        if (rl != null) { targetId = rl; recorder?.event("relock", "track $rl ${follow.identity.lastReport}"); onLog("re-locked onto the same person: ${follow.identity.lastReport}") }
+        // live trace of the identity decision while searching (1 line/s, only when it changes) so a field test shows real scores
+        if (mode == Mode.FOLLOW && follow.phase != FollowBehavior.Phase.CHASING && rl == null) {
+            val rep = follow.identity.lastReport
+            if (rep.isNotEmpty() && rep != lastIdReport && now - lastIdReportMs >= 1000) { lastIdReport = rep; lastIdReportMs = now; onLog("re-id: $rep") }
+        }
         if (mode == Mode.ROUTE) {
             val r = route
             if (r != null) routeIndex = r.waypointIndex

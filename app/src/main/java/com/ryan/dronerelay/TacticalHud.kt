@@ -248,6 +248,7 @@ class TacticalHud(ctx: Context) : View(ctx) {
             String.format(Locale.US, "RNG %s", if (tg.rangeM.isNaN()) "--" else "${(tg.rangeM * Range.FT).toInt()} ft"),
             String.format(Locale.US, "CLS %s", if (closure.isNaN()) "--" else String.format(Locale.US, "%+.1f m/s", closure)),
             String.format(Locale.US, "BRG %s  ELV %+.0f°", if (bearing.isNaN()) "---" else String.format(Locale.US, "%03.0f°", bearing), elev),
+            String.format(Locale.US, "ID  %s", if (tg.idScore.isNaN()) "--" else "${(tg.idScore * 100).toInt().coerceIn(0, 100)}% match"),
         )
         val bw = dp(136f); val rowH = dp(13f); val bh = rowH * (rows.size + 1) + dp(8f)
         val toRight = tg.vx <= 0f

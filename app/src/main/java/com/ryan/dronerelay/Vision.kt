@@ -88,6 +88,8 @@ class Track(val id: Int, var cls: Int, var box: Det, var firstMs: Long, var last
     var vx = 0f; var vy = 0f          // box-centre velocity, normalised units per second
     var rangeM = Float.NaN            // smoothed range estimate, NaN until a usable (not edge-cut) box has been seen
     var embedding: FloatArray? = null // appearance fingerprint of the last-seen box ([ReID]), refreshed by PerceptionEngine for persons
+    var embMs = 0L                    // when [embedding] was last computed (0 = unknown); identity streaks count DISTINCT embeddings
+    var idScore = Float.NaN           // last similarity of this track to the followed person's gallery ([TargetIdentity]); NaN = not scored
     var lostMs = 0L                   // ms since lastSeenMs, refreshed on every Tracker.update
     var exitSide = 0f                 // set when the track loses its last match: +1 leaving right, -1 leaving left
     fun updateRange() {

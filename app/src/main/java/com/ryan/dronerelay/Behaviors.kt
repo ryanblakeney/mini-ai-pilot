@@ -74,7 +74,9 @@ class FollowBehavior(
     override val finished get() = gaveUp
 
     @Volatile private var wantCls = -1                 // class of the person we locked onto
-    @Volatile private var wantEmb: FloatArray? = null  // their fingerprint, captured once the target is big enough; refreshed on re-lock
+    /** Who the target is: gallery of looks + known bystanders + the multi-frame re-lock decision ([TargetIdentity]). */
+    val identity = TargetIdentity()
+    private var lastSwapEmbMs = -1L
     @Volatile private var lastTarget: Track? = null    // last followed Track object (lives in the tracker, keeps exitSide/vx after loss)
     @Volatile internal var phase = Phase.CHASING; private set
     @Volatile private var phaseStartMs = 0L
@@ -84,7 +86,7 @@ class FollowBehavior(
     @Volatile private var reLockId: Int? = null
 
     /** Tap-retarget (UI thread): drop the captured identity so a fresh tap starts clean; the pilot thread reads these fields in step(). */
-    fun resetIdentity() { wantCls = -1; wantEmb = null; lastTarget = null; lowSimStreak = 0; phase = Phase.CHASING; phaseStartMs = 0L; accTurnDeg = 0f; lostSince = 0L; gaveUp = false; reLockId = null }
+    fun resetIdentity() { wantCls = -1; identity.reset(); lastSwapEmbMs = -1L; lastTarget = null; lowSimStreak = 0; phase = Phase.CHASING; phaseStartMs = 0L; accTurnDeg = 0f; lostSince = 0L; gaveUp = false; reLockId = null }
 
     /** The pilot calls this once per tick: non-null = re-lock this track id (then the behaviour resumes CHASING). */
     fun consumeReLock(): Int? = reLockId.also { reLockId = null }
@@ -96,14 +98,22 @@ class FollowBehavior(
         if (phase == Phase.DONE) return VelCmd.ZERO
         val t = o.target
         var seen = t != null && now - t.lastSeenMs <= loseMs
+        // A lost target that reappears under its OLD track id (the tracker re-associates by position for up to 25 s) gets no
+        // free pass: it must pass the appearance decision like any other candidate (bench 2026-11-13: wrong-person re-locks).
+        if (seen && phase != Phase.CHASING && identity.hasIdentity && t!!.embedding != null) seen = false
         if (seen) {
             lastTarget = t
             if (wantCls < 0) wantCls = t!!.cls
-            if (wantEmb == null && t!!.embedding != null) wantEmb = t.embedding
-            val we = wantEmb; val te = t!!.embedding
-            if (we != null && te != null && phase == Phase.CHASING) {
-                lowSimStreak = if (ReID.similarity(we, te) < ReID.swapBelow) lowSimStreak + 1 else 0
-                if (lowSimStreak >= swapAfter) seen = false    // identity swap: treat as lost, KEEP wantEmb (we know who to look for)
+            if (phase == Phase.CHASING) {
+                val sc = identity.observeTarget(t!!, o.allTracks, now)
+                val te = t.embedding
+                if (sc != null && te != null) {
+                    if (t.embMs == 0L || t.embMs != lastSwapEmbMs) {       // count each NEW embedding once (the pilot ticks faster than re-ID)
+                        lastSwapEmbMs = t.embMs
+                        lowSimStreak = if (sc < ReID.swapBelowFor(te)) lowSimStreak + 1 else 0
+                    }
+                    if (lowSimStreak >= (if (t.embMs == 0L) swapAfter else 3)) seen = false   // identity swap: treat as lost, the gallery stays
+                }
             }
         }
         if (seen) {
@@ -127,7 +137,7 @@ class FollowBehavior(
         if (now - lostSince > searchBudgetMs) { phase = Phase.DONE; gaveUp = true; return VelCmd.ZERO }
         val rl = reLockCandidate(o)
         if (rl != null) {
-            reLockId = rl.id; wantEmb = rl.embedding
+            reLockId = rl.id
             phase = Phase.CHASING; accTurnDeg = 0f; lostSince = 0L; lowSimStreak = 0
             return VelCmd.ZERO   // the pilot applies the id on this tick; don't move yet
         }
@@ -158,21 +168,10 @@ class FollowBehavior(
         else -> 1f
     }
 
-    /**
-     * Best appearance match among the fresh tracks: right class, big/stable enough, >= matchMin AND >= second-best + 0.04 (two similar
-     * people -> no guess). Not scanned while actively chasing a fingerprinted target (the scan would just re-pick it every tick).
-     */
+    /** Appearance decision among the fresh tracks: see [TargetIdentity.pick] (threshold + margins + 3 embeddings in a row). */
     private fun reLockCandidate(o: Observation): Track? {
-        val we = wantEmb ?: return null
-        val wc = if (wantCls >= 0) wantCls else 0
-        var best: Track? = null; var bs = -2f; var second = -2f
-        for (c in o.allTracks) {
-            val e = c.embedding ?: continue
-            if (c.cls != wc || c.box.h < reLockMinH || c.hits < reLockHits) continue
-            val s = ReID.similarity(we, e)
-            if (s > bs) { second = bs; bs = s; best = c } else if (s > second) second = s
-        }
-        return if (best != null && bs >= ReID.matchMin && bs >= second + 0.04f) best else null
+        if (wantCls >= 0 && identity.cls < 0) return null
+        return identity.pick(o.allTracks)
     }
 }
 

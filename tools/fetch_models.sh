@@ -4,3 +4,11 @@ set -euo pipefail
 cd "$(dirname "$0")/../app/src/main/assets/models"
 curl -L -o yolox_nano.onnx https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/yolox_nano.onnx
 curl -L -o depth_anything_v2_small_q.onnx https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model_quantized.onnx
+# Person re-ID: OSNet x1.0 (Torchreid, MIT code; MS+D+C weights = MSMT17+DukeMTMC+CUHK03, research datasets -> personal use only).
+# Needs python with torch + onnx + onnxruntime (sable: ~/.venvs/pilot). Exports + verifies ONNX == PyTorch.
+( cd "$(dirname "$0")/reid_onnx" 2>/dev/null || cd ../../../../../tools/reid_onnx
+  mkdir -p dl
+  [ -f dl/osnet.py ] || curl -sSL -o dl/osnet.py https://raw.githubusercontent.com/KaiyangZhou/deep-person-reid/master/torchreid/models/osnet.py
+  [ -f dl/osnet_ms_d_c.pth.tar ] || curl -sSL -o dl/osnet_ms_d_c.pth.tar "https://huggingface.co/datasets/aveocr/Market-1501-v15.09.15.zip/resolve/main/osnet_ms_d_c.pth.tar"
+  "${REID_PY:-$HOME/.venvs/pilot/bin/python}" export_any.py osnet osnet_x1_0 dl/osnet_ms_d_c.pth.tar osnet_x1_0_msdc.onnx
+  cp osnet_x1_0_msdc.onnx ../../app/src/main/assets/models/ )

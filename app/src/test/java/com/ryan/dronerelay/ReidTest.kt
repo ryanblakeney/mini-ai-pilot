@@ -116,6 +116,8 @@ class SearchFollowTest {
         b.step(obs(track(1, cx = 0.5f, emb = mine), 1000))            // lock captures the fingerprint
         b.step(obs(null, 1200))                                       // lost
         val found = track(7, cx = 0.3f, emb = look(3))                // same LOOKS, fresh track id
+        b.step(obs(null, 1250, listOf(found))); assertNull(b.consumeReLock())   // match 1 of 3: one frame is never enough
+        b.step(obs(null, 1275, listOf(found))); assertNull(b.consumeReLock())   // 2 of 3
         assertEquals(VelCmd.ZERO, b.step(obs(null, 1300, listOf(found))))  // stand still on the re-lock tick
         assertEquals(7, b.consumeReLock() ?: -1)
         assertNull(b.consumeReLock())                                 // consumed exactly once

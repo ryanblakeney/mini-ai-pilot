@@ -61,7 +61,7 @@ class ScanRoster(
                 val ce = c.bestSimEmb
                 if (e != null && ce != null) {
                     val s = ReID.similarity(ce, e)
-                    if (s >= mergeSim && s > bestSim) { bestSim = s; hit = c }
+                    if (s >= (if (ReID.isDeep(e)) ReID.deepMatchMin else mergeSim) && s > bestSim) { bestSim = s; hit = c }
                 } else if (bearingGap(b, c.bearingDeg) <= mergeNoEmbBearingDeg && rangesCompatible(c.rangeM, t.rangeM)) {
                     if (hit == null) hit = c   // a fingerprint is missing on one side: only a tight angle+range agreement may merge
                 }

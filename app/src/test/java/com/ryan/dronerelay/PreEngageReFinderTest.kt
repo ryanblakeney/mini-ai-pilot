@@ -25,7 +25,9 @@ class PreEngageReFinderTest {
         val f = PreEngageReFinder()
         assertNull(f.observe(listOf(track(1, emb = look(3))), 1))    // capture the identity
         assertNull(f.observe(emptyList(), 1))                        // lost, nobody on screen
-        assertEquals(7, f.observe(listOf(track(7, emb = look(3))), 1))  // same LOOK, new track id -> re-found
+        assertNull(f.observe(listOf(track(7, emb = look(3))), 1))    // same LOOK, new track id: match 1 of 3 (never on a single frame)
+        assertNull(f.observe(listOf(track(7, emb = look(3))), 1))    // 2 of 3
+        assertEquals(7, f.observe(listOf(track(7, emb = look(3))), 1))  // 3 in a row -> re-found
         assertNull(f.observe(listOf(track(7, emb = look(3))), 7))    // caller applied id 7: adopted, fires exactly once
         assertNull(f.observe(listOf(track(7, emb = look(3))), 7))
     }
@@ -67,6 +69,7 @@ class PreEngageReFinderTest {
         assertNull(f.observe(emptyList(), -1))                              // deselected
         assertNull(f.observe(listOf(track(7, emb = look(3))), -1))           // a look-alike alone must not be picked without a selection
         assertNull(f.observe(listOf(track(9, emb = look(5))), 9))            // fresh selection behaves like a fresh capture
+        assertNull(f.observe(listOf(track(11, emb = look(5))), 9)); assertNull(f.observe(listOf(track(11, emb = look(5))), 9))
         assertEquals(11, f.observe(listOf(track(11, emb = look(5))), 9))     // ... and the re-find works for the new identity
     }
 }

@@ -1,0 +1,116 @@
+[
+ {
+  "method": "colour fingerprint (app 0.11.0)",
+  "same_n": 1639,
+  "imp_n": 11957,
+  "same_p05_p50": [
+   0.245,
+   0.691
+  ],
+  "imp_p50_p99_p999": [
+   0.467,
+   0.912,
+   0.959
+  ],
+  "thr@FAR0.01": 0.912,
+  "TAR@FAR0.01": 0.086,
+  "thr@FAR0.001": 0.959,
+  "TAR@FAR0.001": 0.024,
+  "crowd K=2 thr@FAR0.01": {
+   "right": 0.071,
+   "WRONG": 0.011,
+   "keeps_searching": 0.918
+  },
+  "crowd K=2 thr@FAR0.001": {
+   "right": 0.022,
+   "WRONG": 0.002,
+   "keeps_searching": 0.976
+  },
+  "crowd K=5 thr@FAR0.01": {
+   "right": 0.063,
+   "WRONG": 0.03,
+   "keeps_searching": 0.908
+  },
+  "crowd K=5 thr@FAR0.001": {
+   "right": 0.019,
+   "WRONG": 0.002,
+   "keeps_searching": 0.978
+  }
+ },
+ {
+  "method": "osnet_x0_25_msmt17.onnx",
+  "same_n": 1639,
+  "imp_n": 11968,
+  "same_p05_p50": [
+   0.614,
+   0.768
+  ],
+  "imp_p50_p99_p999": [
+   0.486,
+   0.738,
+   0.81
+  ],
+  "thr@FAR0.01": 0.738,
+  "TAR@FAR0.01": 0.633,
+  "thr@FAR0.001": 0.81,
+  "TAR@FAR0.001": 0.303,
+  "crowd K=2 thr@FAR0.01": {
+   "right": 0.609,
+   "WRONG": 0.002,
+   "keeps_searching": 0.389
+  },
+  "crowd K=2 thr@FAR0.001": {
+   "right": 0.292,
+   "WRONG": 0.0,
+   "keeps_searching": 0.708
+  },
+  "crowd K=5 thr@FAR0.01": {
+   "right": 0.59,
+   "WRONG": 0.008,
+   "keeps_searching": 0.403
+  },
+  "crowd K=5 thr@FAR0.001": {
+   "right": 0.291,
+   "WRONG": 0.002,
+   "keeps_searching": 0.707
+  }
+ },
+ {
+  "method": "osnet_x1_0_msdc.onnx",
+  "same_n": 1639,
+  "imp_n": 11962,
+  "same_p05_p50": [
+   0.622,
+   0.773
+  ],
+  "imp_p50_p99_p999": [
+   0.498,
+   0.715,
+   0.808
+  ],
+  "thr@FAR0.01": 0.715,
+  "TAR@FAR0.01": 0.753,
+  "thr@FAR0.001": 0.808,
+  "TAR@FAR0.001": 0.312,
+  "crowd K=2 thr@FAR0.01": {
+   "right": 0.749,
+   "WRONG": 0.003,
+   "keeps_searching": 0.247
+  },
+  "crowd K=2 thr@FAR0.001": {
+   "right": 0.306,
+   "WRONG": 0.0,
+   "keeps_searching": 0.694
+  },
+  "crowd K=5 thr@FAR0.01": {
+   "right": 0.738,
+   "WRONG": 0.007,
+   "keeps_searching": 0.255
+  },
+  "crowd K=5 thr@FAR0.001": {
+   "right": 0.304,
+   "WRONG": 0.001,
+   "keeps_searching": 0.694
+  }
+ }
+]

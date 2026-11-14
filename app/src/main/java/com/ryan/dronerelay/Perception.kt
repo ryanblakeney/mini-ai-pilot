@@ -93,6 +93,36 @@ class Detector(ctx: Context) {
     }
 }
 
+/**
+ * Person re-identification network: OSNet x1.0 (Torchreid, MIT; weights trained on MSMT17 + DukeMTMC + CUHK03 - research
+ * datasets, personal/non-commercial use) exported to ONNX by tools/reid_onnx. One person crop -> 512-d L2-normalised look.
+ * Model file: assets/models/osnet_x1_0_msdc.onnx (tools/fetch_models.sh builds it). Optional: when absent the app falls back
+ * to the colour fingerprint ([ReID.embed]), which the 2026-11-13 bench test showed cannot tell people apart.
+ */
+class ReIdNet(ctx: Context) {
+    private val env = OrtEnvironment.getEnvironment()
+    private val session: OrtSession
+    var lastMs = 0L; private set
+    init {
+        val bytes = ctx.assets.open("models/osnet_x1_0_msdc.onnx").readBytes()
+        val o = OrtSession.SessionOptions(); o.setIntraOpNumThreads(4)
+        session = env.createSession(bytes, o)
+    }
+    fun embed(f: RgbFrame, d: Det): FloatArray? {
+        val t0 = System.nanoTime()
+        val data = ReIdPre.cropChw(f, d) ?: return null
+        OnnxTensor.createTensor(env, FloatBuffer.wrap(data), longArrayOf(1, 3, ReIdPre.H.toLong(), ReIdPre.W.toLong())).use { t ->
+            session.run(mapOf("images" to t)).use { r ->
+                val e = (r[0].value as Array<FloatArray>)[0]
+                var n = 0f; for (x in e) n += x * x
+                n = kotlin.math.sqrt(n); if (n > 1e-9f) for (i in e.indices) e[i] /= n
+                lastMs = (System.nanoTime() - t0) / 1_000_000
+                return e
+            }
+        }
+    }
+}
+
 /** Depth Anything V2 Small (Apache-2.0, 8-bit quantised) -> relative depth -> 3x5 obstacle grid. Optional: skipped if the model file is absent. */
 class DepthEstimator(ctx: Context) {
     private val env = OrtEnvironment.getEnvironment()
@@ -139,6 +169,11 @@ class PerceptionEngine(private val ctx: Context, private val onLog: (String) -> 
     private val tracker = Tracker()
     private var detector: Detector? = null
     private var depth: DepthEstimator? = null
+    private var reid: ReIdNet? = null
+    /** Track id the pilot/selection cares about: its look is refreshed first (set from the UI/pilot thread). */
+    @Volatile var focusId = -1
+    @Volatile var lastReidMs = 0L; private set
+    val deepReid: Boolean get() = reid != null
     @Volatile var depthEnabled = true
     @Volatile var obstacle: ObstacleInfo? = null; private set
     @Volatile var lastDetMs = 0L; private set
@@ -154,6 +189,7 @@ class PerceptionEngine(private val ctx: Context, private val onLog: (String) -> 
         Thread({
             try { detector = Detector(ctx); onLog("detector loaded") } catch (e: Throwable) { onLog("detector FAILED: ${e.message}") }
             try { depth = DepthEstimator(ctx); onLog("depth model loaded") } catch (e: Throwable) { onLog("depth model unavailable: ${e.message}") }
+            try { reid = ReIdNet(ctx); onLog("re-id model loaded (OSNet x1.0)") } catch (e: Throwable) { onLog("re-id model unavailable, colour fallback: ${e.message}") }
             var lastDone: RgbFrame? = null; var n = 0
             while (running) {
                 val f = latest
@@ -167,14 +203,31 @@ class PerceptionEngine(private val ctx: Context, private val onLog: (String) -> 
                     // keep the fingerprint of every matched person fresh (32x64 crop) so FollowBehavior can re-lock by looks;
                     // only non-null results overwrite, so a frame-edge clip never wipes the last good fingerprint. PERF NOTE: this
                     // recomputes every matched person every frame - throttling (every Nth frame) is possible if detection fps matters.
-                    for (t in tracker.tracks) if (t.cls == 0 && t.lastSeenMs == nowMs) { val e = ReID.embed(f, t.box); if (e != null) t.embedding = e }
+                    val net = reid
+                    if (net == null) {
+                        for (t in tracker.tracks) if (t.cls == 0 && t.lastSeenMs == nowMs) { val e = ReID.embed(f, t.box); if (e != null) { t.embedding = e; t.embMs = nowMs } }
+                    } else {
+                        // Deep re-ID costs real time per crop, so spend a budget (~45 ms/frame, 1-3 crops): the focused track first
+                        // (at most every 250 ms), then whoever has waited longest. Only non-null results overwrite.
+                        val budget = (45L / net.lastMs.coerceAtLeast(8L)).toInt().coerceIn(1, 3)
+                        val fresh = tracker.tracks.filter { it.cls == 0 && it.lastSeenMs == nowMs && ReID.bigEnough(f, it.box) }
+                        val order = fresh.sortedWith(compareBy<Track>({ if (it.id == focusId && nowMs - it.embMs >= 250) 0 else 1 }, { it.embMs }))
+                        var used = 0
+                        for (t in order) {
+                            if (used >= budget) break
+                            if (t.id == focusId && nowMs - t.embMs < 250) continue
+                            val e = net.embed(f, t.box); used++
+                            if (e != null) { t.embedding = e; t.embMs = nowMs }
+                        }
+                        lastReidMs = net.lastMs
+                    }
                     lastDetMs = det.lastMs
                     if (depthEnabled && depth != null && n % 3 == 0) { obstacle = depth!!.run(f); lastDepthMs = depth!!.lastMs }
                     frames++
                     val now = System.currentTimeMillis()
                     if (fpsT0 == 0L) fpsT0 = now
                     if (now - fpsT0 >= 2000) { fps = frames * 1000f / (now - fpsT0); frames = 0; fpsT0 = now }
-                    onResult(tracks, dets, obstacle, "vision %.1f fps  det %d ms  depth %d ms".format(fps, lastDetMs, lastDepthMs))
+                    onResult(tracks, dets, obstacle, "vision %.1f fps  det %d ms  depth %d ms  re-id %s".format(fps, lastDetMs, lastDepthMs, if (reid != null) "$lastReidMs ms" else "colour"))
                 } catch (e: Throwable) { onLog("perception error: ${e.javaClass.simpleName}: ${e.message}"); Thread.sleep(500) }
             }
         }, "perception").also { it.isDaemon = true }.start()

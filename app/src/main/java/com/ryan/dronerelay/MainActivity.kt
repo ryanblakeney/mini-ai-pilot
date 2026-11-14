@@ -62,6 +62,7 @@ class MainActivity : AppCompatActivity() {
     private var lastFrameMs = 0L
     private lateinit var pilot: Pilot
     private lateinit var engine: PerceptionEngine
+    private var lastPreIdReport = ""; private var lastPreIdReportMs = 0L
     private val preReFinder = PreEngageReFinder()   // appearance re-lock of the tap selection BEFORE Engage (FollowBehavior's only runs in Pilot.tick while engaged)
     private lateinit var recorder: Recorder
     private lateinit var autoRecState: AutoRecordState
@@ -84,12 +85,16 @@ class MainActivity : AppCompatActivity() {
             // id and the selection is left behind. Re-match their appearance here (same gates as FollowBehavior's re-lock).
             if (!pilot.engaged) {
                 val rf = preReFinder.observe(tracks, pilot.targetId)
+                val rep = preReFinder.identity.lastReport
                 if (rf != null) {
                     pilot.targetId = rf
-                    Diag.d("track", "re-found the same person before engage (track $rf)")
+                    Diag.d("track", "re-found the same person before engage: $rep")
                     runOnUiThread { log("re-found the same person before engage (track $rf)") }
+                } else if (rep.isNotEmpty() && rep != lastPreIdReport && System.currentTimeMillis() - lastPreIdReportMs >= 1000 && pilot.targetId != -1 && tracks.none { it.id == pilot.targetId }) {
+                    lastPreIdReport = rep; lastPreIdReportMs = System.currentTimeMillis(); Diag.d("track", "re-id: $rep")
                 }
             }
+            engine.focusId = pilot.targetId
             overlay.tracks = tracks; overlay.dets = dets; overlay.targetId = pilot.targetId; overlay.goalFt = pilot.followFt
             tac?.let { th -> th.tracks = tracks; th.targetId = pilot.targetId; th.following = pilot.engaged && pilot.mode == Mode.FOLLOW }
             runOnUiThread { visionTv?.text = stats + (ob?.let { "  obstacle F%.2f L%.2f R%.2f".format(it.front, it.left, it.right) } ?: "  (no depth)"); overlay.invalidate(); tac?.invalidate() }
