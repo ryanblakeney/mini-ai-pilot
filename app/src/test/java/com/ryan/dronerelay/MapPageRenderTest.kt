@@ -95,42 +95,39 @@ class MapPageRenderTest {
     private fun assertLayout(w: Int, hgt: Int, png: String, editorPng: String?) {
         val (mp, haveMap) = build()
         relayout(mp, w, hgt)
-        // all touch controls on-screen and >=48dp
-        for (v in listOf(mp.videoBtn, mp.stopBtn)) assertOnScreen(v, w, hgt, "control")
-        // status strip visible on-screen
-        val s = rectOf(mp.statusTv)
-        assertTrue("status strip inside", s.left >= 0 && s.top >= 0 && s.right <= w && s.bottom <= hgt)
-        // STOP: the exact FlyHud rule — 200x60 bottom-centre with a 10dp bottom margin (density 1 => px)
-        val stop = rectOf(mp.stopBtn)
-        assertEquals(200, stop.width()); assertEquals(60, stop.height())
-        assertEquals(w / 2 - 100, stop.left)
-        assertEquals(hgt - 10, stop.bottom)
-        // STOP never under the top bar: top bar is the parent's first child (video=0 if map present)
-        val topBar = if (haveMap == 1) (mp.getChildAt(1) as ViewGroup) else (mp.getChildAt(0) as ViewGroup)
-        assertFalse("STOP not overlapped by the top bar", Rect.intersects(stop, rectOf(topBar)))
-        // info strip on-screen and shows live data
+        // every touch control on-screen, >= 48dp, and outside the zones the Mavic Mini remote's grip covers (HudZones)
+        val touch = listOf(mp.videoBtn, mp.saveAreaBtn, mp.offlineBtn, mp.stopBtn, mp.checkBtn,
+            mp.addWpBtn, mp.undoBtn, mp.clearBtn, mp.saveBtn, mp.openBtn)
+        for (v in touch) {
+            assertOnScreen(v, w, hgt, "control")
+            val r = rectOf(v)
+            assertTrue("${(v as android.widget.TextView).text} at ${r.toShortString()} is in a zone the remote blocks (${w}x$hgt)",
+                HudZones.allowed(r.left, r.top, r.right, r.bottom, w, hgt))
+        }
+        // the top strip is INFORMATION ONLY: nothing in it can be pressed
+        fun clickables(v: View): List<View> = if (v is ViewGroup) (0 until v.childCount).flatMap { clickables(v.getChildAt(it)) } else if (v.isClickable) listOf(v) else emptyList()
+        assertTrue("top strip has no touchable control", clickables(mp.topBar).isEmpty())
+        assertEquals("72%", mp.batteryTv.text.toString())
+        // STOP: 112x56, centred in the dock, dock bottom-centre with a 10 dp margin
+        val stop = rectOf(mp.stopBtn); val dock = rectOf(mp.dock)
+        assertEquals(112, stop.width()); assertEquals(56, stop.height())
+        assertEquals(hgt - 10, dock.bottom)
+        assertTrue("dock centred", Math.abs((dock.left + dock.right) / 2 - w / 2) <= 1)
+        assertFalse("STOP not in the top strip", Rect.intersects(stop, rectOf(mp.topBar)))
+        for (v in listOf(mp.videoBtn, mp.saveAreaBtn, mp.offlineBtn, mp.checkBtn, mp.pauseBtn, mp.skipBtn).filter { it.visibility == View.VISIBLE })
+            assertFalse("STOP touches a dock tile", Rect.intersects(stop, rectOf(v)))
         val info = rectOf(mp.infoTv)
         assertTrue("info strip inside", info.left >= 0 && info.top >= 0 && info.right <= w && info.bottom <= hgt)
-        assertEquals("72%", mp.batteryTv.text.toString())
+        assertFalse("info strip does not touch the dock", Rect.intersects(info, dock))
+        assertFalse("info strip not on the top-strip numbers", Rect.intersects(info, rectOf(mp.statsTv)))
         assertTrue(mp.infoTv.text.toString().startsWith("trail 25 pts"))
-        // map_view present or gracefully absent (headless guard)
         if (haveMap == 1) assertTrue("mapView fills page", rectOf(mp.mapView!!).width() == w)
 
-        // ---------- NAV1 C: editor row + Check button on-screen, >=48dp, and NEVER over STOP ----------
-        for (v in listOf(mp.addWpBtn, mp.undoBtn, mp.clearBtn, mp.saveBtn, mp.openBtn, mp.checkBtn))
-            assertOnScreen(v, w, hgt, "editor control")
+        // editor bar sits above the dock and clear of every dock tile
         val edit = rectOf(mp.editBar)
-        val check = rectOf(mp.checkBtn)
-        assertTrue("edit bar sits above STOP", edit.bottom <= stop.top)
-        assertTrue("check button does not touch STOP", !Rect.intersects(stop, check))
-        assertTrue("check button does not touch the edit bar", !Rect.intersects(edit, check))
-        // live length/time label is populated from the plan
+        assertTrue("edit bar above the dock", edit.bottom <= dock.top)
         assertTrue("stats label live", mp.statsTv.text.toString().contains(" m ~ "))
-
-        // ---------- NAV1 D: offline controls (top bar) — >=48dp, never colliding with STOP ----------
-        for (v in listOf(mp.saveAreaBtn, mp.offlineBtn)) assertOnScreen(v, w, hgt, "offline control")
-        assertFalse("save-area button does not touch STOP", Rect.intersects(stop, rectOf(mp.saveAreaBtn)))
-        assertFalse("offline toggle does not touch STOP", Rect.intersects(stop, rectOf(mp.offlineBtn)))
+        assertEquals("OFFLINE", (mp.offlineBtn as HudButton).display().first)
 
         // ---------- per-waypoint editor strip (as opened by long-press) ----------
         mp.showWpEditor(1)
@@ -139,8 +136,8 @@ class MapPageRenderTest {
         assertTrue("wp strip visible", mp.wpStrip.visibility == View.VISIBLE)
         assertTrue("wp strip inside", strip.left >= 0 && strip.top >= 0 && strip.right <= w && strip.bottom <= hgt)
         assertTrue("wp strip >=48dp tall", strip.height() >= 48)
-        assertTrue("wp strip above STOP", strip.bottom <= stop.top)
-        assertEquals(9, mp.wpStrip.childCount)   // label + 8 buttons (H± v± h± type del)
+        assertTrue("wp strip above the edit bar", strip.bottom <= rectOf(mp.editBar).top)
+        assertEquals(9, mp.wpStrip.childCount)   // label + 8 buttons (alt± spd± hold± type delete)
         for (i in 1 until mp.wpStrip.childCount)  // every BUTTON in the strip is a >=48dp target (index 0 is the label)
             assertOnScreen(mp.wpStrip.getChildAt(i), w, hgt, "wp strip control $i")
         assertTrue("strip labels the wp", mp.wpInfoTv.text.toString().startsWith("wp 2/3"))
@@ -154,7 +151,7 @@ class MapPageRenderTest {
         assertEquals(View.GONE, mp.checkBtn.visibility)
         assertEquals(View.VISIBLE, mp.holdBtn.visibility)
         assertOnScreen(mp.holdBtn, w, hgt, "hold-to-fly")
-        assertTrue("hold button above STOP", rectOf(mp.holdBtn).bottom <= stop.top)
+        assertTrue("hold button sits in the dock, clear of STOP", !Rect.intersects(stop, rectOf(mp.holdBtn)))
         assertTrue("hold label", mp.holdTv.text.contains("HOLD"))
 
         // ---------- runtime controls exist (hidden until ROUTE) ----------
@@ -165,10 +162,13 @@ class MapPageRenderTest {
         assertEquals(View.VISIBLE, mp.skipBtn.visibility)
         assertFalse("edit frozen while running", mp.addWpBtn.isEnabled)
         assertEquals("route running", mp.checkBtn.text.toString())
+        relayout(mp, w, hgt)
+        assertOnScreen(mp.pauseBtn, w, hgt, "pause"); assertOnScreen(mp.skipBtn, w, hgt, "skip")
+        for (v in listOf(mp.pauseBtn, mp.skipBtn)) { val r = rectOf(v); assertTrue("running control in a blocked zone", HudZones.allowed(r.left, r.top, r.right, r.bottom, w, hgt)) }
         mp.setRunning(false)
         assertEquals(View.GONE, mp.pauseBtn.visibility)
     }
 
-    @Test fun coverScreen() = assertLayout(954, 415, "map_cover.png", "map_editor.png")
-    @Test fun innerScreen() = assertLayout(1020, 394, "map_inner.png", null)
+    @Test fun coverScreen() = assertLayout(960, 411, "map_cover.png", "map_editor.png")
+    @Test fun innerScreen() = assertLayout(832, 750, "map_inner.png", null)
 }

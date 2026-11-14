@@ -39,7 +39,7 @@ class HudActions(
 )
 
 /** Line icons drawn in code (no drawable resources in this project). All drawn in a 24-unit box. */
-enum class HudIcon { ENGAGE, TAKEOFF, LAND, HOME, FOLLOW, TRACK, SCAN, RECORD, MAP, SETTINGS }
+enum class HudIcon { ENGAGE, TAKEOFF, LAND, HOME, FOLLOW, TRACK, SCAN, RECORD, MAP, SETTINGS, VIDEO, DOWNLOAD, CLOUD, CHECK, PAUSE, SKIP }
 
 /**
  * Controller-safe zones (Ryan 2026-11-13, Mavic Mini remote): the remote's body grips the phone along its TOP edge, so the
@@ -93,6 +93,12 @@ class HudButton(ctx: Context, private val icon: HudIcon?, private val baseLabel:
             raw.startsWith("ENGAGE") -> "ENGAGE" to null
             raw.startsWith("Record") -> "RECORD" to (if (on) Color.rgb(200, 30, 30) else null)
             raw.startsWith("Track") -> "TRACK" to (if (on) Color.rgb(25, 110, 190) else null)
+            raw.startsWith("Video") -> "VIDEO" to null
+            raw.startsWith("Save area") -> "SAVE MAP" to null
+            raw.startsWith("Offline: on") -> "OFFLINE ON" to Color.rgb(25, 110, 190)
+            raw.startsWith("Offline") -> "OFFLINE" to null
+            raw.startsWith("Check") -> "CHECK" to Color.rgb(16, 110, 60)
+            raw.startsWith("route running") -> "RUNNING" to null
             raw.startsWith("Cancel return") -> "CANCEL" to Color.rgb(179, 92, 0)
             raw.startsWith("Return home") -> "RETURN" to null
             raw.startsWith("Look") -> "LOOK" to null
@@ -129,11 +135,19 @@ class HudButton(ctx: Context, private val icon: HudIcon?, private val baseLabel:
             iconPaint.strokeWidth = 2f * 24f / 22f
             drawIcon(canvas, icon)
             canvas.restore()
+            fitLabel(label, w, 9.5f)
             canvas.drawText(label, w / 2, h - 8f * dens, labelPaint)
         } else {
-            labelPaint.textSize = 11f * dens
+            fitLabel(label, w, 11f)
             canvas.drawText(label, w / 2, h / 2 - (labelPaint.ascent() + labelPaint.descent()) / 2, labelPaint)
         }
+    }
+
+    /** Largest text size (<= [maxSp], >= 7 sp) at which [label] fits the tile with a little margin. */
+    private fun fitLabel(label: String, w: Float, maxSp: Float) {
+        var sp = maxSp
+        labelPaint.textSize = sp * dens
+        while (sp > 7f && labelPaint.measureText(label) > w - 6f * dens) { sp -= 0.5f; labelPaint.textSize = sp * dens }
     }
 
     private fun drawIcon(c: Canvas, i: HudIcon) {
@@ -171,6 +185,24 @@ class HudButton(ctx: Context, private val icon: HudIcon?, private val baseLabel:
                 path.moveTo(3f, 6f); path.lineTo(9f, 4f); path.lineTo(15f, 6f); path.lineTo(21f, 4f); path.lineTo(21f, 18f)
                 path.lineTo(15f, 20f); path.lineTo(9f, 18f); path.lineTo(3f, 20f); path.close(); c.drawPath(path, p)
                 c.drawLine(9f, 4f, 9f, 18f, p); c.drawLine(15f, 6f, 15f, 20f, p)
+            }
+            HudIcon.VIDEO -> {                                     // camera
+                c.drawRoundRect(RectF(3f, 6f, 17f, 18f), 2.5f, 2.5f, p)
+                path.moveTo(17f, 10.5f); path.lineTo(21f, 7.5f); path.lineTo(21f, 16.5f); path.lineTo(17f, 13.5f); path.close(); c.drawPath(path, p)
+            }
+            HudIcon.DOWNLOAD -> {                                  // arrow into a tray
+                c.drawLine(12f, 3f, 12f, 14f, p); path.moveTo(7.5f, 9.5f); path.lineTo(12f, 14f); path.lineTo(16.5f, 9.5f); c.drawPath(path, p)
+                path.reset(); path.moveTo(4f, 15f); path.lineTo(4f, 20f); path.lineTo(20f, 20f); path.lineTo(20f, 15f); c.drawPath(path, p)
+            }
+            HudIcon.CLOUD -> {
+                path.moveTo(7f, 18f); path.cubicTo(2.5f, 18f, 2.5f, 11f, 8f, 11f); path.cubicTo(8.5f, 6.5f, 16.5f, 6.5f, 17f, 11.5f)
+                path.cubicTo(21.5f, 11.5f, 21.5f, 18f, 17f, 18f); path.close(); c.drawPath(path, p)
+            }
+            HudIcon.CHECK -> { path.moveTo(4.5f, 12.5f); path.lineTo(9.5f, 17.5f); path.lineTo(19.5f, 6.5f); c.drawPath(path, p) }
+            HudIcon.PAUSE -> { c.drawLine(8f, 5f, 8f, 19f, p); c.drawLine(16f, 5f, 16f, 19f, p) }
+            HudIcon.SKIP -> {
+                path.moveTo(5f, 6f); path.lineTo(12f, 12f); path.lineTo(5f, 18f); c.drawPath(path, p)
+                path.reset(); path.moveTo(12f, 6f); path.lineTo(19f, 12f); path.lineTo(12f, 18f); c.drawPath(path, p)
             }
             HudIcon.SETTINGS -> {                                  // three sliders
                 c.drawLine(4f, 6f, 20f, 6f, p); c.drawLine(4f, 12f, 20f, 12f, p); c.drawLine(4f, 18f, 20f, 18f, p)

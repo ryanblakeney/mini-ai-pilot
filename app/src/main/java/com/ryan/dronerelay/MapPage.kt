@@ -75,6 +75,7 @@ data class MapActions(
  * runCatching so a headless/broken-tiles environment still gets a working page (chrome only).
  */
 class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) {
+    private val ctx0 = ctx
     companion object {
         const val HOLD_MS = 1200L   // hold-to-activate press duration (NAV1 §6)
 
@@ -104,6 +105,10 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
     private var routeLabel = "route --"
 
     // --- chrome (public so tests and MainActivity can drive them) ---
+    val topBar: LinearLayout       // information only (nothing touchable: the remote covers the top edge)
+    val dock: LinearLayout         // every control lives here, STOP in the middle
+    private val noFixTv: TextView
+    private var startCentred = false
     val videoBtn: Button
     val statusTv: TextView
     val batteryTv: TextView
@@ -157,6 +162,7 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
     private var holding = false
     private var holdDone = false
     private val holdW: Int get() = dp(130)
+    private fun togglePause() { pausedUi = !pausedUi; pauseBtn.text = if (pausedUi) "Resume" else "Pause"; actions.pauseToggle() }
 
     init {
         setBackgroundColor(Color.BLACK)
@@ -180,180 +186,137 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
 
         fun shade(v: TextView, size: Float, color: Int = Color.WHITE): TextView {
             v.textSize = size; v.setTextColor(color)
-            v.setShadowLayer(3f, 0f, 1f, Color.BLACK)
-            v.setLayerType(LAYER_TYPE_SOFTWARE, null)
+            v.setShadowLayer(3f, 0f, 1f, Color.argb(200, 0, 0, 0))
             return v
         }
-        fun strip(t: String, size: Float = 10f) = shade(TextView(ctx), size).apply { text = t; setPadding(dp(5), 0, dp(5), 0) }
-        fun smallBtn(t: String, size: Float = 9.5f) = Button(ctx).apply {
-            text = t; textSize = size; isAllCaps = false; setTextColor(Color.WHITE)
-            minWidth = 0; minHeight = 0; setPadding(0, 0, 0, 0)
-            background = GradientDrawable().apply {
-                cornerRadius = dp(8).toFloat(); setColor(Color.argb(160, 18, 18, 24))
-                setStroke(dp(1), Color.argb(180, 255, 255, 255))
-            }
-            setShadowLayer(2f, 0f, 1f, Color.BLACK); setLayerType(LAYER_TYPE_SOFTWARE, null)
+        fun info(t: String, size: Float = 12f) = shade(TextView(ctx), size).apply {
+            text = t; setPadding(dp(7), 0, dp(7), 0); typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD); letterSpacing = 0.03f
         }
+        fun tile(icon: HudIcon?, label: String, onClick: () -> Unit) = HudButton(ctx, icon, label).apply { setOnClickListener { onClick() } }
+        fun divider() = View(ctx).apply { setBackgroundColor(Color.argb(60, 255, 255, 255)) }
+        val glass = { r: Int -> GradientDrawable().apply { cornerRadius = dp(r).toFloat(); setColor(Color.argb(150, 8, 10, 14)); setStroke(dp(1), Color.argb(45, 255, 255, 255)) } }
 
-        // ---------- top bar: Video / status / battery / sats ----------
-        val topBar = LinearLayout(ctx).apply {
+        // ---------- top strip: INFORMATION ONLY (Mavic Mini remote grips the phone's top edge: nothing touchable up here) ----------
+        topBar = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.argb(150, 0, 0, 0)); setPadding(dp(6), dp(2), dp(6), dp(2))
+            setPadding(dp(14), dp(4), dp(14), dp(10))
             layoutParams = LayoutParams(-1, -2, Gravity.TOP)
-        }
-        videoBtn = Button(ctx).apply {
-            text = "Video"; textSize = 8.5f; isAllCaps = false; setTextColor(Color.WHITE)
-            minWidth = 0; minHeight = 0; setPadding(0, 0, 0, 0)
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL; setColor(Color.argb(150, 18, 18, 24))
-                setStroke(dp(2), Color.argb(210, 255, 255, 255))
+            addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+                if (v.background == null) v.background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(Color.argb(190, 0, 0, 0), Color.argb(0, 0, 0, 0)))
             }
-            setShadowLayer(3f, 0f, 1f, Color.BLACK); setLayerType(LAYER_TYPE_SOFTWARE, null)
-            setOnClickListener { actions.video() }
         }
-        topBar.addView(videoBtn, LayoutParams(dp(48), dp(48)))
-        statusTv = strip("Map", 10.5f).apply { layoutParams = LinearLayout.LayoutParams(0, -2, 1f) }
-        batteryTv = strip("--%"); satsTv = strip("GPS --")
-        topBar.addView(statusTv); topBar.addView(batteryTv); topBar.addView(satsTv)
-        // ---------- Step D offline controls (top bar: never touches STOP, always reachable) ----------
-        saveAreaBtn = Button(ctx).apply {
-            text = "Save area"; textSize = 8.5f; isAllCaps = false; setTextColor(Color.WHITE)
-            minWidth = 0; minHeight = 0; setPadding(0, 0, 0, 0)
-            background = GradientDrawable().apply {
-                cornerRadius = dp(8).toFloat(); setColor(Color.argb(160, 18, 18, 24))
-                setStroke(dp(1), Color.argb(180, 255, 255, 255))
-            }
-            setShadowLayer(2f, 0f, 1f, Color.BLACK); setLayerType(LAYER_TYPE_SOFTWARE, null)
-            setOnClickListener { saveVisibleArea() }
+        statusTv = info("Map", 12f).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END }
+        statsTv = shade(TextView(ctx), 12.5f).apply {                 // live route length / time, centre of the strip
+            text = RouteEditor.timeLabel(null); gravity = Gravity.CENTER; maxLines = 1
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
         }
-        run { val lp = LayoutParams(dp(64), dp(48)); lp.leftMargin = dp(3); topBar.addView(saveAreaBtn, lp) }
-        offlineBtn = Button(ctx).apply {
-            text = "Offline: off"; textSize = 8.5f; isAllCaps = false; setTextColor(Color.WHITE)
-            minWidth = 0; minHeight = 0; setPadding(0, 0, 0, 0)
-            background = GradientDrawable().apply {
-                cornerRadius = dp(8).toFloat(); setColor(Color.argb(160, 18, 18, 24))
-                setStroke(dp(1), Color.argb(180, 255, 255, 255))
-            }
-            setShadowLayer(2f, 0f, 1f, Color.BLACK); setLayerType(LAYER_TYPE_SOFTWARE, null)
-            setOnClickListener { toggleOffline() }
-        }
-        run { val lp = LayoutParams(dp(72), dp(48)); lp.leftMargin = dp(3); topBar.addView(offlineBtn, lp) }
+        batteryTv = info("--%"); satsTv = info("GPS --")
+        topBar.addView(statusTv, LinearLayout.LayoutParams(0, -2, 1f))
+        topBar.addView(statsTv, LinearLayout.LayoutParams(-2, -2))
+        topBar.addView(LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.END or Gravity.CENTER_VERTICAL; addView(batteryTv); addView(satsTv) },
+            LinearLayout.LayoutParams(0, -2, 1f))
         addView(topBar)
 
-        // ---------- bottom-left info strip ----------
+        // ---------- trail / route readout ----------
         infoTv = shade(TextView(ctx), 10.5f).apply {
-            typeface = Typeface.MONOSPACE; text = "trail -- pts  route --"
-            setPadding(dp(6), dp(3), dp(8), dp(3)); setBackgroundColor(Color.argb(150, 0, 0, 0))
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD); text = "trail -- pts  route --"
+            setPadding(dp(8), dp(3), dp(10), dp(3)); background = glass(8)
         }
-        run { val lp = LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.START); lp.setMargins(dp(4), 0, 0, dp(6)); addView(infoTv, lp) }
+        // second line of the information strip (display only), so nothing sits beside the bottom dock
+        run { val lp = LayoutParams(-2, -2, Gravity.TOP or Gravity.START); lp.setMargins(dp(10), dp(32), 0, 0); addView(infoTv, lp) }
 
-        // ---------- STOP: exactly the FlyHud style/size/position (NAV1 §1) — always free ----------
-        stopBtn = Button(ctx).apply {
-            text = "STOP"; textSize = 24f; isAllCaps = false; setTextColor(Color.WHITE)
-            background = GradientDrawable().apply {
-                cornerRadius = dp(12).toFloat(); setColor(Color.rgb(200, 0, 0))
-                setStroke(dp(2), Color.argb(200, 255, 255, 255))
-            }
-            setShadowLayer(3f, 0f, 1f, Color.BLACK); setLayerType(LAYER_TYPE_SOFTWARE, null)
-            setOnClickListener { actions.stop() }
+        // ---------- "no fix yet" notice: an empty blue map (0,0 is open ocean) looked like a broken page ----------
+        noFixTv = shade(TextView(ctx), 13f).apply {
+            text = "Waiting for GPS from the aircraft…\nThe map centres on it as soon as there is a fix."
+            gravity = Gravity.CENTER; setPadding(dp(16), dp(10), dp(16), dp(10)); background = glass(14)
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         }
-        run { val lp = LayoutParams(dp(200), dp(60), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL); lp.bottomMargin = dp(10); addView(stopBtn, lp) }
+        run { val lp = LayoutParams(-2, -2, Gravity.CENTER); lp.bottomMargin = dp(60); addView(noFixTv, lp) }
 
-        // ================= STEP C: editor column (stats / wp strip / edit bar), stacked ABOVE STOP =================
-        val editCol = LinearLayout(ctx).apply {
-            orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
-            setBackgroundColor(Color.argb(120, 0, 0, 0))
+        // ---------- editor tiles ----------
+        addWpBtn = tile(null, "+ WP") { addWaypointAtCentre() }
+        undoBtn = tile(null, "Undo") { undoClicked() }
+        clearBtn = tile(null, "Clear") { clearPlan() }
+        saveBtn = tile(null, "Save") { savePlanDialog() }
+        openBtn = tile(null, "Open") { openPlanDialog() }
+        editBar = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(dp(6), dp(6), dp(6), dp(6)); background = glass(18)
+            for (b in listOf(addWpBtn, undoBtn, clearBtn, saveBtn, openBtn)) addView(b, LinearLayout.LayoutParams(dp(60), dp(52)).apply { setMargins(dp(3), 0, dp(3), 0) })
         }
-        statsTv = shade(TextView(ctx), 10f).apply {
-            text = RouteEditor.timeLabel(null); gravity = Gravity.CENTER
-            typeface = Typeface.MONOSPACE; setPadding(dp(6), dp(2), dp(6), 0)
-        }
-        editCol.addView(statsTv, LayoutParams(-2, -2))
 
         wpStrip = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            visibility = GONE; setPadding(dp(2), 0, dp(2), 0)
+            visibility = GONE; setPadding(dp(8), dp(4), dp(8), dp(4)); background = glass(16)
         }
-        fun wpBtn(t: String, f: () -> Unit) = smallBtn(t).apply { setOnClickListener { if (!running) f() } }
-        wpInfoTv = shade(TextView(ctx), 9f).apply { text = "wp -/-"; setPadding(dp(4), 0, dp(4), 0) }
-        hDecBtn = wpBtn("H−") { editWp { RouteEditor.heightStep(it, selectedWp, -1) } }
-        hIncBtn = wpBtn("H+") { editWp { RouteEditor.heightStep(it, selectedWp, 1) } }
-        vDecBtn = wpBtn("v−") { editWp { RouteEditor.speedStep(it, selectedWp, -1) } }
-        vIncBtn = wpBtn("v+") { editWp { RouteEditor.speedStep(it, selectedWp, 1) } }
-        tDecBtn = wpBtn("h−") { editWp { RouteEditor.hoverStep(it, selectedWp, -5) } }
-        tIncBtn = wpBtn("h+") { editWp { RouteEditor.hoverStep(it, selectedWp, 5) } }
-        typeBtn = wpBtn("type") { editWp { RouteEditor.cycledType(it, selectedWp) } }
-        delBtn = wpBtn("del") {
+        fun wpBtn(t: String, f: () -> Unit) = tile(null, t) { if (!running) f() }
+        wpInfoTv = shade(TextView(ctx), 11f).apply { text = "wp -/-"; setPadding(dp(6), 0, dp(8), 0); typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD) }
+        hDecBtn = wpBtn("ALT −") { editWp { RouteEditor.heightStep(it, selectedWp, -1) } }
+        hIncBtn = wpBtn("ALT +") { editWp { RouteEditor.heightStep(it, selectedWp, 1) } }
+        vDecBtn = wpBtn("SPD −") { editWp { RouteEditor.speedStep(it, selectedWp, -1) } }
+        vIncBtn = wpBtn("SPD +") { editWp { RouteEditor.speedStep(it, selectedWp, 1) } }
+        tDecBtn = wpBtn("HOLD −") { editWp { RouteEditor.hoverStep(it, selectedWp, -5) } }
+        tIncBtn = wpBtn("HOLD +") { editWp { RouteEditor.hoverStep(it, selectedWp, 5) } }
+        typeBtn = wpBtn("TYPE") { editWp { RouteEditor.cycledType(it, selectedWp) } }
+        delBtn = wpBtn("DELETE") {
             val wps = layer.plan?.waypoints ?: return@wpBtn
             pushUndo(); val next = RouteEditor.removed(wps, selectedWp)
             selectedWp = if (next.isEmpty()) -1 else selectedWp.coerceAtMost(next.size - 1)
             emit(next)
         }
         wpStrip.addView(wpInfoTv)
-        for (b in listOf(hDecBtn, hIncBtn, vDecBtn, vIncBtn, tDecBtn, tIncBtn, typeBtn, delBtn)) {
-            val lp = LinearLayout.LayoutParams(dp(48), dp(48)); lp.setMargins(dp(1), 0, dp(1), 0); wpStrip.addView(b, lp)
-        }
-        editCol.addView(wpStrip, LayoutParams(-2, dp(48)))
+        for (b in listOf(hDecBtn, hIncBtn, vDecBtn, vIncBtn, tDecBtn, tIncBtn, typeBtn, delBtn))
+            wpStrip.addView(b, LinearLayout.LayoutParams(dp(52), dp(48)).apply { setMargins(dp(2), 0, dp(2), 0) })
 
-        editBar = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(dp(2), 0, dp(2), dp(2)) }
-        addWpBtn = smallBtn("+ WP").apply { setOnClickListener { addWaypointAtCentre() } }
-        undoBtn = smallBtn("Undo").apply { setOnClickListener { undoClicked() } }
-        clearBtn = smallBtn("Clear").apply { setOnClickListener { clearPlan() } }
-        saveBtn = smallBtn("Save").apply { setOnClickListener { savePlanDialog() } }
-        openBtn = smallBtn("Open").apply { setOnClickListener { openPlanDialog() } }
-        for (b in listOf(addWpBtn, undoBtn, clearBtn, saveBtn, openBtn)) {
-            val lp = LinearLayout.LayoutParams(dp(64), dp(48)); lp.setMargins(dp(2), 0, dp(2), 0); editBar.addView(b, lp)
+        // ---------- the dock: EVERY control at the bottom, STOP in the middle (same idea as the Fly screen) ----------
+        videoBtn = tile(HudIcon.VIDEO, "Video") { actions.video() }
+        saveAreaBtn = tile(HudIcon.DOWNLOAD, "Save area") { saveVisibleArea() }
+        offlineBtn = tile(HudIcon.CLOUD, "Offline: off") { toggleOffline() }
+        stopBtn = Button(ctx).apply {
+            text = "STOP"; textSize = 19f; isAllCaps = false; setTextColor(Color.WHITE); letterSpacing = 0.14f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD); minWidth = 0; minHeight = 0; setPadding(0, 0, 0, 0)
+            background = GradientDrawable().apply { cornerRadius = dp(14).toFloat(); setColor(Color.rgb(205, 28, 28)); setStroke(dp(1), Color.argb(150, 255, 255, 255)) }
+            setOnClickListener { actions.stop() }
+            contentDescription = "STOP: give the aircraft back to the remote sticks"
         }
-        editCol.addView(editBar, LayoutParams(-2, dp(48)))
-        run { val lp = LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL); lp.bottomMargin = dp(76); addView(editCol, lp) }
-
-        // ---------- pre-flight Check + hold-to-fly (bottom-right, big, stacked above STOP) ----------
-        checkBtn = Button(ctx).apply {
-            text = "Check"; textSize = 13f; isAllCaps = false; setTextColor(Color.WHITE)
-            background = GradientDrawable().apply {
-                cornerRadius = dp(10).toFloat(); setColor(Color.argb(200, 16, 90, 40))
-                setStroke(dp(2), Color.argb(210, 255, 255, 255))
-            }
-            setShadowLayer(3f, 0f, 1f, Color.BLACK); setLayerType(LAYER_TYPE_SOFTWARE, null)
-            setOnClickListener { actions.check() }
-        }
-        run { val lp = LayoutParams(dp(104), dp(56), Gravity.BOTTOM or Gravity.END); lp.bottomMargin = dp(76); lp.rightMargin = dp(6); addView(checkBtn, lp) }
-
+        checkBtn = tile(HudIcon.CHECK, "Check") { actions.check() }
+        pauseBtn = tile(HudIcon.PAUSE, "Pause") { togglePause() }.apply { visibility = GONE }
+        skipBtn = tile(HudIcon.SKIP, "Skip wp") { actions.skip() }.apply { visibility = GONE }
         holdFill = View(ctx).apply { setBackgroundColor(Color.argb(190, 90, 220, 110)) }
-        holdTv = shade(TextView(ctx), 12f).apply { text = "HOLD 1.2 s"; gravity = Gravity.CENTER }
+        holdTv = shade(TextView(ctx), 12f).apply { text = "HOLD 1.2 s"; gravity = Gravity.CENTER; typeface = Typeface.DEFAULT_BOLD }
         holdBtn = FrameLayout(ctx).apply {
             visibility = GONE; isClickable = true
-            background = GradientDrawable().apply {
-                cornerRadius = dp(10).toFloat(); setColor(Color.argb(220, 20, 70, 30))
-                setStroke(dp(2), Color.argb(220, 255, 255, 255))
-            }
+            background = GradientDrawable().apply { cornerRadius = dp(14).toFloat(); setColor(Color.argb(230, 20, 70, 30)); setStroke(dp(1), Color.argb(170, 255, 255, 255)) }
             addView(holdFill, LayoutParams(0, -1, Gravity.START))
             addView(holdTv, LayoutParams(-1, -1))
             setOnTouchListener { _, ev -> onHoldTouch(ev) }
         }
-        run { val lp = LayoutParams(dp(130), dp(56), Gravity.BOTTOM or Gravity.END); lp.bottomMargin = dp(76); lp.rightMargin = dp(6); addView(holdBtn, lp) }
-
-        pauseBtn = Button(ctx).apply {
-            text = "Pause"; textSize = 11f; isAllCaps = false; setTextColor(Color.WHITE); visibility = GONE
-            background = GradientDrawable().apply {
-                cornerRadius = dp(10).toFloat(); setColor(Color.argb(180, 30, 60, 120))
-                setStroke(dp(2), Color.argb(200, 255, 255, 255))
-            }
-            setShadowLayer(3f, 0f, 1f, Color.BLACK); setLayerType(LAYER_TYPE_SOFTWARE, null)
+        dock = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(dp(6), dp(6), dp(6), dp(6)); background = glass(20)
+            fun add(v: View, w: Int, mL: Int = 3, mR: Int = 3) = addView(v, LinearLayout.LayoutParams(dp(w), dp(56)).apply { setMargins(dp(mL), 0, dp(mR), 0) })
+            add(videoBtn, 56); add(saveAreaBtn, 56); add(offlineBtn, 56)
+            addView(divider(), LinearLayout.LayoutParams(dp(1), dp(36)).apply { setMargins(dp(5), 0, dp(5), 0) })
+            add(stopBtn, 112, 10, 10)
+            addView(divider(), LinearLayout.LayoutParams(dp(1), dp(36)).apply { setMargins(dp(5), 0, dp(5), 0) })
+            add(checkBtn, 88); add(holdBtn, 130); add(pauseBtn, 64); add(skipBtn, 64)
         }
-        pauseBtn.setOnClickListener { pausedUi = !pausedUi; pauseBtn.text = if (pausedUi) "Resume" else "Pause"; actions.pauseToggle() }
-        run { val lp = LayoutParams(dp(104), dp(56), Gravity.BOTTOM or Gravity.END); lp.bottomMargin = dp(138); lp.rightMargin = dp(6); addView(pauseBtn, lp) }
+        // editor column above the dock (stacked: waypoint strip, then the editor bar)
+        val editCol = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL }
+        editCol.addView(wpStrip, LinearLayout.LayoutParams(-2, -2).apply { bottomMargin = dp(6) })
+        editCol.addView(editBar, LinearLayout.LayoutParams(-2, -2))
+        run { val lp = LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL); lp.bottomMargin = dp(10 + 68 + 8); addView(editCol, lp) }
+        run { val lp = LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL); lp.bottomMargin = dp(10); addView(dock, lp) }
 
-        skipBtn = Button(ctx).apply {
-            text = "Skip wp"; textSize = 11f; isAllCaps = false; setTextColor(Color.WHITE); visibility = GONE
-            background = GradientDrawable().apply {
-                cornerRadius = dp(10).toFloat(); setColor(Color.argb(180, 30, 60, 120))
-                setStroke(dp(2), Color.argb(200, 255, 255, 255))
+        // start where the aircraft was last seen, else where the phone is; only then fall back to the notice
+        runCatching {
+            val sp = ctx.applicationContext.getSharedPreferences("mappage", Context.MODE_PRIVATE)
+            var c: GeoPoint? = if (sp.contains("lat")) GeoPoint(sp.getFloat("lat", 0f).toDouble(), sp.getFloat("lon", 0f).toDouble()) else null
+            if (c == null && androidx.core.content.ContextCompat.checkSelfPermission(ctx, android.Manifest.permission.ACCESS_COARSE_LOCATION) == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                val lm = ctx.getSystemService(Context.LOCATION_SERVICE) as android.location.LocationManager
+                val loc = lm.getProviders(true).mapNotNull { runCatching { lm.getLastKnownLocation(it) }.getOrNull() }.maxByOrNull { it.time }
+                if (loc != null) c = GeoPoint(loc.latitude, loc.longitude)
             }
-            setShadowLayer(3f, 0f, 1f, Color.BLACK); setLayerType(LAYER_TYPE_SOFTWARE, null)
-            setOnClickListener { actions.skip() }
+            if (c != null) { mapView?.controller?.setCenter(c); startCentred = true; noFixTv.visibility = GONE }
         }
-        run { val lp = LayoutParams(dp(104), dp(56), Gravity.BOTTOM or Gravity.END); lp.bottomMargin = dp(200); lp.rightMargin = dp(6); addView(skipBtn, lp) }
     }
 
     // ---------------------------------------------------------------- public surface
@@ -392,6 +355,8 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
                 centered = true
                 runCatching { mv.controller.setCenter(GeoPoint(t.lat, t.lon)) }
             }
+            noFixTv.visibility = GONE
+            runCatching { ctx0.applicationContext.getSharedPreferences("mappage", Context.MODE_PRIVATE).edit().putFloat("lat", t.lat.toFloat()).putFloat("lon", t.lon.toFloat()).apply() }
         }
         val now = System.currentTimeMillis()
         if (now - lastInvalidateMs > 200) { lastInvalidateMs = now; mapView?.postInvalidate() }
