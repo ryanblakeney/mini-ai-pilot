@@ -21,6 +21,24 @@ Unit tests: `./build.sh :app:testDebugUnitTest` (JVM only, no device needed).
 0.9.0 (2026-11-12) merged eight finished-but-stranded branches at once (UI1 Fly HUD, NAV1 map/route/offline maps,
 NAV1-R emulator guard, S9b FC-simulator bench, auto-record state machine, preview lifecycle guard, @Volatile reset fix).
 
+## What's in 0.13.0 (2026-11-13) - built for Ryan's Galaxy Z Fold 7 + Mavic Mini remote
+
+- **Controller-safe screen.** The remote grips the phone along its top edge, so every control is in one bottom dock
+  (Map | Engage, Take off, Land, Return | STOP | Follow, Track, Look, Record | Settings). The top strip is information
+  only. `HudZones` + `HudRenderTest` fail the build if a touch target enters the blocked zone.
+- **Tactical HUD** over the live camera (`TacticalHud.kt`): speed / altitude tapes, heading tape with target and home
+  carets, target brackets + data block (state, range, closure, bearing, elevation, ID match %), trail, 2 s prediction,
+  SEARCH cue, north-up top view. Settings > HUD turns it off.
+- **Real person re-identification** (`ReIdNet`, `TargetIdentity`): OSNet x1.0 on the phone, a gallery of looks, known
+  bystanders as negatives, three matching looks in a row before a re-lock. See `tools/reid_onnx/README.md`.
+- **Fold 7:** folding / unfolding no longer restarts the app (the drone link, recording and app control survive); the
+  camera picture keeps 16:9 on both screens and boxes, taps and HUD share its rectangle (`AspectFit`); phone-heat and
+  phone-battery alerts, vision eases off when the phone reports heat.
+- **Efficiency:** one video listener (was 6-7), no per-frame allocations, depth on its own thread and only when needed,
+  CPU-vs-XNNPACK pick at load, `[perf]` line every 15 s in the lab log.
+- **Bench use:** Settings > FC simulator (props-off bench) > Start, THEN Engage. Engage is refused on the real aircraft
+  without the FC simulator, and the FC simulator cannot start in flight.
+
 ## What's in 0.9.0
 
 - **Full-screen DJI Fly-style HUD** (default). The old scrolling screen is still in Settings -> legacy layout.

@@ -421,17 +421,27 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
     private fun holdToConfirm(b: Button, hint: String, needsHold: () -> Boolean = { true }, fire: () -> Unit) {
         val ring = b.background as GradientDrawable
         var armed: Runnable? = null
-        b.setOnClickListener(null)
+        var oneTapPending = false
+        // Accessibility fallback: TalkBack / D-pad call performClick(), which bypasses the touch listener. Hold intent preserved.
+        b.setOnClickListener { if (needsHold()) showHint(hint) else fire() }
         b.setOnTouchListener { v, e ->
             when (e.actionMasked) {
                 android.view.MotionEvent.ACTION_DOWN -> {
-                    if (!needsHold()) { v.performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY); fire(); return@setOnTouchListener true }
+                    // one-tap path (cancel a return in progress) fires on RELEASE, so a brush of the tile cannot cancel it
+                    if (!needsHold()) { oneTapPending = true; return@setOnTouchListener true }
                     ring.setStroke(dp(3), Color.rgb(255, 196, 0))
-                    armed = Runnable { armed = null; ring.setStroke(dp(1), Color.argb(70, 255, 255, 255))
+                    armed = Runnable {
+                        if (!v.isAttachedToWindow) return@Runnable      // view torn down: never fire a flight command from a dead view
+                        armed = null; ring.setStroke(dp(1), Color.argb(70, 255, 255, 255))
                         v.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS); fire() }
                     v.postDelayed(armed, HOLD_MS)
                 }
                 android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> {
+                    if (oneTapPending) {
+                        oneTapPending = false
+                        if (e.actionMasked == android.view.MotionEvent.ACTION_UP) { v.performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY); fire() }
+                        return@setOnTouchListener true
+                    }
                     armed?.let { v.removeCallbacks(it); armed = null
                         ring.setStroke(dp(1), Color.argb(70, 255, 255, 255))
                         if (e.actionMasked == android.view.MotionEvent.ACTION_UP) showHint(hint) }
@@ -441,11 +451,15 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
         }
     }
 
+    private var hintActive = false
+    private var alertActive = false
     private fun showHint(t: String) {
+        if (alertActive) return          // never mask a live alert (battery, link lost) with a hint
+        hintActive = true
         alertTv.text = t; (alertTv.background as GradientDrawable).setColor(Color.rgb(60, 62, 72)); alertTv.visibility = VISIBLE
         alertTv.removeCallbacks(clearHint); alertTv.postDelayed(clearHint, 1500)
     }
-    private val clearHint = Runnable { if (alertTv.text.startsWith("Hold to")) alertTv.visibility = GONE }
+    private val clearHint = Runnable { hintActive = false; if (!alertActive) alertTv.visibility = GONE }
 
     /** Who is flying. Returns true when it CHANGED (caller plays the tone/haptic). */
     fun setAnnunciation(a: Annunciation): Boolean {
@@ -457,7 +471,9 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
     }
 
     fun setAlerts(list: List<HudAlert>) {
-        if (list.isEmpty()) { if (!alertTv.text.startsWith("Hold to")) alertTv.visibility = GONE; return }
+        if (list.isEmpty()) { alertActive = false; if (!hintActive) alertTv.visibility = GONE; return }
+        if (hintActive) { hintActive = false; alertTv.removeCallbacks(clearHint) }
+        alertActive = true
         val top = list.first()
         alertTv.text = top.text + if (list.size > 1) "   (+${list.size - 1})" else ""
         (alertTv.background as GradientDrawable).setColor(if (top.level == AlertLevel.DANGER) Color.rgb(198, 40, 40) else Color.rgb(176, 104, 0))

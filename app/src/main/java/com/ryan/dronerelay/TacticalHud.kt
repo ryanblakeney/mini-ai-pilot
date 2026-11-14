@@ -193,7 +193,9 @@ class TacticalHud(ctx: Context) : View(ctx) {
         if (histId != tg.id) { histId = tg.id; trail.clear(); lastRange = Float.NaN; closure = Float.NaN }
         val seen = tg.lostMs == 0L
         val b = if (seen) tg.box else tg.predicted(now)
-        val x1 = b.x1 * w; val y1 = b.y1 * h; val x2 = b.x2 * w; val y2 = b.y2 * h
+        // boxes are normalised to the CAMERA PICTURE, which is a centred 16:9 rectangle inside this view (AspectFit)
+        val vr = AspectFit.rect(w.toInt(), h.toInt(), 16f / 9f); val vx = vr[0].toFloat(); val vy = vr[1].toFloat(); val vw = vr[2].toFloat(); val vh = vr[3].toFloat()
+        val x1 = vx + b.x1 * vw; val y1 = vy + b.y1 * vh; val x2 = vx + b.x2 * vw; val y2 = vy + b.y2 * vh
         val cx = (x1 + x2) / 2; val cy = (y1 + y2) / 2
         val state = when { !seen && tg.lostMs > 1500 -> "SEARCH"; !seen -> "COAST"; tg.hits < 6 -> "ACQUIRE"; else -> "LOCKED" }
         val col = when (state) { "LOCKED" -> if (following) lockCol else accent; "ACQUIRE" -> accent; else -> warnCol }
@@ -224,11 +226,11 @@ class TacticalHud(ctx: Context) : View(ctx) {
         // trail
         if (trail.size > 1) {
             var i = 0
-            for ((px, py) in trail) { i++; fill.color = Color.argb(40 + 160 * i / trail.size, 0, 224, 255); c.drawCircle(px * w, py * h, dp(1.6f), fill) }
+            for ((px, py) in trail) { i++; fill.color = Color.argb(40 + 160 * i / trail.size, 0, 224, 255); c.drawCircle(vx + px * vw, vy + py * vh, dp(1.6f), fill) }
         }
         // predicted path +0.5..2 s, only outside the box so it never covers the target
         if (seen) for ((k, s) in listOf(0.5f, 1f, 1.5f, 2f).withIndex()) {
-            val px = (b.cx + tg.vx * s) * w; val py = (b.cy + tg.vy * s) * h
+            val px = vx + (b.cx + tg.vx * s) * vw; val py = vy + (b.cy + tg.vy * s) * vh
             if (px in x1..x2 && py in y1..y2) continue
             if (px < 0 || px > w || py < 0 || py > h) continue
             c.drawCircle(px, py, dp(3.2f - k * 0.5f), dash)

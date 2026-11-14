@@ -17,6 +17,32 @@ class AspectFrame(ctx: Context) : FrameLayout(ctx) {
 }
 
 /**
+ * Lays every child into the largest centred rectangle of the given aspect (width / height) that fits: the camera picture
+ * keeps its shape on any screen (Fold 7 cover ~21:9, inner ~10:9) and everything stacked with it shares its rectangle.
+ */
+class AspectFit(ctx: Context, private val aspect: Float) : FrameLayout(ctx) {
+    companion object {
+        /** [left, top, width, height] of the fitted rectangle inside a w x h area. */
+        fun rect(w: Int, h: Int, aspect: Float): IntArray {
+            if (w <= 0 || h <= 0) return intArrayOf(0, 0, 0, 0)
+            var cw = w; var ch = Math.round(w / aspect)
+            if (ch > h) { ch = h; cw = Math.round(h * aspect) }
+            return intArrayOf((w - cw) / 2, (h - ch) / 2, cw, ch)
+        }
+    }
+    override fun onMeasure(wSpec: Int, hSpec: Int) {
+        val w = MeasureSpec.getSize(wSpec); val h = MeasureSpec.getSize(hSpec)
+        val r = rect(w, h, aspect)
+        for (i in 0 until childCount) getChildAt(i).measure(MeasureSpec.makeMeasureSpec(r[2], MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(r[3], MeasureSpec.EXACTLY))
+        setMeasuredDimension(w, h)
+    }
+    override fun onLayout(changed: Boolean, l: Int, t: Int, rr: Int, b: Int) {
+        val r = rect(rr - l, b - t, aspect)
+        for (i in 0 until childCount) getChildAt(i).layout(r[0], r[1], r[0] + r[2], r[1] + r[3])
+    }
+}
+
+/**
  * Boxes mode: every detection with class and confidence %. Track mode: the target being followed gets a thick red box with its estimated
  * range and the goal range; other tracked objects only get their id tag. Tapping a box (Track mode) selects it as the target.
  */

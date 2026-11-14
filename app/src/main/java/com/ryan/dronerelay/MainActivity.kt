@@ -58,6 +58,9 @@ class MainActivity : AppCompatActivity() {
     private val server = TelemetryServer()
     private var pcLink: PcLink? = null
     private val logLines = ArrayDeque<String>()
+    @Volatile private var thermal = 0          // PowerManager.THERMAL_STATUS_*: 0 none .. 2 moderate, 3 severe, 4+ critical
+    private var phoneBattPct: Int? = null
+    private var lastPhoneBattMs = 0L
     private val logClock = SimpleDateFormat("HH:mm:ss", Locale.US)
     private var lastUi = 0L
     private var lastFrameMs = 0L
@@ -108,6 +111,11 @@ class MainActivity : AppCompatActivity() {
         engine.start()
 
         if (useFlyLayout) buildFlyHud() else buildLegacyUi()
+        if (android.os.Build.VERSION.SDK_INT >= 29) runCatching {
+            (getSystemService(POWER_SERVICE) as android.os.PowerManager).addThermalStatusListener(mainExecutor) { st ->
+                if (st != thermal) { thermal = st; engine.thermalLevel = st; Diag.d("perf", "phone thermal status $st (0 none, 2 moderate, 3 severe, 4+ critical)") }
+            }
+        }
         server.start()
         pcLink = PcLink({ link }, { s -> Diag.d("pc", s); runOnUiThread { log(s) } }, { pilot.engaged })
         pcLink!!.start()
@@ -121,10 +129,15 @@ class MainActivity : AppCompatActivity() {
         tex = TextureView(this); simImg = ImageView(this).apply { visibility = View.GONE }
         overlay = Overlay(this) { nx, ny -> pickTarget(nx, ny) }
         overlay.showBoxes = prefs.getBoolean("boxes", true); overlay.showTrack = prefs.getBoolean("track", true)
-        val video = FrameLayout(this)
-        video.addView(tex, FrameLayout.LayoutParams(-1, -1))
-        video.addView(simImg, FrameLayout.LayoutParams(-1, -1))
-        video.addView(overlay, FrameLayout.LayoutParams(-1, -1))
+        // The camera picture is 16:9 but the Fold 7 screens are not (cover ~21:9, inner ~10:9). The picture, the detection
+        // boxes and tap-to-pick must share ONE fitted rectangle, or boxes and taps land beside the person (review 2026-11-13).
+        val video = FrameLayout(this).apply { setBackgroundColor(android.graphics.Color.BLACK) }
+        val fit = AspectFit(this, 16f / 9f)
+        simImg.scaleType = ImageView.ScaleType.FIT_XY
+        fit.addView(tex, FrameLayout.LayoutParams(-1, -1))
+        fit.addView(simImg, FrameLayout.LayoutParams(-1, -1))
+        fit.addView(overlay, FrameLayout.LayoutParams(-1, -1))
+        video.addView(fit, FrameLayout.LayoutParams(-1, -1))
         // tactical HUD layer: display only (never takes touches), drawn above the boxes and under every control
         tac = TacticalHud(this).also { th -> th.enabled_ = prefs.getBoolean("tachud", true); overlay.hudOwnsTarget = th.enabled_
             video.addView(th, FrameLayout.LayoutParams(-1, -1)) }
@@ -466,11 +479,21 @@ class MainActivity : AppCompatActivity() {
         val a = HudState.annunciate(linkUp, pilot.engaged, pilot.mode, pcLink?.engaged == true, t?.goingHome == true, dji?.simGate?.simConfirmed == true)
         if (h.setAnnunciation(a)) {
             h.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
-            runCatching { (tone ?: android.media.ToneGenerator(android.media.AudioManager.STREAM_NOTIFICATION, 80).also { tone = it })
-                .startTone(android.media.ToneGenerator.TONE_PROP_BEEP2, 250) }
+            runCatching {
+                val tg = tone ?: android.media.ToneGenerator(android.media.AudioManager.STREAM_NOTIFICATION, 80)
+                tg.startTone(android.media.ToneGenerator.TONE_PROP_BEEP2, 250)
+                tone = tg                       // only cache a generator that actually worked
+            }
         }
         val home = if (t != null && t.homeSet) homeDistM(t) else null
-        h.setAlerts(HudState.alerts(t, if (link != null) age else null, home, pilot.fenceM, RouteLimits.MIN_SATS))
+        val nowB = System.currentTimeMillis()
+        if (nowB - lastPhoneBattMs > 30000) {     // phone battery: a sticky broadcast, read twice a minute
+            lastPhoneBattMs = nowB
+            runCatching { registerReceiver(null, android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED))?.let { i ->
+                val lv = i.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1); val sc = i.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, 100)
+                phoneBattPct = if (lv >= 0 && sc > 0) lv * 100 / sc else null } }
+        }
+        h.setAlerts(HudState.alerts(t, if (link != null) age else null, home, pilot.fenceM, RouteLimits.MIN_SATS, phoneBattPct, thermal))
     }
 
     private fun refreshButtons() = runOnUiThread {
@@ -517,7 +540,8 @@ class MainActivity : AppCompatActivity() {
                 d.onYuv = yuv@{ fmt, buf, w, h ->
                     if (isFinishing || isDestroyed) return@yuv
                     val now = System.currentTimeMillis()
-                    if (now - lastFrameMs < 50) return@yuv     // preview up to ~20 fps (was 11); the vision thread always takes the newest frame
+                    // preview/vision up to ~20 fps; eased off automatically when the phone reports heat (PowerManager thermal status)
+                    if (now - lastFrameMs < (if (thermal >= 3) 140 else if (thermal >= 2) 90 else 50)) return@yuv
                     lastFrameMs = now
                     val f = YuvConverter.toRgb(fmt, buf, w, h, 640, 360) { s -> Diag.d("vision", s) } ?: return@yuv
                     engine.submit(f)
@@ -604,6 +628,12 @@ class MainActivity : AppCompatActivity() {
     override fun onKeyDown(keyCode: Int, e: KeyEvent?): Boolean {
         if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN || keyCode == KeyEvent.KEYCODE_VOLUME_UP) { pilot.stop("volume key"); pcLink?.stopAll("volume key"); return true }
         return super.onKeyDown(keyCode, e)
+    }
+    /** Fold / unfold / resize: the manifest keeps this activity alive (a restart would drop the drone link, the recording and
+     *  app control mid-flight). Views re-lay themselves out; just log the new screen for the lab. */
+    override fun onConfigurationChanged(c: android.content.res.Configuration) {
+        super.onConfigurationChanged(c)
+        Diag.d("ui", "screen changed: ${c.screenWidthDp}x${c.screenHeightDp}dp sw=${c.smallestScreenWidthDp}dp (fold/unfold or resize; no restart)")
     }
     override fun onPause() { super.onPause(); autoRecState.pause(); mapPage?.pauseMap(); if (pilot.engaged) pilot.stop("app left the screen"); pcLink?.stopAll("app left the screen") }
     override fun onResume() { super.onResume(); mapPage?.resumeMap() }

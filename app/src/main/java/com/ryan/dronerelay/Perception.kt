@@ -192,6 +192,8 @@ class PerceptionEngine(private val ctx: Context, private val onLog: (String) -> 
     /** Track id the pilot/selection cares about: its look is refreshed first (set from the UI/pilot thread). */
     @Volatile var focusId = -1
     @Volatile var lastReidMs = 0L; private set
+    /** PowerManager thermal status from the activity: at severe (3+) re-ID drops to one crop per frame. */
+    @Volatile var thermalLevel = 0
     val deepReid: Boolean get() = reid != null
     @Volatile var depthEnabled = true
     @Volatile var obstacle: ObstacleInfo? = null; private set
@@ -231,7 +233,7 @@ class PerceptionEngine(private val ctx: Context, private val onLog: (String) -> 
                     } else {
                         // Deep re-ID costs real time per crop, so spend a budget (~45 ms/frame, 1-3 crops): the focused track first
                         // (at most every 250 ms), then whoever has waited longest. Only non-null results overwrite.
-                        val budget = (45L / net.lastMs.coerceAtLeast(8L)).toInt().coerceIn(1, 3)
+                        val budget = if (thermalLevel >= 3) 1 else (45L / net.lastMs.coerceAtLeast(8L)).toInt().coerceIn(1, 3)
                         val fresh = tracker.tracks.filter { it.cls == 0 && it.lastSeenMs == nowMs && ReID.bigEnough(f, it.box) }
                         val order = fresh.sortedWith(compareBy<Track>({ if (it.id == focusId && nowMs - it.embMs >= 250) 0 else 1 }, { it.embMs }))
                         var used = 0

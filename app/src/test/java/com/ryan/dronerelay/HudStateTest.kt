@@ -22,4 +22,17 @@ class HudStateTest {
         assertEquals(AlertLevel.DANGER, HudState.alerts(tele(batt = 20), 0, null, 50f, 10).single().level)
         assertEquals(AlertLevel.WARN, HudState.alerts(tele(), 0, 45.0, 50f, 10).single().level)
     }
+    @Test fun phoneHeatAndPhoneBatteryAreAlerts() {
+        assertTrue(HudState.alerts(null, null, null, 40f, 8, phoneBattPct = 55, thermal = 0).isEmpty())
+        assertEquals(AlertLevel.WARN, HudState.alerts(null, null, null, 40f, 8, phoneBattPct = 18).single().level)
+        assertEquals(AlertLevel.DANGER, HudState.alerts(null, null, null, 40f, 8, phoneBattPct = 9).single().level)
+        assertEquals("PHONE HOT · vision slowed", HudState.alerts(null, null, null, 40f, 8, thermal = 3).single().text)
+        assertEquals(AlertLevel.DANGER, HudState.alerts(null, null, null, 40f, 8, thermal = 4).first().level)
+    }
+    @Test fun aspectFitKeepsThePictureSixteenByNineOnBothFoldScreens() {
+        val cover = AspectFit.rect(960, 411, 16f / 9f)          // cover: full height, bars left/right
+        assertEquals(411, cover[3]); assertEquals(731, cover[2]); assertEquals((960 - 731) / 2, cover[0]); assertEquals(0, cover[1])
+        val inner = AspectFit.rect(832, 750, 16f / 9f)          // inner: full width, bars top/bottom
+        assertEquals(832, inner[2]); assertEquals(468, inner[3]); assertEquals(0, inner[0]); assertEquals((750 - 468) / 2, inner[1])
+    }
 }

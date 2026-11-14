@@ -43,8 +43,18 @@ object HudState {
     }
 
     /** Worst first. teleAgeMs = wall time since the last telemetry sample (null = never received). */
-    fun alerts(t: Telemetry?, teleAgeMs: Long?, homeDistM: Double?, fenceM: Float, minSats: Int): List<HudAlert> {
+    const val PHONE_BATT_WARN = 20
+    const val PHONE_BATT_DANGER = 10
+
+    /** [phoneBattPct] = the phone's own battery (null unknown); [thermal] = PowerManager thermal status (0 none .. 3 severe, 4+ critical). */
+    fun alerts(t: Telemetry?, teleAgeMs: Long?, homeDistM: Double?, fenceM: Float, minSats: Int, phoneBattPct: Int? = null, thermal: Int = 0): List<HudAlert> {
         val out = mutableListOf<HudAlert>()
+        if (thermal >= 4) out += HudAlert(AlertLevel.DANGER, "PHONE OVERHEATING · LAND")
+        else if (thermal >= 3) out += HudAlert(AlertLevel.WARN, "PHONE HOT · vision slowed")
+        if (phoneBattPct != null) {
+            if (phoneBattPct <= PHONE_BATT_DANGER) out += HudAlert(AlertLevel.DANGER, "PHONE BATTERY $phoneBattPct%")
+            else if (phoneBattPct <= PHONE_BATT_WARN) out += HudAlert(AlertLevel.WARN, "PHONE BATTERY $phoneBattPct%")
+        }
         if (teleAgeMs != null && teleAgeMs > STALE_MS) out += HudAlert(AlertLevel.DANGER, "LINK LOST ${teleAgeMs / 1000}s")
         if (t != null) {
             if (t.batteryPct in 0..BATT_DANGER) out += HudAlert(AlertLevel.DANGER, "BATTERY ${t.batteryPct}% · LAND")
