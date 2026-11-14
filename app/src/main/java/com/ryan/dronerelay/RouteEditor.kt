@@ -16,6 +16,17 @@ object RouteEditor {
         return list + RouteLimits.clamp(Waypoint(lat, lon, RouteLimits.HEIGHT_DEFAULT, NEW_WP_SPEED))
     }
 
+    /**
+     * Insert a waypoint INSIDE the route, after waypoint [after] (i.e. on the segment after..after+1), taking the average
+     * height and speed of its two neighbours so the legs on either side keep their character. null = at MAX_WAYPOINTS.
+     */
+    fun inserted(list: List<Waypoint>, after: Int, lat: Double, lon: Double): List<Waypoint>? {
+        if (list.size >= RouteLimits.MAX_WAYPOINTS || after !in 0 until list.size - 1) return null
+        val a = list[after]; val b = list[after + 1]
+        val w = RouteLimits.clamp(Waypoint(lat, lon, (a.heightM + b.heightM) / 2f, (a.speedMps + b.speedMps) / 2f))
+        return list.subList(0, after + 1) + w + list.subList(after + 1, list.size)
+    }
+
     /** Per-waypoint edit (height/speed/hover +/-): always clamped through RouteLimits, the single source of truth. */
     fun edit(list: List<Waypoint>, index: Int, f: (Waypoint) -> Waypoint): List<Waypoint> {
         if (index !in list.indices) return list

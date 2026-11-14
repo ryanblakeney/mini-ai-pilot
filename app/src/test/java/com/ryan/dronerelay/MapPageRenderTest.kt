@@ -171,4 +171,84 @@ class MapPageRenderTest {
 
     @Test fun coverScreen() = assertLayout(960, 411, "map_cover.png", "map_editor.png")
     @Test fun innerScreen() = assertLayout(832, 750, "map_inner.png", null)
+
+    // ---------------------------------------------------------------- touch editing: simulate real finger events on the MapView
+
+    private fun touch(mv: View, action: Int, x: Float, y: Float, t: Long): Boolean {
+        val e = android.view.MotionEvent.obtain(t, t, action, x, y, 0)
+        val r = mv.dispatchTouchEvent(e); e.recycle(); return r
+    }
+
+    private fun wpPixel(mp: MapPage, i: Int): android.graphics.Point {
+        val w = mp.currentPlan()!!.waypoints[i]
+        val q = android.graphics.Point(); mp.mapView!!.projection.toPixels(org.osmdroid.util.GeoPoint(w.lat, w.lon), q); return q
+    }
+
+    @Test fun aWaypointCanBeGrabbedFromFarOutsideItsDrawnCircleAndDraggedAway() {
+        val changed = ArrayList<RoutePlan?>()
+        val ctx: Context = RuntimeEnvironment.getApplication()
+        val mp = MapPage(ctx, MapActions(video = {}, stop = {}, planChanged = { changed += it }))
+        fakeState(mp); relayout(mp, 960, 411)
+        val mv = mp.mapView ?: return                                   // headless: nothing to touch
+        mv.layout(0, 0, 960, 411)
+        val before = mp.currentPlan()!!.waypoints[1]
+        val q = wpPixel(mp, 1)
+        // 30 px beside the centre: outside the 16 px drawn radius, inside the 34 px grab radius
+        var t = 1000L
+        assertTrue("touch lands on the waypoint", touch(mv, android.view.MotionEvent.ACTION_DOWN, q.x + 30f, q.y.toFloat(), t))
+        assertEquals("grab selects it at once", 1, mp.selectedIndex())
+        t += 40; touch(mv, android.view.MotionEvent.ACTION_MOVE, q.x + 60f, q.y + 40f, t)
+        t += 40; touch(mv, android.view.MotionEvent.ACTION_MOVE, q.x + 110f, q.y + 80f, t)
+        assertTrue("the pin is in the air while the finger is down", mp.isDragging())
+        shot(mp, 960, 411, "map_drag.png")
+        t += 40; touch(mv, android.view.MotionEvent.ACTION_UP, q.x + 110f, q.y + 80f, t)
+        val after = mp.currentPlan()!!.waypoints[1]
+        assertFalse("waypoint moved", after.lat == before.lat && after.lon == before.lon)
+        assertEquals("only the coordinates move", before.heightM, after.heightM, 0f)
+        assertEquals("exactly one plan change per drag", 1, changed.size)
+        assertFalse(mp.isDragging())
+    }
+
+    @Test fun aTapOnAWaypointSelectsItWithoutMovingIt() {
+        val ctx: Context = RuntimeEnvironment.getApplication()
+        val mp = MapPage(ctx, MapActions(video = {}, stop = {})); fakeState(mp); relayout(mp, 960, 411)
+        val mv = mp.mapView ?: return; mv.layout(0, 0, 960, 411)
+        val before = mp.currentPlan()!!.waypoints
+        val q = wpPixel(mp, 2)
+        touch(mv, android.view.MotionEvent.ACTION_DOWN, q.x + 20f, q.y - 20f, 1000)
+        touch(mv, android.view.MotionEvent.ACTION_UP, q.x + 20f, q.y - 20f, 1090)
+        assertEquals(2, mp.selectedIndex()); assertEquals(before, mp.currentPlan()!!.waypoints)
+        assertEquals(View.VISIBLE, mp.wpStrip.visibility)
+    }
+
+    @Test fun draggingTheMidpointHandleInsertsAWaypointOnThatLeg() {
+        val ctx: Context = RuntimeEnvironment.getApplication()
+        val mp = MapPage(ctx, MapActions(video = {}, stop = {})); fakeState(mp); relayout(mp, 960, 411)
+        val mv = mp.mapView ?: return; mv.layout(0, 0, 960, 411)
+        val a = wpPixel(mp, 0); val b = wpPixel(mp, 1)
+        val mx = (a.x + b.x) / 2f; val my = (a.y + b.y) / 2f
+        if (Math.hypot((b.x - a.x).toDouble(), (b.y - a.y).toDouble()) < 76) return   // fixture too short on screen at this zoom
+        touch(mv, android.view.MotionEvent.ACTION_DOWN, mx, my, 1000)
+        touch(mv, android.view.MotionEvent.ACTION_MOVE, mx + 40f, my + 30f, 1040)
+        touch(mv, android.view.MotionEvent.ACTION_MOVE, mx + 90f, my + 60f, 1080)
+        touch(mv, android.view.MotionEvent.ACTION_UP, mx + 90f, my + 60f, 1120)
+        assertEquals(4, mp.currentPlan()!!.waypoints.size)
+        assertEquals(1, mp.selectedIndex())
+    }
+
+    @Test fun addModeDropsAWaypointExactlyWhereTheFingerTaps() {
+        val ctx: Context = RuntimeEnvironment.getApplication()
+        val mp = MapPage(ctx, MapActions(video = {}, stop = {})); fakeState(mp); relayout(mp, 960, 411)
+        val mv = mp.mapView ?: return; mv.layout(0, 0, 960, 411)
+        mp.addWpBtn.performClick()
+        assertEquals("Add: on", mp.addWpBtn.text.toString())
+        val n = mp.currentPlan()!!.waypoints.size
+        // single-tap goes through the overlay manager's confirmed-tap path
+        val e = android.view.MotionEvent.obtain(1000, 1000, android.view.MotionEvent.ACTION_UP, 700f, 120f, 0)
+        mp.tapForTest(e); e.recycle()
+        assertEquals(n + 1, mp.currentPlan()!!.waypoints.size)
+        val p = wpPixel(mp, n)
+        assertEquals(700f, p.x.toFloat(), 2f); assertEquals(120f, p.y.toFloat(), 2f)
+        mp.addWpBtn.performClick(); assertEquals("+ WP", mp.addWpBtn.text.toString())
+    }
 }

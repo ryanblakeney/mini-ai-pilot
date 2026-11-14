@@ -100,6 +100,7 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
 
     private val dens = ctx.resources.displayMetrics.density
     private fun dp(v: Int) = Math.round(v * dens)
+    private fun dp(v: Float) = v * dens
     private var lastInvalidateMs = 0L
     private var centered = false
     private var routeLabel = "route --"
@@ -153,7 +154,9 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
     private var appliedPlan: RoutePlan? = null
     private var running = false
     private var pausedUi = false
-    private var wpMarkers = mutableListOf<Marker>()
+    // waypoints are drawn and touched by FlightLayer (large grab area, lifted drag pin), not by osmdroid Markers
+    private var addMode = false
+    private lateinit var hintTv: TextView
     private val storeDir = File(ctx.applicationContext.filesDir, "plans")
 
     // --- hold-to-activate (1.2 s press; release early = abort) ---
@@ -182,7 +185,6 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
             }
         }.onFailure { Log.w("MapPage", "MapView unavailable (headless env?): $it") }.getOrNull()
         if (mapView != null) addView(mapView, LayoutParams(-1, -1))
-        layer.drawWpDots = mapView == null   // markers do the circles when the real map is alive
 
         fun shade(v: TextView, size: Float, color: Int = Color.WHITE): TextView {
             v.textSize = size; v.setTextColor(color)
@@ -225,6 +227,12 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
         // second line of the information strip (display only), so nothing sits beside the bottom dock
         run { val lp = LayoutParams(-2, -2, Gravity.TOP or Gravity.START); lp.setMargins(dp(10), dp(32), 0, 0); addView(infoTv, lp) }
 
+        hintTv = shade(TextView(ctx), 12f).apply {
+            gravity = Gravity.CENTER; setPadding(dp(14), dp(6), dp(14), dp(6)); background = glass(14); visibility = GONE
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        }
+        run { val lp = LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL); lp.topMargin = dp(40); addView(hintTv, lp) }
+
         // ---------- "no fix yet" notice: an empty blue map (0,0 is open ocean) looked like a broken page ----------
         noFixTv = shade(TextView(ctx), 13f).apply {
             text = "Waiting for GPS from the aircraft…\nThe map centres on it as soon as there is a fix."
@@ -234,7 +242,7 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
         run { val lp = LayoutParams(-2, -2, Gravity.CENTER); lp.bottomMargin = dp(60); addView(noFixTv, lp) }
 
         // ---------- editor tiles ----------
-        addWpBtn = tile(null, "+ WP") { addWaypointAtCentre() }
+        addWpBtn = tile(null, "+ WP") { toggleAddMode() }.apply { setOnLongClickListener { addWaypointAtCentre(); true } }   // long-press: old behaviour, drop one at the map centre
         undoBtn = tile(null, "Undo") { undoClicked() }
         clearBtn = tile(null, "Clear") { clearPlan() }
         saveBtn = tile(null, "Save") { savePlanDialog() }
@@ -334,6 +342,7 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
         if (selectedWp >= (p?.waypoints?.size ?: 0)) selectedWp = -1
         refreshWpStrip()
         refreshMarkers()
+        if (::hintTv.isInitialized) updateHint()
         mapView?.postInvalidate()
     }
 
@@ -516,6 +525,13 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
     /** Exposed for the long-press handler and the render tests. */
     fun showWpEditor(i: Int) { selectedWp = i; refreshWpStrip() }
 
+    // read-only views of the editor state for the render tests
+    fun currentPlan(): RoutePlan? = layer.plan
+    fun selectedIndex(): Int = selectedWp
+    fun isDragging(): Boolean = layer.dragIdx >= 0
+    /** Feeds a tap to the layer exactly as osmdroid's confirmed-single-tap path does. */
+    internal fun tapForTest(e: MotionEvent): Boolean { val mv = mapView ?: return false; return layer.onSingleTapConfirmed(e, mv) }
+
     private fun editWp(f: (List<Waypoint>) -> List<Waypoint>) {
         val wps = layer.plan?.waypoints ?: return
         if (selectedWp !in wps.indices) return
@@ -584,7 +600,7 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
 
     private fun refreshWpStrip() {
         val wp = layer.plan?.waypoints.orEmpty()
-        if (selectedWp in wp.indices && !running) {
+        if (selectedWp in wp.indices && !running && !addMode) {
             val w = wp[selectedWp]
             wpInfoTv.text = "wp ${selectedWp + 1}/${wp.size}  H ${w.heightM.toInt()}m  " +
                 "v%.1fm/s  hover ${w.hoverSec}s".format(w.speedMps) +
@@ -593,47 +609,29 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
         } else wpStrip.visibility = GONE
     }
 
-    // ---------------------------------------------------------------- waypoint markers (drag in edit mode)
+    // ---------------------------------------------------------------- waypoint touch editing (FlightLayer)
 
-    private fun wpIcon(n: Int): BitmapDrawable {
-        val size = dp(30).coerceAtLeast(24)
-        val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
-        val c = Canvas(bmp)
-        val p = Paint(Paint.ANTI_ALIAS_FLAG)
-        p.color = Color.argb(235, 255, 255, 255); c.drawCircle(size / 2f, size / 2f, size / 2f - 1.5f, p)
-        p.style = Paint.Style.STROKE; p.strokeWidth = 2f; p.color = Color.rgb(200, 40, 40); c.drawCircle(size / 2f, size / 2f, size / 2f - 2f, p)
-        p.style = Paint.Style.FILL; p.color = Color.BLACK
-        p.textSize = size * 0.55f; p.textAlign = Paint.Align.CENTER
-        c.drawText(n.toString(), size / 2f, size / 2f + size * 0.19f, p)
-        return BitmapDrawable(context.resources, bmp).apply { setBounds(0, 0, size, size) }
+    /** Redraw after any plan change (the layer draws the waypoints itself). */
+    private fun refreshMarkers() { mapView?.postInvalidate() }
+
+    /** "+ WP" arms ADD mode: every tap on the map drops a waypoint exactly where the finger landed. */
+    private fun toggleAddMode() {
+        if (running) return
+        addMode = !addMode
+        addWpBtn.text = if (addMode) "Add: on" else "+ WP"
+        if (addMode) { selectedWp = -1; refreshWpStrip() }
+        updateHint(); mapView?.postInvalidate()
     }
 
-    private val dragListener = object : Marker.OnMarkerDragListener {
-        override fun onMarkerDragStart(m: Marker) { if (!running) pushUndo() }
-        override fun onMarkerDrag(m: Marker) {}
-        override fun onMarkerDragEnd(m: Marker) {
-            if (running) return
-            val i = wpMarkers.indexOf(m)
-            if (i < 0 || i >= (layer.plan?.waypoints?.size ?: 0)) return
-            emit(RouteEditor.moved(layer.plan!!.waypoints, i, m.position.latitude, m.position.longitude))
+    private fun updateHint() {
+        val n = layer.plan?.waypoints?.size ?: 0
+        val msg = when {
+            running -> null
+            addMode -> "Tap the map to drop waypoints  ·  tap TAP MAP when done"
+            n == 0 -> "Tap + WP, then tap the map to place waypoints"
+            else -> null
         }
-    }
-
-    /** Rebuilds the draggable numbered markers after every plan change (edit mode) / freezes them (ROUTE). */
-    private fun refreshMarkers() {
-        val mv = mapView ?: return
-        for (m in wpMarkers) mv.overlays.remove(m)
-        wpMarkers.clear()
-        for ((i, w) in layer.plan?.waypoints.orEmpty().withIndex()) {
-            val mk = Marker(mv).apply {
-                setIcon(wpIcon(i + 1)); setAnchor(0.5f, 0.5f); setPanToView(false)
-                setPosition(GeoPoint(w.lat, w.lon))
-                setDraggable(!running)
-                setOnMarkerDragListener(dragListener)
-            }
-            wpMarkers += mk; mv.overlays.add(mk)
-        }
-        mv.postInvalidate()
+        hintTv.text = msg ?: ""; hintTv.visibility = if (msg != null) VISIBLE else GONE
     }
 
     // ---------------------------------------------------------------- hold-to-activate (NAV1 §6 two-step)
@@ -697,7 +695,8 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
         if (r) { selectedWp = -1; exitHoldToFly(); holdBtn.visibility = GONE } else if (checkBtn.visibility != VISIBLE) checkBtn.visibility = VISIBLE
         pauseBtn.visibility = if (r) VISIBLE else GONE
         skipBtn.visibility = if (r) VISIBLE else GONE
-        for (m in wpMarkers) runCatching { m.setDraggable(en) }
+        if (r) { addMode = false; addWpBtn.text = "+ WP"; layer.cancelDrag() }
+        updateHint(); mapView?.postInvalidate()
         refreshWpStrip()
     }
 
@@ -722,7 +721,151 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
         @Volatile var plan: RoutePlan? = null
         @Volatile var geofenceM = 40f
         @Volatile var activeLeg = -1
-        @Volatile var drawWpDots = false
+        // --- touch editing state (UI thread) ---
+        @Volatile var dragIdx = -1                 // waypoint being dragged (drawn at dragLat/dragLon until the finger lifts)
+        @Volatile var dragLat = 0.0
+        @Volatile var dragLon = 0.0
+        @Volatile private var fingerX = 0f
+        @Volatile private var fingerY = 0f
+        @Volatile private var lift = 0f
+        private var gesture = 0                    // 0 none, 1 holding a waypoint, 2 holding a midpoint handle
+        private var gIdx = -1
+        private var downX = 0f; private var downY = 0f
+        private var grabDX = 0f; private var grabDY = 0f   // pin centre minus fingertip at grab time (no hop)
+        private var dragging = false
+        private var undoPushed = false
+        private var lastMv: MapView? = null
+        private var panning = false
+        private val panHandler = Handler(Looper.getMainLooper())
+        private val slop = android.view.ViewConfiguration.get(ctx0).scaledTouchSlop.toFloat()
+
+        private fun pts(pr: Projection, wps: List<Waypoint>): List<MapHit.P> = wps.map { w -> val q = Point(); pr.toPixels(GeoPoint(w.lat, w.lon), q); MapHit.P(q.x.toFloat(), q.y.toFloat()) }
+        private fun haptic(mv: View, kind: Int) { runCatching { mv.performHapticFeedback(kind) } }
+
+        fun cancelDrag() { gesture = 0; dragging = false; dragIdx = -1; gIdx = -1; undoPushed = false; panning = false; panHandler.removeCallbacksAndMessages(null) }
+
+        /** Where the pin should be for the current finger position (offset kept from grab time, lifted above the finger). */
+        private fun updatePin(mv: MapView) {
+            val pr = runCatching { mv.projection }.getOrNull() ?: return
+            var x = fingerX + grabDX; var y = fingerY + grabDY - lift
+            x = x.coerceIn(dp(8).toFloat(), (mv.width - dp(8)).toFloat()); y = y.coerceIn(dp(8).toFloat(), mv.height.toFloat())
+            val g = runCatching { pr.fromPixels(x.toInt(), y.toInt()) }.getOrNull() ?: return
+            dragLat = g.latitude; dragLon = g.longitude; dragIdx = gIdx
+            mv.postInvalidate()
+        }
+
+        private val panTick = object : Runnable { override fun run() {
+            val mv = lastMv ?: return
+            if (!dragging || gesture != 1) { panning = false; return }
+            val ax = MapHit.edgePan(fingerX, mv.width.toFloat(), dp(40).toFloat())
+            val ay = MapHit.edgePan(fingerY, mv.height.toFloat(), dp(40).toFloat(), topBand = dp(90).toFloat())
+            if (ax != 0f || ay != 0f) { mv.scrollBy((ax * dp(14)).toInt(), (ay * dp(14)).toInt()); updatePin(mv) }
+            panHandler.postDelayed(this, 16)
+        } }
+
+        override fun onTouchEvent(e: MotionEvent, mv: MapView): Boolean {
+            if (running) return false
+            val pr = runCatching { mv.projection }.getOrNull() ?: return false
+            lastMv = mv
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    val wps = plan?.waypoints ?: return false
+                    val p = pts(pr, wps)
+                    val i = MapHit.nearest(p, e.x, e.y, dp(MapHit.WP_GRAB_DP).toFloat())
+                    if (i >= 0) {                                   // a waypoint: grab it NOW (68 dp target), select it, drag on movement
+                        gesture = 1; gIdx = i; downX = e.x; downY = e.y; fingerX = e.x; fingerY = e.y
+                        grabDX = p[i].x - e.x; grabDY = p[i].y - e.y; dragging = false; undoPushed = false; lift = 0f
+                        if (selectedWp != i) { selectedWp = i; refreshWpStrip() }
+                        haptic(mv, android.view.HapticFeedbackConstants.VIRTUAL_KEY); mv.postInvalidate()
+                        return true
+                    }
+                    if (wps.size in 2 until RouteLimits.MAX_WAYPOINTS) {   // a midpoint handle: drag it to add a waypoint there
+                        val hs = MapHit.midpoints(p, dp(MapHit.MIN_SEGMENT_FOR_HANDLE_DP).toFloat())
+                        var best = -1; var bd = Float.MAX_VALUE
+                        for ((k, h) in hs.withIndex()) { val d = Math.hypot((h.second.x - e.x).toDouble(), (h.second.y - e.y).toDouble()).toFloat(); if (d <= dp(MapHit.HANDLE_GRAB_DP) && d < bd) { best = k; bd = d } }
+                        if (best >= 0) {
+                            gesture = 2; gIdx = hs[best].first; downX = e.x; downY = e.y; fingerX = e.x; fingerY = e.y
+                            grabDX = hs[best].second.x - e.x; grabDY = hs[best].second.y - e.y; dragging = false; undoPushed = false; lift = 0f
+                            haptic(mv, android.view.HapticFeedbackConstants.VIRTUAL_KEY)
+                            return true
+                        }
+                    }
+                    return false
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (gesture == 0) return false
+                    if (e.pointerCount > 1) { endGesture(mv, commit = true); return false }
+                    fingerX = e.x; fingerY = e.y
+                    val moved = Math.hypot((e.x - downX).toDouble(), (e.y - downY).toDouble()).toFloat()
+                    if (!dragging && moved > slop) {
+                        dragging = true
+                        if (gesture == 2) {                           // a handle became a real waypoint: insert at the midpoint, then drag it
+                            val wps = plan?.waypoints ?: emptyList()
+                            val g = runCatching { pr.fromPixels((fingerX + grabDX).toInt(), (fingerY + grabDY).toInt()) }.getOrNull()
+                            val next = if (g != null) RouteEditor.inserted(wps, gIdx, g.latitude, g.longitude) else null
+                            if (next == null) { cancelDrag(); return true }
+                            pushUndo(); undoPushed = true
+                            selectedWp = gIdx + 1; gIdx += 1; gesture = 1
+                            emit(next)
+                            haptic(mv, android.view.HapticFeedbackConstants.LONG_PRESS)
+                        } else if (!undoPushed) { pushUndo(); undoPushed = true; haptic(mv, android.view.HapticFeedbackConstants.LONG_PRESS) }
+                        if (!panning) { panning = true; panHandler.postDelayed(panTick, 16) }
+                    }
+                    if (dragging) { lift = MapHit.lift(moved, dp(MapHit.DRAG_LIFT_DP).toFloat()); updatePin(mv) }
+                    return true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (gesture == 0) return false
+                    endGesture(mv, commit = e.actionMasked == MotionEvent.ACTION_UP)
+                    return true
+                }
+            }
+            return gesture != 0
+        }
+
+        private fun endGesture(mv: MapView, commit: Boolean) {
+            val g = gesture; val idx = gIdx; val wasDragging = dragging
+            val lat = dragLat; val lon = dragLon
+            cancelDrag()
+            if (commit && wasDragging && g == 1) {
+                val wps = plan?.waypoints
+                if (wps != null && idx in wps.indices) emit(RouteEditor.moved(wps, idx, lat, lon))
+                haptic(mv, android.view.HapticFeedbackConstants.VIRTUAL_KEY)
+            } else if (commit && !wasDragging && g == 2) {        // plain tap on a midpoint handle: insert there
+                val wps = plan?.waypoints
+                val pr = runCatching { mv.projection }.getOrNull()
+                if (wps != null && pr != null && idx in 0 until wps.size - 1) {
+                    val a = wps[idx]; val b = wps[idx + 1]
+                    val next = RouteEditor.inserted(wps, idx, (a.lat + b.lat) / 2, (a.lon + b.lon) / 2)
+                    if (next != null) { pushUndo(); selectedWp = idx + 1; emit(next); haptic(mv, android.view.HapticFeedbackConstants.LONG_PRESS) }
+                }
+            }
+            mv.postInvalidate()
+        }
+
+        /** Taps on empty map: ADD mode drops a waypoint at the finger; a tap near the route line inserts one on it; otherwise deselect. */
+        override fun onSingleTapConfirmed(e: MotionEvent, mv: MapView): Boolean {
+            if (running) return false
+            val pr = runCatching { mv.projection }.getOrNull() ?: return false
+            val wps = plan?.waypoints ?: emptyList()
+            if (addMode) {
+                val g = runCatching { pr.fromPixels(e.x.toInt(), e.y.toInt()) }.getOrNull() ?: return false
+                val next = RouteEditor.added(wps, g.latitude, g.longitude)
+                if (next == null) { actions.log("max ${RouteLimits.MAX_WAYPOINTS} waypoints"); toggleAddMode(); return true }
+                pushUndo(); selectedWp = next.size - 1; emit(next); haptic(mv, android.view.HapticFeedbackConstants.VIRTUAL_KEY)
+                return true
+            }
+            if (wps.size >= 2 && wps.size < RouteLimits.MAX_WAYPOINTS) {
+                val hit = MapHit.nearestOnSegments(pts(pr, wps), e.x, e.y, dp(MapHit.LINE_TAP_DP).toFloat())
+                if (hit != null) {
+                    val g = runCatching { pr.fromPixels(hit.x.toInt(), hit.y.toInt()) }.getOrNull()
+                    val next = if (g != null) RouteEditor.inserted(wps, hit.segment, g.latitude, g.longitude) else null
+                    if (next != null) { pushUndo(); selectedWp = hit.segment + 1; emit(next); haptic(mv, android.view.HapticFeedbackConstants.LONG_PRESS); return true }
+                }
+            }
+            if (selectedWp >= 0) { selectedWp = -1; refreshWpStrip(); mv.postInvalidate(); return true }
+            return false
+        }
 
         private val trailLock = Any()
         private val trailDeque = ArrayDeque<GeoPoint>()
@@ -760,11 +903,27 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
             for ((i, w) in wps.withIndex()) {
                 runCatching { pr.toPixels(GeoPoint(w.lat, w.lon), p1) }
                 val d = hypot((p1.x - e.x).toDouble(), (p1.y - e.y).toDouble()).toFloat()
-                if (d < dp(30).toFloat() && d < bestD) { best = i; bestD = d }
+                if (d < dp(MapHit.WP_GRAB_DP).toFloat() && d < bestD) { best = i; bestD = d }
             }
             if (best < 0) return false
             showWpEditor(best)
             return true
+        }
+
+        private val wpTxt = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER; typeface = Typeface.DEFAULT_BOLD; color = Color.BLACK }
+
+        /** One waypoint: 32 dp numbered disc (white, ring colour = type), a cyan halo when selected, soft shadow. */
+        private fun drawWaypoint(c: Canvas, x: Float, y: Float, n: Int, type: WaypointType, selected: Boolean, scale: Float) {
+            val r = dp(16) * scale * (if (selected) 1.12f else 1f)
+            paint.style = Paint.Style.FILL; paint.color = Color.argb(80, 0, 0, 0); c.drawCircle(x, y + dp(2) * scale, r + dp(1), paint)
+            if (selected) { paint.color = Color.argb(70, 0, 224, 255); c.drawCircle(x, y, r + dp(8), paint) }
+            paint.color = Color.argb(245, 255, 255, 255); c.drawCircle(x, y, r, paint)
+            paint.style = Paint.Style.STROKE; paint.strokeWidth = dp(3).toFloat()
+            paint.color = when (type) { WaypointType.NORMAL -> Color.rgb(200, 40, 40); WaypointType.HOVER -> Color.rgb(240, 160, 0); WaypointType.LANDING -> Color.rgb(30, 160, 90) }
+            c.drawCircle(x, y, r - dens * 1.5f, paint)
+            if (selected) { paint.strokeWidth = dp(2).toFloat(); paint.color = Color.rgb(0, 190, 220); c.drawCircle(x, y, r + dp(4), paint) }
+            wpTxt.textSize = r * 1.0f
+            c.drawText(n.toString(), x, y + r * 0.35f, wpTxt)
         }
 
         private fun drawSafe(c: Canvas, p: Projection) {
@@ -785,9 +944,11 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
                 c.drawText("H", p1.x.toFloat(), p1.y.toFloat() + dp(3).toFloat(), txt)
             }
 
-            // --- planned route: red polyline (+ active leg yellow), numbered waypoint circles as fallback ---
-            val wp = plan?.waypoints.orEmpty()
-            if (wp.size >= 1) {
+            // --- planned route: red polyline (+ active leg yellow), then handles + big numbered waypoints ---
+            val wp0 = plan?.waypoints.orEmpty()
+            // while a waypoint is being dragged it is drawn at the pin position, and the route follows it
+            val wp = if (dragIdx in wp0.indices) wp0.mapIndexed { i, w -> if (i == dragIdx) w.copy(lat = dragLat, lon = dragLon) else w } else wp0
+            if (wp.isNotEmpty()) {
                 paint.style = Paint.Style.STROKE; paint.strokeWidth = dp(3).toFloat()
                 if (wp.size >= 2) {
                     path.rewind(); paint.color = Color.argb(230, 255, 60, 60)
@@ -803,15 +964,32 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
                         c.drawLine(p1.x.toFloat(), p1.y.toFloat(), p2.x.toFloat(), p2.y.toFloat(), paint)
                     }
                 }
-                if (drawWpDots) {
-                    val rPx = dp(14).toFloat()   // ~28 px diameter on the density-1 test canvas
-                    for ((i, w) in wp.withIndex()) {
-                        p.toPixels(GeoPoint(w.lat, w.lon), p1)
-                        paint.style = Paint.Style.FILL; paint.color = Color.argb(150, 255, 255, 255)
-                        c.drawCircle(p1.x.toFloat(), p1.y.toFloat(), rPx, paint)
-                        txt.color = Color.BLACK; txt.textSize = rPx
-                        c.drawText((i + 1).toString(), p1.x.toFloat(), p1.y.toFloat() + rPx * 0.35f, txt)
+                val sp = pts(p, wp)
+                // midpoint handles: drag (or tap) to add a waypoint on that leg. Hidden while running and while a pin is in the air.
+                if (!running && dragIdx < 0 && wp.size in 2 until RouteLimits.MAX_WAYPOINTS) {
+                    for ((_, h) in MapHit.midpoints(sp, dp(MapHit.MIN_SEGMENT_FOR_HANDLE_DP).toFloat())) {
+                        paint.style = Paint.Style.FILL; paint.color = Color.argb(70, 0, 0, 0); c.drawCircle(h.x, h.y + dp(1), dp(9).toFloat(), paint)
+                        paint.color = Color.argb(235, 255, 255, 255); c.drawCircle(h.x, h.y, dp(8).toFloat(), paint)
+                        paint.style = Paint.Style.STROKE; paint.strokeWidth = dp(2).toFloat(); paint.color = Color.rgb(200, 40, 40)
+                        c.drawLine(h.x - dp(4), h.y, h.x + dp(4), h.y, paint); c.drawLine(h.x, h.y - dp(4), h.x, h.y + dp(4), paint)
                     }
+                }
+                for ((i, w) in wp.withIndex()) {
+                    if (i == dragIdx) continue                      // drawn last, lifted
+                    drawWaypoint(c, sp[i].x, sp[i].y, i + 1, w.type, selected = i == selectedWp && !running, scale = 1f)
+                }
+                if (dragIdx in wp.indices) {                       // the lifted pin, leader line and the finger ring
+                    val pin = sp[dragIdx]
+                    paint.style = Paint.Style.STROKE; paint.strokeWidth = dp(2).toFloat(); paint.color = Color.argb(170, 255, 255, 255)
+                    if (Math.hypot((pin.x - fingerX).toDouble(), (pin.y - fingerY).toDouble()) > dp(26)) c.drawLine(fingerX, fingerY, pin.x, pin.y, paint)
+                    paint.style = Paint.Style.FILL; paint.color = Color.argb(60, 255, 255, 255); c.drawCircle(fingerX, fingerY, dp(24).toFloat(), paint)
+                    paint.style = Paint.Style.STROKE; paint.color = Color.argb(200, 255, 255, 255); c.drawCircle(fingerX, fingerY, dp(24).toFloat(), paint)
+                    drawWaypoint(c, pin.x, pin.y, dragIdx + 1, wp[dragIdx].type, selected = true, scale = 1.25f)
+                    // exact landing point: four ticks around the pin centre
+                    paint.strokeWidth = dp(2).toFloat(); paint.color = Color.argb(230, 0, 224, 255)
+                    val r0 = dp(23).toFloat(); val r1 = dp(31).toFloat()
+                    c.drawLine(pin.x - r1, pin.y, pin.x - r0, pin.y, paint); c.drawLine(pin.x + r0, pin.y, pin.x + r1, pin.y, paint)
+                    c.drawLine(pin.x, pin.y - r1, pin.x, pin.y - r0, paint); c.drawLine(pin.x, pin.y + r0, pin.x, pin.y + r1, paint)
                 }
             }
 
