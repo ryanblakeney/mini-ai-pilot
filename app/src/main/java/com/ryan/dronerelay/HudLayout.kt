@@ -449,8 +449,8 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
 
     /** Who is flying. Returns true when it CHANGED (caller plays the tone/haptic). */
     fun setAnnunciation(a: Annunciation): Boolean {
-        modePill.text = if (a.sim) a.label + "  ·  FC-SIM" else a.label
-        (modePill.background as GradientDrawable).setColor(a.color.toInt())
+        val label = if (a.sim) a.label + "  ·  FC-SIM" else a.label
+        if (modePill.text.toString() != label) { modePill.text = label; (modePill.background as GradientDrawable).setColor(a.color.toInt()) }
         val changed = lastWho != null && lastWho != a.who
         lastWho = a.who
         return changed
@@ -476,8 +476,12 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
 
     fun togglePanel() { if (isPanelOpen) closePanel() else openPanel() }
 
+    /** Called when Settings opens, so its (otherwise idle) log/diagnostic texts can be refreshed once. */
+    var onPanelOpen: (() -> Unit)? = null
+
     fun openPanel(animate: Boolean = true) {
         panel.visibility = VISIBLE
+        onPanelOpen?.invoke()
         if (animate) {
             if (panel.width > 0) panel.translationX = panel.width.toFloat()
             panel.animate().translationX(0f).setDuration(180).start()

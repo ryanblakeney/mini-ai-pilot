@@ -60,6 +60,10 @@ class DjiLink(private val ctx: Context) : FlightLink {
     @Volatile private var flying = false; @Volatile private var sats = 0
     /** Raw video packets counted per second, for the on-screen "video alive" readout. */
     @Volatile var videoBytes = 0L
+    private val videoListener = VideoFeeder.VideoDataListener { buf, size ->
+        videoPackets++; videoBytes += size
+        codec?.sendDataToDecoder(buf, size)
+    }
     @Volatile var videoPackets = 0L
     private var started = false
 
@@ -117,15 +121,18 @@ class DjiLink(private val ctx: Context) : FlightLink {
             } } catch (e: Throwable) { log("remote stick callback unavailable: ${e.message}") }
             p.battery?.setStateCallback { b -> batt = b.chargeRemainingInPercent }
             p.gimbal?.setStateCallback { g -> gimbal = g.attitudeInDegrees.pitch.toDouble() }
-            VideoFeeder.getInstance()?.primaryVideoFeed?.addVideoDataListener { buf, size ->
-                videoPackets++; videoBytes += size
-                codec?.sendDataToDecoder(buf, size)
+            // attach() runs on EVERY component change (6-7 times per connect). The listener must be ONE object, removed before it
+            // is added, or each video packet is counted and sent to the decoder once per copy (review 2026-11-13).
+            VideoFeeder.getInstance()?.primaryVideoFeed?.let { feed ->
+                runCatching { feed.removeVideoDataListener(videoListener) }
+                feed.addVideoDataListener(videoListener)
             }
         } catch (e: Exception) { log("attach error: ${e.javaClass.simpleName}: ${e.message}") }
     }
 
     /** Give the SDK decoder a surface to draw the live video on (preview only; frame extraction for the AI is a later card). */
     fun setPreviewSurface(st: SurfaceTexture, w: Int, h: Int) {
+        codec?.let { old -> runCatching { old.cleanSurface() }; runCatching { old.destroyCodec() } }   // never leave a second decoder running
         codec = DJICodecManager(ctx, st, w, h).also { cm ->
             cm.enabledYuvData(true)
             cm.setYuvDataCallback { fmt, buf, size, fw, fh -> onYuv?.invoke(fmt, buf, fw, fh) }

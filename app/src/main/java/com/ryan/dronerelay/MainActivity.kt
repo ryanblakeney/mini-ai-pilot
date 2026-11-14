@@ -58,6 +58,7 @@ class MainActivity : AppCompatActivity() {
     private val server = TelemetryServer()
     private var pcLink: PcLink? = null
     private val logLines = ArrayDeque<String>()
+    private val logClock = SimpleDateFormat("HH:mm:ss", Locale.US)
     private var lastUi = 0L
     private var lastFrameMs = 0L
     private lateinit var pilot: Pilot
@@ -95,9 +96,14 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             engine.focusId = pilot.targetId
+            // Depth only matters while the app can move the aircraft (safety slow/stop) or Avoid is on: off otherwise = cooler phone, faster tracking.
+            engine.depthEnabled = pilot.engaged || pcLink?.engaged == true || pilot.avoid
             overlay.tracks = tracks; overlay.dets = dets; overlay.targetId = pilot.targetId; overlay.goalFt = pilot.followFt
             tac?.let { th -> th.tracks = tracks; th.targetId = pilot.targetId; th.following = pilot.engaged && pilot.mode == Mode.FOLLOW }
-            runOnUiThread { visionTv?.text = stats + (ob?.let { "  obstacle F%.2f L%.2f R%.2f".format(it.front, it.left, it.right) } ?: "  (no depth)"); overlay.invalidate(); tac?.invalidate() }
+            runOnUiThread {
+                if (hud?.isPanelOpen != false) visionTv?.text = stats + (ob?.let { "  obstacle F%.2f L%.2f R%.2f".format(it.front, it.left, it.right) } ?: "  (no depth)")
+                overlay.invalidate(); tac?.invalidate()
+            }
         }
         engine.start()
 
@@ -150,6 +156,7 @@ class MainActivity : AppCompatActivity() {
         h.setVideo(video)
         // Wire the shared fields onto HUD widgets so every existing handler keeps working unchanged.
         hud = h
+        h.onPanelOpen = { logTv?.text = logLines.joinToString("\n") }
         statusTv = h.statusTv
         telemTv = h.panelTelemTv          // the full monospace dump lives inside the settings panel
         visionTv = h.visionTv
@@ -281,22 +288,25 @@ class MainActivity : AppCompatActivity() {
         lastTeleWallMs = System.currentTimeMillis()
         val h = hud ?: return
         updateAnnunciator()
-        h.batteryTv.text = "${t.batteryPct}%"
-        h.satsTv.text = "GPS ${t.sats}"
-        h.signalTv.text = dji?.let { d ->
+        setIfChanged(h.batteryTv, "${t.batteryPct}%")
+        setIfChanged(h.satsTv, "GPS ${t.sats}")
+        val sig = dji?.let { d ->
             val now = System.currentTimeMillis()
             if (d.videoPackets != lastVideoPackets) { lastVideoPackets = d.videoPackets; lastVideoWallMs = now }
             if (now - lastVideoWallMs < 2000) "VIDEO" else "NO VIDEO"
         } ?: "SIM"
-        h.signalTv.setTextColor(if (h.signalTv.text == "NO VIDEO") android.graphics.Color.rgb(255, 90, 90) else android.graphics.Color.WHITE)
+        if (setIfChanged(h.signalTv, sig)) h.signalTv.setTextColor(if (h.signalTv.text == "NO VIDEO") android.graphics.Color.rgb(255, 90, 90) else android.graphics.Color.WHITE)
         h.recDotTv.visibility = if (recorder.recording) View.VISIBLE else View.INVISIBLE
         val hs = sqrt(t.velN * t.velN + t.velE * t.velE)
         val d = if (t.homeSet) "%.0fm".format(homeDistM(t)) else "--"
-        h.telemTv.text = String.format(Locale.US, "H %.1fm   D %s   H.S. %.1f   V.S. %+.1f", t.altM, d, hs, -t.velD)   // one line in the top strip
-        h.diagTv.text = "PC: " + (pcLink?.let { if (it.connected) "connected" + (if (it.engaged) " [ENG]" else "") else "down" } ?: "off") +
+        setIfChanged(h.telemTv, String.format(Locale.US, "H %.1fm   D %s   H.S. %.1f   V.S. %+.1f", t.altM, d, hs, -t.velD))   // one line in the top strip
+        if (h.isPanelOpen) h.diagTv.text = "PC: " + (pcLink?.let { if (it.connected) "connected" + (if (it.engaged) " [ENG]" else "") else "down" } ?: "off") +
             "   link: " + (link?.name ?: "none") + "   " + h.verTv.text
         if (showingMap && pilot.mode != Mode.ROUTE) mapPage?.setStatus(statusTv.text.toString())
     }
+
+    /** setText only when the text differs; returns true when it changed. */
+    private fun setIfChanged(tv: TextView, s: String): Boolean { if (tv.text.toString() == s) return false; tv.text = s; return true }
 
     private fun homeDistM(t: Telemetry): Double {
         val r = 6_371_000.0
@@ -507,7 +517,7 @@ class MainActivity : AppCompatActivity() {
                 d.onYuv = yuv@{ fmt, buf, w, h ->
                     if (isFinishing || isDestroyed) return@yuv
                     val now = System.currentTimeMillis()
-                    if (now - lastFrameMs < 90) return@yuv
+                    if (now - lastFrameMs < 50) return@yuv     // preview up to ~20 fps (was 11); the vision thread always takes the newest frame
                     lastFrameMs = now
                     val f = YuvConverter.toRgb(fmt, buf, w, h, 640, 360) { s -> Diag.d("vision", s) } ?: return@yuv
                     engine.submit(f)
@@ -548,7 +558,7 @@ class MainActivity : AppCompatActivity() {
                     overlay.headingDeg = t.yaw.toFloat(); overlay.fenceM = pilot.fenceM
                     tac?.let { th -> th.onTelemetry(t); th.fenceM = pilot.fenceM; th.invalidate() }
                     overlay.roster = if (pilot.mode == Mode.SCAN) pilot.rosterEntries else emptyList()
-                    telemTv?.text = String.format(Locale.US,
+                    if (hud?.isPanelOpen != false) telemTv?.text = String.format(Locale.US,
                         "alt %.1f m  v(N,E,D) %.1f %.1f %.1f  yaw %.0f  batt %d%%  gimbal %.0f  sats %d  %s%s\ncmd fwd %.2f right %.2f down %.2f yaw %.0f%s",
                         t.altM, t.velN, t.velE, t.velD, t.yaw, t.batteryPct, t.gimbalPitch, t.sats, if (t.flying) "FLYING" else "on ground", if (t.goingHome) " RTH" else "",
                         pilot.lastCmd.fwd, pilot.lastCmd.right, pilot.lastCmd.down, pilot.lastCmd.yawRate,
@@ -572,15 +582,22 @@ class MainActivity : AppCompatActivity() {
     }
 
     /** Draw one converted camera frame as the preview. */
+    // Two reusable preview bitmaps (the decoder thread fills the hidden one, the UI shows the other): the old code created a
+    // new 0.9 MB bitmap for every frame.
+    private val previewBmps = arrayOfNulls<Bitmap>(2); private var previewIdx = 0
     private fun showPreview(f: RgbFrame) {
-        val bmp = Bitmap.createBitmap(f.argb, f.w, f.h, Bitmap.Config.ARGB_8888)
-        runOnUiThread { simImg.visibility = View.VISIBLE; simImg.setImageBitmap(bmp) }
+        val i = previewIdx xor 1
+        var bmp = previewBmps[i]
+        if (bmp == null || bmp.width != f.w || bmp.height != f.h) { bmp = Bitmap.createBitmap(f.w, f.h, Bitmap.Config.ARGB_8888); previewBmps[i] = bmp }
+        bmp.setPixels(f.argb, 0, f.w, 0, 0, f.w, f.h)
+        previewIdx = i
+        runOnUiThread { if (simImg.visibility != View.VISIBLE) simImg.visibility = View.VISIBLE; simImg.setImageBitmap(bmp) }
     }
 
     private fun log(s: String) {
-        logLines.addFirst("${SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())} $s")
+        logLines.addFirst("${logClock.format(Date())} $s")
         while (logLines.size > 60) logLines.removeLast()
-        logTv?.text = logLines.joinToString("\n")
+        if (hud?.isPanelOpen != false) logTv?.text = logLines.joinToString("\n")   // the log lives in the Settings panel: no text layout while it is closed
     }
 
     // Either volume key is a hardware STOP.

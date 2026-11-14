@@ -15,19 +15,30 @@ class RgbFrame(val w: Int, val h: Int, val argb: IntArray, val tMs: Long)
 
 object YuvConverter {
     private var loggedFormat = false
+    private var src = ByteArray(0)
+    @Volatile var lastMs = 0L; private set
+    private var colX = IntArray(0); private var colSrcW = 0
     /** Convert a decoder YUV frame (planar I420 or semi-planar NV12) to a small ARGB frame by nearest-neighbour sampling. */
     fun toRgb(fmt: MediaFormat?, buf: ByteBuffer, srcW: Int, srcH: Int, dstW: Int, dstH: Int, onLog: (String) -> Unit): RgbFrame? {
         val color = try { fmt?.getInteger(MediaFormat.KEY_COLOR_FORMAT) ?: 21 } catch (e: Exception) { 21 }
         if (!loggedFormat) { loggedFormat = true; onLog("yuv frame ${srcW}x$srcH colorFormat=$color bytes=${buf.remaining()}") }
         val n = srcW * srcH
         if (buf.remaining() < n * 3 / 2) return null
-        val b = ByteArray(buf.remaining()).also { buf.duplicate().get(it) }
+        // One reusable source buffer + column table (the decoder calls this from a single thread): the old code allocated a
+        // fresh 1.4 MB array per frame and did two integer divisions per pixel.
+        val t0n = System.nanoTime()
+        val len = buf.remaining()
+        var b = src
+        if (b.size < len) { b = ByteArray(len); src = b }
+        buf.duplicate().get(b, 0, len)
+        if (colX.size != dstW || colSrcW != srcW) { colX = IntArray(dstW) { it * srcW / dstW }; colSrcW = srcW }
+        val cx = colX
         val planar = color == 19 // COLOR_FormatYUV420Planar; 21 = semi-planar (NV12); other values treated as semi-planar
         val out = IntArray(dstW * dstH)
         for (y in 0 until dstH) {
             val sy = y * srcH / dstH
             for (x in 0 until dstW) {
-                val sx = x * srcW / dstW
+                val sx = cx[x]
                 val yy = (b[sy * srcW + sx].toInt() and 0xFF)
                 val u: Int; val v: Int
                 if (planar) {
@@ -44,6 +55,7 @@ object YuvConverter {
                 out[y * dstW + x] = (0xFF shl 24) or (r shl 16) or (g shl 8) or bl
             }
         }
+        lastMs = (System.nanoTime() - t0n) / 1_000_000
         return RgbFrame(dstW, dstH, out, System.currentTimeMillis())
     }
 
@@ -59,10 +71,12 @@ class Detector(ctx: Context) {
     private val env = OrtEnvironment.getEnvironment()
     private val session: OrtSession
     var lastMs = 0L; private set
+    val backend: String
+    private val data = FloatArray(3 * Yolox.SIZE * Yolox.SIZE)     // reused every frame (was a fresh 2 MB array per frame)
     init {
         val bytes = ctx.assets.open("models/yolox_nano.onnx").readBytes()
-        val o = OrtSession.SessionOptions(); o.setIntraOpNumThreads(4)
-        session = env.createSession(bytes, o)
+        val p = OrtPick.create(env, bytes, "images", longArrayOf(1, 3, Yolox.SIZE.toLong(), Yolox.SIZE.toLong()), lo = 0f, hi = 255f)
+        session = p.session; backend = "${p.backend} (cpu ${p.cpuMs.toInt()} ms, xnnpack ${p.xnnMs.toInt()} ms)"
     }
 
     fun detect(f: RgbFrame, conf: Float = 0.35f): List<Det> {
@@ -70,7 +84,7 @@ class Detector(ctx: Context) {
         val S = Yolox.SIZE
         val scale = min(S.toFloat() / f.w, S.toFloat() / f.h)
         val nw = (f.w * scale).toInt(); val nh = (f.h * scale).toInt()
-        val data = FloatArray(3 * S * S) { 114f }              // letterbox grey, BGR order, 0..255 (YOLOX does no normalisation)
+        data.fill(114f)                                        // letterbox grey, BGR order, 0..255 (YOLOX does no normalisation)
         val plane = S * S
         for (y in 0 until nh) {
             val sy = min(f.h - 1, (y / scale).toInt())
@@ -103,14 +117,16 @@ class ReIdNet(ctx: Context) {
     private val env = OrtEnvironment.getEnvironment()
     private val session: OrtSession
     var lastMs = 0L; private set
+    val backend: String
+    private val buf = FloatArray(3 * ReIdPre.W * ReIdPre.H)       // reused for every crop
     init {
         val bytes = ctx.assets.open("models/osnet_x1_0_msdc.onnx").readBytes()
-        val o = OrtSession.SessionOptions(); o.setIntraOpNumThreads(4)
-        session = env.createSession(bytes, o)
+        val p = OrtPick.create(env, bytes, "images", longArrayOf(1, 3, ReIdPre.H.toLong(), ReIdPre.W.toLong()), lo = -2f, hi = 2f)
+        session = p.session; backend = "${p.backend} (cpu ${p.cpuMs.toInt()} ms, xnnpack ${p.xnnMs.toInt()} ms)"
     }
     fun embed(f: RgbFrame, d: Det): FloatArray? {
         val t0 = System.nanoTime()
-        val data = ReIdPre.cropChw(f, d) ?: return null
+        val data = ReIdPre.cropChw(f, d, buf) ?: return null
         OnnxTensor.createTensor(env, FloatBuffer.wrap(data), longArrayOf(1, 3, ReIdPre.H.toLong(), ReIdPre.W.toLong())).use { t ->
             session.run(mapOf("images" to t)).use { r ->
                 val e = (r[0].value as Array<FloatArray>)[0]
@@ -131,16 +147,19 @@ class DepthEstimator(ctx: Context) {
     var lastMs = 0L; private set
     var lastGrid: FloatArray? = null; private set
     private val W = 448; private val H = 252   // multiples of 14, 16:9
+    val backend: String
+    private val data = FloatArray(3 * W * H); private val flat = FloatArray(W * H)   // reused every run
+    private val mean = floatArrayOf(0.485f, 0.456f, 0.406f); private val std = floatArrayOf(0.229f, 0.224f, 0.225f)
     init {
         val bytes = ctx.assets.open("models/depth_anything_v2_small_q.onnx").readBytes()
-        val o = OrtSession.SessionOptions(); o.setIntraOpNumThreads(4)
-        session = env.createSession(bytes, o)
+        // Plain CPU on purpose: this model is 8-bit quantised, the least-proven path for the XNNPACK trial in OrtPick (a native
+        // crash there could not be caught). The two float models (detector, re-id) do run the trial.
+        session = env.createSession(bytes, OrtSession.SessionOptions().apply { setIntraOpNumThreads(4) }); backend = "cpu"
     }
 
     fun run(f: RgbFrame): ObstacleInfo {
         val t0 = System.nanoTime()
-        val data = FloatArray(3 * W * H); val plane = W * H
-        val mean = floatArrayOf(0.485f, 0.456f, 0.406f); val std = floatArrayOf(0.229f, 0.224f, 0.225f)
+        val plane = W * H
         for (y in 0 until H) { val sy = y * f.h / H
             for (x in 0 until W) {
                 val p = f.argb[sy * f.w + x * f.w / W]
@@ -152,7 +171,7 @@ class DepthEstimator(ctx: Context) {
         OnnxTensor.createTensor(env, FloatBuffer.wrap(data), longArrayOf(1, 3, H.toLong(), W.toLong())).use { t ->
             session.run(mapOf("pixel_values" to t)).use { r ->
                 val d = (r[0].value as Array<Array<FloatArray>>)[0]
-                val flat = FloatArray(W * H); for (y in 0 until H) System.arraycopy(d[y], 0, flat, y * W, W)
+                for (y in 0 until H) System.arraycopy(d[y], 0, flat, y * W, W)
                 val (info, grid) = ObstacleGrid.reduce(flat, W, H, norm, System.currentTimeMillis())
                 lastGrid = grid; lastMs = (System.nanoTime() - t0) / 1_000_000
                 return info
@@ -190,6 +209,9 @@ class PerceptionEngine(private val ctx: Context, private val onLog: (String) -> 
             try { detector = Detector(ctx); onLog("detector loaded") } catch (e: Throwable) { onLog("detector FAILED: ${e.message}") }
             try { depth = DepthEstimator(ctx); onLog("depth model loaded") } catch (e: Throwable) { onLog("depth model unavailable: ${e.message}") }
             try { reid = ReIdNet(ctx); onLog("re-id model loaded (OSNet x1.0)") } catch (e: Throwable) { onLog("re-id model unavailable, colour fallback: ${e.message}") }
+            Diag.d("perf", "backends: detector ${detector?.backend ?: "-"} | depth ${depth?.backend ?: "-"} | re-id ${reid?.backend ?: "-"}")
+            startDepthThread()
+            var perfT0 = System.currentTimeMillis(); var perfFrames = 0; var perfDet = 0L; var perfReid = 0L; var perfReidN = 0
             var lastDone: RgbFrame? = null; var n = 0
             while (running) {
                 val f = latest
@@ -198,7 +220,7 @@ class PerceptionEngine(private val ctx: Context, private val onLog: (String) -> 
                 val det = detector ?: continue
                 try {
                     val dets = det.detect(f)
-                    val nowMs = System.currentTimeMillis()
+                    val nowMs = System.currentTimeMillis(); val now0 = nowMs
                     val tracks = tracker.update(dets, nowMs)
                     // keep the fingerprint of every matched person fresh (32x64 crop) so FollowBehavior can re-lock by looks;
                     // only non-null results overwrite, so a frame-edge clip never wipes the last good fingerprint. PERF NOTE: this
@@ -222,7 +244,16 @@ class PerceptionEngine(private val ctx: Context, private val onLog: (String) -> 
                         lastReidMs = net.lastMs
                     }
                     lastDetMs = det.lastMs
-                    if (depthEnabled && depth != null && n % 3 == 0) { obstacle = depth!!.run(f); lastDepthMs = depth!!.lastMs }
+                    if (depthEnabled && depth != null) depthFrame = f      // the depth thread takes the newest frame; detection never waits for it
+                    perfFrames++; perfDet += det.lastMs
+                    if (now0 - perfT0 >= 15000) {                          // one measured line every 15 s for the lab log
+                        val rt = Runtime.getRuntime()
+                        Diag.d("perf", "vision %.1f fps | detect %d ms | re-id %s | depth %s | frame convert %d ms | %d person tracks | java heap %d MB".format(
+                            perfFrames * 1000f / (now0 - perfT0), perfDet / perfFrames.coerceAtLeast(1),
+                            if (reid != null) "$lastReidMs ms" else "colour", if (depthEnabled) "$lastDepthMs ms" else "off",
+                            YuvConverter.lastMs, tracker.tracks.count { it.cls == 0 && it.lostMs == 0L }, (rt.totalMemory() - rt.freeMemory()) / 1_048_576))
+                        perfT0 = now0; perfFrames = 0; perfDet = 0
+                    }
                     frames++
                     val now = System.currentTimeMillis()
                     if (fpsT0 == 0L) fpsT0 = now
@@ -233,4 +264,22 @@ class PerceptionEngine(private val ctx: Context, private val onLog: (String) -> 
         }, "perception").also { it.isDaemon = true }.start()
     }
     fun stop() { running = false }
+
+    @Volatile private var depthFrame: RgbFrame? = null
+    /** Depth is the slowest model: it runs on its own thread at <= 4 Hz on the newest frame, so the detector/tracker keep their pace. */
+    private fun startDepthThread() {
+        val d = depth ?: return
+        Thread({
+            var last: RgbFrame? = null
+            while (running) {
+                val f = depthFrame
+                if (!depthEnabled || f == null || f === last) { try { Thread.sleep(25) } catch (_: InterruptedException) {}; continue }
+                last = f
+                val t0 = System.currentTimeMillis()
+                try { obstacle = d.run(f); lastDepthMs = d.lastMs } catch (e: Throwable) { onLog("depth error: ${e.javaClass.simpleName}: ${e.message}"); Thread.sleep(500) }
+                val spent = System.currentTimeMillis() - t0
+                if (spent < 250) try { Thread.sleep(250 - spent) } catch (_: InterruptedException) {}
+            }
+        }, "depth").also { it.isDaemon = true }.start()
+    }
 }

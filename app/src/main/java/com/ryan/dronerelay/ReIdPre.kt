@@ -11,13 +11,14 @@ object ReIdPre {
     private val mean = floatArrayOf(0.485f, 0.456f, 0.406f)
     private val std = floatArrayOf(0.229f, 0.224f, 0.225f)
 
-    fun cropChw(f: RgbFrame, d: Det): FloatArray? {
+    fun cropChw(f: RgbFrame, d: Det, reuse: FloatArray? = null): FloatArray? {
         if (!ReID.bigEnough(f, d)) return null
         val x0 = (d.x1 * f.w).coerceIn(0f, f.w - 1f); val x1 = (d.x2 * f.w).coerceIn(0f, f.w.toFloat())
         val y0 = (d.y1 * f.h).coerceIn(0f, f.h - 1f); val y1 = (d.y2 * f.h).coerceIn(0f, f.h.toFloat())
         val cw = x1 - x0; val ch = y1 - y0
         if (cw < 12f || ch < 24f) return null
-        val out = FloatArray(3 * W * H); val plane = W * H
+        val plane = W * H
+        val out = if (reuse != null && reuse.size == 3 * plane) reuse else FloatArray(3 * plane)
         for (y in 0 until H) {
             val sy = (y0 + (y + 0.5f) * ch / H - 0.5f).coerceIn(0f, f.h - 1f)
             val ya = sy.toInt(); val yb = minOf(ya + 1, f.h - 1); val fy = sy - ya

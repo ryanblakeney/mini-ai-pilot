@@ -35,7 +35,12 @@ class Recorder(private val ctx: Context, private val onLog: (String) -> Unit) {
         Thread { onLog(if (upload(f)) "flight file uploaded to the lab server" else "upload failed (file kept on the phone: ${f.absolutePath})") }.start()
     }
 
-    private fun line(s: String) { synchronized(this) { if (recording) try { w?.write(s); w?.write("\n") } catch (_: Exception) {} } }
+    private var lastFlush = 0L
+    private fun line(s: String) { synchronized(this) { if (recording) try {
+        w?.write(s); w?.write("\n")
+        val now = System.currentTimeMillis()
+        if (now - lastFlush >= 2000) { lastFlush = now; w?.flush() }   // a crash or a pulled battery loses at most 2 s of the flight log
+    } catch (_: Exception) {} } }
 
     fun telemetry(t: Telemetry) {
         if (!recording || t.tMs - lastTele < 90) return   // ~10 Hz is plenty

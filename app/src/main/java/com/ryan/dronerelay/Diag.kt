@@ -15,7 +15,7 @@ import java.util.concurrent.LinkedBlockingQueue
  */
 object Diag {
     private const val SINK = "http://100.115.127.16:8233/log"
-    private val q = LinkedBlockingQueue<String>()
+    private val q = LinkedBlockingQueue<String>(5000)   // bounded: offer() drops when full instead of growing without limit
     private var spool: File? = null
     private var started = false
 
@@ -93,15 +93,38 @@ object Diag {
 
     private fun sendNow(msg: String) { post(msg) }
 
+    private const val SPOOL_MAX = 1_000_000L        // bytes kept for the next run when the lab server is unreachable
+    private const val OFFLINE_RETRY_MS = 30_000L    // after a failed post, do not touch the network again for this long
+
+    private fun spoolAppend(text: String) {
+        try {
+            val f = spool ?: return
+            if (f.length() > SPOOL_MAX) {               // keep the newest half: old noise goes first
+                val keep = f.readBytes().let { it.copyOfRange(it.size - (SPOOL_MAX / 2).toInt(), it.size) }
+                f.writeBytes(keep)
+            }
+            f.appendText(text + "\n")
+        } catch (_: Throwable) {}
+    }
+
     private fun sender() {
-        // resend anything a previous run could not deliver
-        try { spool?.takeIf { it.exists() && it.length() > 0 }?.let { f -> if (post("---- spooled from previous run ----\n" + f.readText())) f.delete() } } catch (_: Throwable) {}
+        // resend anything a previous run could not deliver (bounded: the spool is capped, see spoolAppend)
+        try { spool?.takeIf { it.exists() && it.length() > 0 }?.let { f ->
+            if (f.length() > 2 * SPOOL_MAX) f.writeBytes(f.readBytes().let { it.copyOfRange(it.size - SPOOL_MAX.toInt(), it.size) })
+            if (post("---- spooled from previous run ----\n" + f.readText())) f.delete() } } catch (_: Throwable) {}
+        var offlineUntil = 0L
         while (true) {
             val first = q.take()
             val batch = StringBuilder(first)
             Thread.sleep(300)
             while (true) { val n = q.poll() ?: break; batch.append('\n').append(n); if (batch.length > 200000) break }
-            if (!post(batch.toString())) { try { spool?.appendText(batch.toString() + "\n") } catch (_: Throwable) {} }
+            // Flying away from the lab network: every post would stall 3 s and the spool would fill with system-log noise.
+            // While offline keep only OUR lines (drop "[sys]"), write them to the capped spool, and retry the network every 30 s.
+            val now = System.currentTimeMillis()
+            if (now < offlineUntil || !post(batch.toString())) {
+                if (now >= offlineUntil) offlineUntil = now + OFFLINE_RETRY_MS
+                spoolAppend(batch.lineSequence().filter { !it.startsWith("[sys]") }.joinToString("\n"))
+            } else offlineUntil = 0L
         }
     }
 }
