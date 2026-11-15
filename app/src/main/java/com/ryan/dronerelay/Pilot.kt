@@ -2,6 +2,7 @@ package com.ryan.dronerelay
 
 import android.os.Handler
 import android.os.Looper
+import java.util.concurrent.Executors
 
 enum class Mode { MANUAL, HOLD, FOLLOW, POLICY, SCAN, ROUTE }
 
@@ -97,13 +98,20 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
         mode = m; onLog("mode -> $m"); recorder?.event("mode", m.name); post()
     }
 
+    /** Link writes from stop() are blocking socket I/O; the STOP button calls this on the Android main
+     *  thread, where sendVel(ZERO) threw NetworkOnMainThreadException (swallowed -> log noise). Same
+     *  off-caller-thread pattern as SimLink's control writes (single daemon thread keeps frame order). */
+    private val stopTx = Executors.newSingleThreadExecutor { r -> Thread(r, "pilot-stop").apply { isDaemon = true } }
+
     /** STOP: zero command, give the aircraft back to the remote's sticks. Always works, from any thread. */
     fun stop(reason: String) {
         val was = mode
         mode = Mode.MANUAL; run = false; route = null; routeIndex = -1
         val l = link
-        try { l?.sendVel(VelCmd.ZERO) } catch (_: Throwable) {}
-        try { l?.disableControl() } catch (_: Throwable) {}
+        stopTx.execute {
+            try { l?.sendVel(VelCmd.ZERO) } catch (_: Throwable) {}
+            try { l?.disableControl() } catch (_: Throwable) {}
+        }
         safety.reset(); lastCmd = VelCmd.ZERO
         if (was != Mode.MANUAL) onLog("STOP: $reason -> remote sticks have the aircraft")
         recorder?.event("stop", reason); post()
