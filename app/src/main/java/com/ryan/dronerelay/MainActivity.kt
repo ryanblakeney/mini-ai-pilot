@@ -471,6 +471,7 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var lastTeleWallMs = 0L
     private var lastVideoPackets = -1L; private var lastVideoWallMs = 0L
     private var tone: android.media.ToneGenerator? = null
+    private var toneFailLogged = false
 
     /** Who-is-flying pill + alert banner. Plays a short tone + haptic whenever WHO changes (mode-change awareness). */
     private fun updateAnnunciator() {
@@ -485,7 +486,7 @@ class MainActivity : AppCompatActivity() {
                 val tg = tone ?: android.media.ToneGenerator(android.media.AudioManager.STREAM_NOTIFICATION, 80)
                 tg.startTone(android.media.ToneGenerator.TONE_PROP_BEEP2, 250)
                 tone = tg                       // only cache a generator that actually worked
-            }
+            }.onFailure { if (!toneFailLogged) { toneFailLogged = true; Diag.d("hud", "annunciation tone unavailable: ${it.message}") } }
         }
         val home = if (t != null && t.homeSet) homeDistM(t) else null
         val nowB = System.currentTimeMillis()

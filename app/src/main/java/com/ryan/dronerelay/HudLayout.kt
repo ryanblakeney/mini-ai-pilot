@@ -497,7 +497,7 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
     /** Who is flying. Returns true when it CHANGED (caller plays the tone/haptic). */
     fun setAnnunciation(a: Annunciation): Boolean {
         val label = if (a.sim) a.label + "  ·  FC-SIM" else a.label
-        if (modePill.text.toString() != label) { modePill.text = label; (modePill.background as GradientDrawable).setColor(a.color.toInt()) }
+        if (modePill.text.toString() != label) { modePill.text = label; (modePill.background as GradientDrawable).setColor(a.color) }
         val changed = lastWho != null && lastWho != a.who
         lastWho = a.who
         return changed

@@ -12,12 +12,12 @@ enum class Who { NO_LINK, PILOT, APP, PC, RETURNING }
 
 data class Annunciation(val who: Who, val label: String, val sim: Boolean) {
     /** ARGB background; text is always white on these (all >= 4.5:1 against white). */
-    val color: Long get() = when (who) {
-        Who.NO_LINK -> 0xFF5A5A5A
-        Who.PILOT -> 0xFF3A3F47      // calm: the human has the sticks
-        Who.APP -> 0xFF0B6E4F        // green: the app is flying
-        Who.PC -> 0xFF5B2A86         // purple: the laptop is flying
-        Who.RETURNING -> 0xFFB35C00  // amber: automatic return in progress
+    val color: Int get() = when (who) {
+        Who.NO_LINK -> 0xFF5A5A5A.toInt()
+        Who.PILOT -> 0xFF3A3F47.toInt()       // calm: the human has the sticks
+        Who.APP -> 0xFF0B6E4F.toInt()         // green: the app is flying
+        Who.PC -> 0xFF5B2A86.toInt()          // purple: the laptop is flying
+        Who.RETURNING -> 0xFFB35C00.toInt()   // amber: automatic return in progress
     }
 }
 
