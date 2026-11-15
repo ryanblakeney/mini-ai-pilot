@@ -775,6 +775,7 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
                     if (i >= 0) {                                   // a waypoint: grab it NOW (68 dp target), select it, drag on movement
                         gesture = 1; gIdx = i; downX = e.x; downY = e.y; fingerX = e.x; fingerY = e.y
                         grabDX = p[i].x - e.x; grabDY = p[i].y - e.y; dragging = false; undoPushed = false; lift = 0f
+                        dragLat = wps[i].lat; dragLon = wps[i].lon   // seed at grab: updatePin may never succeed (null projection)
                         if (selectedWp != i) { selectedWp = i; refreshWpStrip() }
                         haptic(mv, android.view.HapticFeedbackConstants.VIRTUAL_KEY); mv.postInvalidate()
                         return true
