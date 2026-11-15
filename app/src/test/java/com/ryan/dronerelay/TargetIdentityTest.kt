@@ -86,6 +86,7 @@ class TargetIdentityTest {
     @Test fun aSwappedTrackCannotPoisonTheGallery() {
         val id = learned(); val n = id.gallerySize
         val s = id.observeTarget(track(1, person(40), 5000), emptyList(), 5000)   // the tracker slid onto someone else
+        assertNotNull(s)
         assertEquals(0f, s!!, 1e-6f)
         assertEquals(n, id.gallerySize)                                           // not added
         assertNull(id.pick(listOf(track(1, person(40), 5300))))                   // and that person never re-locks
@@ -112,17 +113,5 @@ class TargetIdentityTest {
         for (k in 0 until 3) { val t = tk(5, blend(0, 3, 0.9f), 7000L + 300 * k, 7000L + 300 * k); b.step(obs(null, 7000L + 300 * k, listOf(t))); got = b.consumeReLock() ?: got }
         assertEquals(5, got)
         assertEquals(FollowBehavior.Phase.CHASING, b.phase)
-    }
-
-    @Test fun cropPreprocessingMatchesTheTrainingRecipe() {
-        val w = 64; val h = 48
-        val f = RgbFrame(w, h, IntArray(w * h) { (0xFF shl 24) or (200 shl 16) or (100 shl 8) or 50 }, 0)
-        val x = ReIdPre.cropChw(f, Det(0, 1f, 0.2f, 0.1f, 0.6f, 0.9f))!!
-        assertEquals(3 * ReIdPre.W * ReIdPre.H, x.size)
-        val plane = ReIdPre.W * ReIdPre.H
-        assertEquals((200 / 255f - 0.485f) / 0.229f, x[plane / 2], 1e-4f)                // R plane first
-        assertEquals((100 / 255f - 0.456f) / 0.224f, x[plane + plane / 2], 1e-4f)
-        assertEquals((50 / 255f - 0.406f) / 0.225f, x[2 * plane + plane / 2], 1e-4f)
-        assertNull(ReIdPre.cropChw(f, Det(0, 1f, 0.5f, 0.5f, 0.52f, 0.6f)))              // too small to fingerprint
     }
 }

@@ -10,9 +10,9 @@ import org.junit.Test
  * sim(look(3), look(5)) ~ 0.317, both < ReID.matchMin (see ReidTest/SearchFollowTest for the measurements).
  */
 class PreEngageReFinderTest {
-    private fun track(id: Int, h: Float = 0.5f, emb: FloatArray? = null, hits: Int = 3): Track {
+    private fun track(id: Int, h: Float = 0.5f, emb: FloatArray? = null, hits: Int = 3, embMs: Long = 0L): Track {
         val tr = Track(id, 0, Det(0, 1f, 0.4f, 0.5f - h / 2, 0.6f, 0.5f + h / 2), 0, 1000)
-        tr.hits = hits; tr.embedding = emb; return tr
+        tr.hits = hits; tr.embedding = emb; tr.embMs = embMs; return tr
     }
     private fun look(i: Int) = FloatArray(54) { k -> when (k) { i -> 1f; (i + 1) % 54 -> -1f; else -> 0f } }
 
@@ -25,9 +25,9 @@ class PreEngageReFinderTest {
         val f = PreEngageReFinder()
         assertNull(f.observe(listOf(track(1, emb = look(3))), 1))    // capture the identity
         assertNull(f.observe(emptyList(), 1))                        // lost, nobody on screen
-        assertNull(f.observe(listOf(track(7, emb = look(3))), 1))    // same LOOK, new track id: match 1 of 3 (never on a single frame)
-        assertNull(f.observe(listOf(track(7, emb = look(3))), 1))    // 2 of 3
-        assertEquals(7, f.observe(listOf(track(7, emb = look(3))), 1))  // 3 in a row -> re-found
+        assertNull(f.observe(listOf(track(7, emb = look(3), embMs = 1000)), 1))   // same LOOK, new track id: match 1 of 3 (never on a single frame)
+        assertNull(f.observe(listOf(track(7, emb = look(3), embMs = 1300)), 1))   // 2 of 3
+        assertEquals(7, f.observe(listOf(track(7, emb = look(3), embMs = 1600)), 1))  // 3 in a row -> re-found
         assertNull(f.observe(listOf(track(7, emb = look(3))), 7))    // caller applied id 7: adopted, fires exactly once
         assertNull(f.observe(listOf(track(7, emb = look(3))), 7))
     }
@@ -69,7 +69,7 @@ class PreEngageReFinderTest {
         assertNull(f.observe(emptyList(), -1))                              // deselected
         assertNull(f.observe(listOf(track(7, emb = look(3))), -1))           // a look-alike alone must not be picked without a selection
         assertNull(f.observe(listOf(track(9, emb = look(5))), 9))            // fresh selection behaves like a fresh capture
-        assertNull(f.observe(listOf(track(11, emb = look(5))), 9)); assertNull(f.observe(listOf(track(11, emb = look(5))), 9))
-        assertEquals(11, f.observe(listOf(track(11, emb = look(5))), 9))     // ... and the re-find works for the new identity
+        assertNull(f.observe(listOf(track(11, emb = look(5), embMs = 1000)), 9)); assertNull(f.observe(listOf(track(11, emb = look(5), embMs = 1300)), 9))
+        assertEquals(11, f.observe(listOf(track(11, emb = look(5), embMs = 1600)), 9))  // ... and the re-find works for the new identity
     }
 }

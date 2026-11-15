@@ -72,6 +72,19 @@ class TacticalHudRenderTest {
         hud.draw(Canvas(bmp))
         FileOutputStream(File(dir, name)).use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
         assertTrue(File(dir, name).length() > 10_000)
+        if (!lost) {
+            // alignment, not just "something was drawn": the LOCKED bracket must land on the box's fitted-rect corner.
+            // The bracket stroke is lockCol rgb(40,230,140); the sim's cyan cone behind it has blue 255, so a tight
+            // green-only window around the expected top-left can only pass if HUD and picture share the one AspectFit rect.
+            val fr = AspectFit.rect(w, h, AspectFit.ASPECT)
+            val ex = Math.round(fr[0] + cone.x1 * fr[2]); val ey = Math.round(fr[1] + cone.y1 * fr[3])
+            var stroke = false
+            for (dy in -3..3) for (dx in -3..3) {
+                val px = bmp.getPixel((ex + dx).coerceIn(0, w - 1), (ey + dy).coerceIn(0, h - 1))
+                if (Color.red(px) in 0..120 && Color.green(px) > 160 && Color.blue(px) in 60..210) stroke = true
+            }
+            assertTrue("target bracket must land within 3 px of the fitted-picture corner ($ex,$ey)", stroke)
+        }
     }
 
     @Test fun coverFollowing() = render(960, 411, "tac_cover.png", lost = false)
