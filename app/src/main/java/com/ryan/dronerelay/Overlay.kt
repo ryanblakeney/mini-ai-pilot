@@ -22,6 +22,7 @@ class AspectFrame(ctx: Context) : FrameLayout(ctx) {
  */
 class AspectFit(ctx: Context, private val aspect: Float) : FrameLayout(ctx) {
     companion object {
+        const val ASPECT = 16f / 9f   // the camera picture aspect; the ONLY place it is spelled out
         /** [left, top, width, height] of the fitted rectangle inside a w x h area. */
         fun rect(w: Int, h: Int, aspect: Float): IntArray {
             if (w <= 0 || h <= 0) return intArrayOf(0, 0, 0, 0)

@@ -58,10 +58,12 @@ class MainActivity : AppCompatActivity() {
     private val server = TelemetryServer()
     private var pcLink: PcLink? = null
     private val logLines = ArrayDeque<String>()
+    private val logLock = Any()   // log() runs on the UI thread AND link-callback threads: logClock (not thread-safe) + logLines live behind this one lock
     @Volatile private var thermal = 0          // PowerManager.THERMAL_STATUS_*: 0 none .. 2 moderate, 3 severe, 4+ critical
     private var phoneBattPct: Int? = null
     private var lastPhoneBattMs = 0L
     private val logClock = SimpleDateFormat("HH:mm:ss", Locale.US)
+    private var thermalListener: android.os.PowerManager.OnThermalStatusChangedListener? = null   // registered API 29+, unregistered in onDestroy
     private var lastUi = 0L
     private var lastFrameMs = 0L
     private lateinit var pilot: Pilot
@@ -104,7 +106,10 @@ class MainActivity : AppCompatActivity() {
             overlay.tracks = tracks; overlay.dets = dets; overlay.targetId = pilot.targetId; overlay.goalFt = pilot.followFt
             tac?.let { th -> th.tracks = tracks; th.targetId = pilot.targetId; th.following = pilot.engaged && pilot.mode == Mode.FOLLOW }
             runOnUiThread {
-                if (hud?.isPanelOpen != false) visionTv?.text = stats + (ob?.let { "  obstacle F%.2f L%.2f R%.2f".format(it.front, it.left, it.right) } ?: "  (no depth)")
+                // frozen depth after depthEnabled=false must not read as live (same age rule as the safety layer:
+                // Vision stamps ObstacleInfo.tMs with System.currentTimeMillis, gate = SafetyConfig.OBSTACLE_MAX_AGE_MS)
+                val freshOb = ob?.takeIf { System.currentTimeMillis() - it.tMs <= SafetyConfig.OBSTACLE_MAX_AGE_MS }
+                if (hud?.isPanelOpen != false) visionTv?.text = stats + (freshOb?.let { "  obstacle F%.2f L%.2f R%.2f".format(it.front, it.left, it.right) } ?: "  (no depth)")
                 overlay.invalidate(); tac?.invalidate()
             }
         }
@@ -112,14 +117,16 @@ class MainActivity : AppCompatActivity() {
 
         if (useFlyLayout) buildFlyHud() else buildLegacyUi()
         if (android.os.Build.VERSION.SDK_INT >= 29) runCatching {
-            (getSystemService(POWER_SERVICE) as android.os.PowerManager).addThermalStatusListener(mainExecutor) { st ->
+            val tl = android.os.PowerManager.OnThermalStatusChangedListener { st ->
                 if (st != thermal) { thermal = st; engine.thermalLevel = st; Diag.d("perf", "phone thermal status $st (0 none, 2 moderate, 3 severe, 4+ critical)") }
             }
-        }
+            (getSystemService(POWER_SERVICE) as android.os.PowerManager).addThermalStatusListener(mainExecutor, tl)
+            thermalListener = tl   // kept so onDestroy can unregister (leak-free activity recreate)
+        }.onFailure { Diag.d("perf", "thermal listener unavailable: ${it.message}") }   // silent failure = thermal back-off never works
         server.start()
         pcLink = PcLink({ link }, { s -> Diag.d("pc", s); runOnUiThread { log(s) } }, { pilot.engaged })
         pcLink!!.start()
-        logTv?.text = logLines.joinToString("\n")
+        synchronized(logLock) { logTv?.text = logLines.joinToString("\n") }
         Diag.d("ui", "MainActivity created (" + (if (useFlyLayout) "fly hud" else "legacy") + ")")
         refreshButtons()
     }
@@ -132,7 +139,7 @@ class MainActivity : AppCompatActivity() {
         // The camera picture is 16:9 but the Fold 7 screens are not (cover ~21:9, inner ~10:9). The picture, the detection
         // boxes and tap-to-pick must share ONE fitted rectangle, or boxes and taps land beside the person (review 2026-11-13).
         val video = FrameLayout(this).apply { setBackgroundColor(android.graphics.Color.BLACK) }
-        val fit = AspectFit(this, 16f / 9f)
+        val fit = AspectFit(this, AspectFit.ASPECT)
         simImg.scaleType = ImageView.ScaleType.FIT_XY
         fit.addView(tex, FrameLayout.LayoutParams(-1, -1))
         fit.addView(simImg, FrameLayout.LayoutParams(-1, -1))
@@ -169,7 +176,7 @@ class MainActivity : AppCompatActivity() {
         h.setVideo(video)
         // Wire the shared fields onto HUD widgets so every existing handler keeps working unchanged.
         hud = h
-        h.onPanelOpen = { logTv?.text = logLines.joinToString("\n") }
+        h.onPanelOpen = { synchronized(logLock) { logTv?.text = logLines.joinToString("\n") } }
         statusTv = h.statusTv
         telemTv = h.panelTelemTv          // the full monospace dump lives inside the settings panel
         visionTv = h.visionTv
@@ -609,22 +616,33 @@ class MainActivity : AppCompatActivity() {
     }
 
     /** Draw one converted camera frame as the preview. */
-    // Two reusable preview bitmaps (the decoder thread fills the hidden one, the UI shows the other): the old code created a
-    // new 0.9 MB bitmap for every frame.
-    private val previewBmps = arrayOfNulls<Bitmap>(2); private var previewIdx = 0
+    // Three reusable preview bitmaps (the decoder thread fills the hidden one, the UI shows a newer one): the old code created a
+    // new 0.9 MB bitmap for every frame. 3 slots, not 2: a hardware-accelerated draw can lag a frame or two behind, so the slot
+    // being written must be one the UI cannot still be rendering. A slot is CLAIMED (previewBusy) before setPixels and released
+    // on the next Choreographer frame, by which time the RenderThread has consumed the previous upload — all busy = drop frame.
+    private val previewBmps = arrayOfNulls<Bitmap>(3); private var previewIdx = 0
+    private val previewBusy = java.util.concurrent.atomic.AtomicIntegerArray(3)   // 1 = slot posted, RenderThread may still own it (AtomicBooleanArray is absent from android.jar)
     private fun showPreview(f: RgbFrame) {
-        val i = previewIdx xor 1
+        val i = (1..3).map { (previewIdx + it) % 3 }.firstOrNull { previewBusy.compareAndSet(it, 0, 1) } ?: return
+        previewIdx = i
         var bmp = previewBmps[i]
         if (bmp == null || bmp.width != f.w || bmp.height != f.h) { bmp = Bitmap.createBitmap(f.w, f.h, Bitmap.Config.ARGB_8888); previewBmps[i] = bmp }
         bmp.setPixels(f.argb, 0, f.w, 0, 0, f.w, f.h)
-        previewIdx = i
-        runOnUiThread { if (simImg.visibility != View.VISIBLE) simImg.visibility = View.VISIBLE; simImg.setImageBitmap(bmp) }
+        runOnUiThread {
+            if (simImg.visibility != View.VISIBLE) simImg.visibility = View.VISIBLE
+            simImg.setImageBitmap(bmp)
+            android.view.Choreographer.getInstance().postFrameCallback { previewBusy.set(i, 0) }   // released next frame
+        }
     }
 
     private fun log(s: String) {
-        logLines.addFirst("${logClock.format(Date())} $s")
-        while (logLines.size > 60) logLines.removeLast()
-        if (hud?.isPanelOpen != false) logTv?.text = logLines.joinToString("\n")   // the log lives in the Settings panel: no text layout while it is closed
+        val snapshot = synchronized(logLock) {
+            logLines.addFirst("${logClock.format(Date())} $s")
+            while (logLines.size > 60) logLines.removeLast()
+            if (hud?.isPanelOpen != false) logLines.joinToString("\n") else null
+        }
+        if (snapshot != null) runOnUiThread { logTv?.text = snapshot }   // view write always on the UI thread (link callbacks log off-main); lock not held
+        // the log lives in the Settings panel: no text layout while it is closed
     }
 
     // Either volume key is a hardware STOP.
@@ -640,5 +658,5 @@ class MainActivity : AppCompatActivity() {
     }
     override fun onPause() { super.onPause(); autoRecState.pause(); mapPage?.pauseMap(); if (pilot.engaged) pilot.stop("app left the screen"); pcLink?.stopAll("app left the screen") }
     override fun onResume() { super.onResume(); mapPage?.resumeMap() }
-    override fun onDestroy() { pilot.stop("app closing"); pcLink?.stop(); recorder.stop(); engine.stop(); mapPage?.cancelTileSave(); tone?.release(); super.onDestroy(); link?.disconnect(); server.stop() }
+    override fun onDestroy() { pilot.stop("app closing"); pcLink?.stop(); recorder.stop(); engine.stop(); mapPage?.cancelTileSave(); tone?.release(); if (android.os.Build.VERSION.SDK_INT >= 29) runCatching { thermalListener?.let { (getSystemService(POWER_SERVICE) as android.os.PowerManager).removeThermalStatusListener(it) } }; thermalListener = null; super.onDestroy(); link?.disconnect(); server.stop() }
 }

@@ -49,6 +49,8 @@ object ScanBehavior : Behavior {
  * sweep runs until the search budget expires, and the budget replaces the old give-up timeout.
  * WRONG PERSON: while chasing, if the target's fingerprint stops matching the one captured at lock ([ReID.swapBelow] for [swapAfter]
  * consecutive steps — the byte-tracker swapped identity on a crossing) the behaviour drops into the search plan with the same look.
+ * Once tracks carry timestamped embeddings (every real frame from Perception), the stricter [swapAfterNewEmb] applies instead: each
+ * counted step is then a fresh distinct embedding, so fewer consecutive mismatches already prove the swap.
  */
 class FollowBehavior(
     private val desiredM: () -> Float = { 4.5f },
@@ -62,8 +64,8 @@ class FollowBehavior(
     private val exitTurnDeg: Float = 60f,
     @Deprecated("ignored, kept for API compat; SCAN sweeps until searchBudgetMs expires") private val scanDeg: Float = 360f,
     private val searchBudgetMs: Long = 30000,
-    private val reLockMinH: Float = 0.08f, private val reLockHits: Int = 2,
     private val swapAfter: Int = 5,
+    private val swapAfterNewEmb: Int = 3,
 ) : Behavior {
     override val name = "follow"
 
@@ -76,7 +78,7 @@ class FollowBehavior(
     @Volatile private var wantCls = -1                 // class of the person we locked onto
     /** Who the target is: gallery of looks + known bystanders + the multi-frame re-lock decision ([TargetIdentity]). */
     val identity = TargetIdentity()
-    private var lastSwapEmbMs = -1L
+    @Volatile private var lastSwapEmbMs = -1L   // step() writes (pilot thread), resetIdentity() resets (UI thread)
     @Volatile private var lastTarget: Track? = null    // last followed Track object (lives in the tracker, keeps exitSide/vx after loss)
     @Volatile internal var phase = Phase.CHASING; private set
     @Volatile private var phaseStartMs = 0L
@@ -112,7 +114,7 @@ class FollowBehavior(
                         lastSwapEmbMs = t.embMs
                         lowSimStreak = if (sc < ReID.swapBelowFor(te)) lowSimStreak + 1 else 0
                     }
-                    if (lowSimStreak >= (if (t.embMs == 0L) swapAfter else 3)) seen = false   // identity swap: treat as lost, the gallery stays
+                    if (lowSimStreak >= (if (t.embMs == 0L) swapAfter else swapAfterNewEmb)) seen = false   // identity swap: treat as lost, the gallery stays
                 }
             }
         }
