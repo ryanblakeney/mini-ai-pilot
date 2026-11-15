@@ -830,9 +830,9 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
 
         private fun endGesture(mv: MapView, commit: Boolean) {
             val g = gesture; val idx = gIdx; val wasDragging = dragging
-            val lat = dragLat; val lon = dragLon
+            val lat = dragLat; val lon = dragLon; val valid = dragIdx >= 0
             cancelDrag()
-            if (commit && wasDragging && g == 1) {
+            if (commit && wasDragging && g == 1 && valid) {
                 val wps = plan?.waypoints
                 if (wps != null && idx in wps.indices) emit(RouteEditor.moved(wps, idx, lat, lon))
                 haptic(mv, android.view.HapticFeedbackConstants.VIRTUAL_KEY)
