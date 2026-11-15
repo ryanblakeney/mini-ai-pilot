@@ -972,7 +972,7 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
                 val sp = pts(p, wp)
                 // midpoint handles: drag (or tap) to add a waypoint on that leg. Hidden while running and while a pin is in the air.
                 if (!running && dragIdx < 0 && wp.size in 2 until RouteLimits.MAX_WAYPOINTS) {
-                    for ((_, h) in MapHit.midpoints(sp, dp(MapHit.MIN_SEGMENT_FOR_HANDLE_DP).toFloat())) {
+                    for ((_, h) in MapHit.midpoints(sp, dp(MapHit.MIN_SEGMENT_FOR_HANDLE_DP))) {
                         paint.style = Paint.Style.FILL; paint.color = Color.argb(70, 0, 0, 0); c.drawCircle(h.x, h.y + dp(1), dp(9).toFloat(), paint)
                         paint.color = Color.argb(235, 255, 255, 255); c.drawCircle(h.x, h.y, dp(8).toFloat(), paint)
                         paint.style = Paint.Style.STROKE; paint.strokeWidth = dp(2).toFloat(); paint.color = Color.rgb(200, 40, 40)
