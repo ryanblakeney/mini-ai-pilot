@@ -262,9 +262,9 @@ class DjiLink(private val ctx: Context) : FlightLink {
         if (!simGate.permitStick(simGate.simConfirmed, controlOn)) { refuseStick(); return false }
         val f = fc() ?: return false
         if (groundMode) { try { f.rollPitchCoordinateSystem = FlightCoordinateSystem.BODY; groundMode = false } catch (_: Throwable) { return false } }
-        // DJI BODY + VELOCITY (guide table): the roll field is the forward (X) axis and the pitch field is the right (Y) axis;
-        // throttle positive = UP (our cmd.down is DOWN-positive, hence -down); yaw positive = clockwise deg/s. Code below matches.
-        f.sendVirtualStickFlightControlData(FlightControlData(cmd.fwd, cmd.right, cmd.yawRate, -cmd.down), null)
+        // DJI BODY + VELOCITY: pitch (arg 1) = right (Y), roll (arg 2) = forward (X). Mapping lives in DjiAxes (unit-tested).
+        val a = DjiAxes.body(cmd.fwd, cmd.right, cmd.down, cmd.yawRate)
+        f.sendVirtualStickFlightControlData(FlightControlData(a[0], a[1], a[2], a[3]), null)
         return true
     }
 
@@ -272,8 +272,9 @@ class DjiLink(private val ctx: Context) : FlightLink {
         if (!simGate.permitStick(simGate.simConfirmed, controlOn)) { refuseStick(); return false }
         val f = fc() ?: return false
         if (!groundMode) { try { f.rollPitchCoordinateSystem = FlightCoordinateSystem.GROUND; groundMode = true } catch (_: Throwable) { return false } }
-        // GROUND + VELOCITY (guide table): roll+ = north, pitch+ = east; throttle positive = UP so throttle = -vd (vd is down-positive).
-        f.sendVirtualStickFlightControlData(FlightControlData(vn, ve, yawRate, -vd), null)
+        // GROUND + VELOCITY: pitch (arg 1) = east, roll (arg 2) = north. Mapping lives in DjiAxes (unit-tested).
+        val a = DjiAxes.ground(vn, ve, vd, yawRate)
+        f.sendVirtualStickFlightControlData(FlightControlData(a[0], a[1], a[2], a[3]), null)
         return true
     }
 
