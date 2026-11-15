@@ -62,7 +62,6 @@ class FollowBehavior(
     private val exitTurnDeg: Float = 60f,
     @Deprecated("ignored, kept for API compat; SCAN sweeps until searchBudgetMs expires") private val scanDeg: Float = 360f,
     private val searchBudgetMs: Long = 30000,
-    private val reLockMinH: Float = 0.08f, private val reLockHits: Int = 2,
     private val swapAfter: Int = 5,
 ) : Behavior {
     override val name = "follow"
@@ -76,7 +75,7 @@ class FollowBehavior(
     @Volatile private var wantCls = -1                 // class of the person we locked onto
     /** Who the target is: gallery of looks + known bystanders + the multi-frame re-lock decision ([TargetIdentity]). */
     val identity = TargetIdentity()
-    private var lastSwapEmbMs = -1L
+    @Volatile private var lastSwapEmbMs = -1L   // step() writes (pilot thread), resetIdentity() resets (UI thread)
     @Volatile private var lastTarget: Track? = null    // last followed Track object (lives in the tracker, keeps exitSide/vx after loss)
     @Volatile internal var phase = Phase.CHASING; private set
     @Volatile private var phaseStartMs = 0L
