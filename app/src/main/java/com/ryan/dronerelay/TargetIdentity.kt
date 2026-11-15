@@ -82,18 +82,18 @@ class TargetIdentity(
     @Synchronized fun pick(cands: List<Track>, excludeId: Int = -1): Track? {
         if (gallery.isEmpty()) return null
         val wc = if (cls >= 0) cls else 0
-        var bestT: Track? = null; var bs = -2f; var second = -2f
+        var bestT: Track? = null; var bestE: FloatArray? = null; var bs = -2f; var second = -2f
         for (c in cands) {
             if (c.id == excludeId || c.cls != wc || c.box.h < minH || c.hits < minHits) continue
             val e = c.embedding ?: continue
             if (e.size != gallery[0].size) continue
             val s = best(gallery, e)
             c.idScore = s
-            if (s > bs) { second = bs; bs = s; bestT = c } else if (s > second) second = s
+            if (s > bs) { second = bs; bs = s; bestT = c; bestE = e } else if (s > second) second = s
         }
         val b = bestT
-        if (b == null) { streak.clear(); lastReport = "no usable candidate in view"; return null }
-        val e = b.embedding!!
+        val e = bestE
+        if (b == null || e == null) { streak.clear(); lastReport = "no usable candidate in view"; return null }
         val neg = best(negatives, e)
         val need = ReID.matchMinFor(e)
         val why = when {
