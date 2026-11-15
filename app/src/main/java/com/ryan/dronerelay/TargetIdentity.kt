@@ -92,7 +92,7 @@ class TargetIdentity(
             if (s > bs) { second = bs; bs = s; bestT = c; bestE = e } else if (s > second) second = s
         }
         val b = bestT
-        val e = if (b != null) bestE else null
+        val e = bestE
         if (b == null || e == null) { streak.clear(); lastReport = "no usable candidate in view"; return null }
         val neg = best(negatives, e)
         val need = ReID.matchMinFor(e)
