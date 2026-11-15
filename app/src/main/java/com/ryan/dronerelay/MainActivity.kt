@@ -303,12 +303,14 @@ class MainActivity : AppCompatActivity() {
         updateAnnunciator()
         setIfChanged(h.batteryTv, "${t.batteryPct}%")
         setIfChanged(h.satsTv, "GPS ${t.sats}")
-        val sig = dji?.let { d ->
+        val dj = dji
+        val noVideo = dj?.let { d ->
             val now = System.currentTimeMillis()
             if (d.videoPackets != lastVideoPackets) { lastVideoPackets = d.videoPackets; lastVideoWallMs = now }
-            if (now - lastVideoWallMs < 2000) "VIDEO" else "NO VIDEO"
-        } ?: "SIM"
-        if (setIfChanged(h.signalTv, sig)) h.signalTv.setTextColor(if (h.signalTv.text == "NO VIDEO") android.graphics.Color.rgb(255, 90, 90) else android.graphics.Color.WHITE)
+            now - lastVideoWallMs >= 2000
+        } ?: false
+        val sig = if (dj == null) "SIM" else if (noVideo) "NO VIDEO" else "VIDEO"
+        if (setIfChanged(h.signalTv, sig)) h.signalTv.setTextColor(if (noVideo) android.graphics.Color.rgb(255, 90, 90) else android.graphics.Color.WHITE)
         h.recDotTv.visibility = if (recorder.recording) View.VISIBLE else View.INVISIBLE
         val hs = sqrt(t.velN * t.velN + t.velE * t.velE)
         val d = if (t.homeSet) "%.0fm".format(homeDistM(t)) else "--"
@@ -471,8 +473,8 @@ class MainActivity : AppCompatActivity() {
     private var tone: android.media.ToneGenerator? = null
 
     /** Who-is-flying pill + alert banner. Plays a short tone + haptic whenever WHO changes (mode-change awareness). */
-    private fun updateAnnunciator() = runOnUiThread {
-        val h = hud ?: return@runOnUiThread
+    private fun updateAnnunciator() {
+        val h = hud ?: return
         val t = pilot.tele
         val age = if (lastTeleWallMs == 0L) null else System.currentTimeMillis() - lastTeleWallMs
         val linkUp = link != null && age != null && age <= HudState.STALE_MS
