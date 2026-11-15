@@ -619,11 +619,17 @@ class MainActivity : AppCompatActivity() {
     // Three reusable preview bitmaps (the decoder thread fills the hidden one, the UI shows a newer one): the old code created a
     // new 0.9 MB bitmap for every frame. 3 slots, not 2: a hardware-accelerated draw can lag a frame or two behind, so the slot
     // being written must be one the UI cannot still be rendering. A slot is CLAIMED (previewBusy) before setPixels and released
-    // on the next Choreographer frame, by which time the RenderThread has consumed the previous upload — all busy = drop frame.
+    // on the next Choreographer frame — normally after the previous draw pass, but the API gives no draw-completion guarantee:
+    // worst case under a GPU stall is a torn preview frame, never freed pixels (the Bitmap object stays referenced) — all busy = drop frame.
     private val previewBmps = arrayOfNulls<Bitmap>(3); private var previewIdx = 0
     private val previewBusy = java.util.concurrent.atomic.AtomicIntegerArray(3)   // 1 = slot posted, RenderThread may still own it (AtomicBooleanArray is absent from android.jar)
+    private var lastPreviewDropLogMs = 0L   // decoder-thread-only throttle for the all-slots-busy drop log
     private fun showPreview(f: RgbFrame) {
-        val i = (1..3).map { (previewIdx + it) % 3 }.firstOrNull { previewBusy.compareAndSet(it, 0, 1) } ?: return
+        var i = -1
+        for (k in 1..3) { val cand = (previewIdx + k) % 3; if (previewBusy.compareAndSet(cand, 0, 1)) { i = cand; break } }
+        if (i < 0) { val now = System.currentTimeMillis()
+            if (now - lastPreviewDropLogMs > 5000) { lastPreviewDropLogMs = now; Diag.d("preview", "dropped frame: all 3 preview slots busy (GPU jank?)") }
+            return }
         previewIdx = i
         var bmp = previewBmps[i]
         if (bmp == null || bmp.width != f.w || bmp.height != f.h) { bmp = Bitmap.createBitmap(f.w, f.h, Bitmap.Config.ARGB_8888); previewBmps[i] = bmp }
