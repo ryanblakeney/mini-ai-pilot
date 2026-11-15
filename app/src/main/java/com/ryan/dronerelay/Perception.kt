@@ -105,6 +105,7 @@ class Detector(ctx: Context) {
             }
         }
     }
+    fun close() { try { session.close() } catch (_: Throwable) {} }
 }
 
 /**
@@ -137,6 +138,7 @@ class ReIdNet(ctx: Context) {
             }
         }
     }
+    fun close() { try { session.close() } catch (_: Throwable) {} }
 }
 
 /** Depth Anything V2 Small (Apache-2.0, 8-bit quantised) -> relative depth -> 3x5 obstacle grid. Optional: skipped if the model file is absent. */
@@ -178,6 +180,7 @@ class DepthEstimator(ctx: Context) {
             }
         }
     }
+    fun close() { try { session.close() } catch (_: Throwable) {} }
 }
 
 /** Runs the models off the video thread: newest frame wins, older frames are dropped, so latency never builds up. */
@@ -186,9 +189,9 @@ class PerceptionEngine(private val ctx: Context, private val onLog: (String) -> 
     @Volatile private var latest: RgbFrame? = null
     @Volatile private var running = false
     private val tracker = Tracker()
-    private var detector: Detector? = null
-    private var depth: DepthEstimator? = null
-    private var reid: ReIdNet? = null
+    @Volatile private var detector: Detector? = null
+    @Volatile private var depth: DepthEstimator? = null
+    @Volatile private var reid: ReIdNet? = null
     /** Track id the pilot/selection cares about: its look is refreshed first (set from the UI/pilot thread). */
     @Volatile var focusId = -1
     @Volatile var lastReidMs = 0L; private set
@@ -208,13 +211,15 @@ class PerceptionEngine(private val ctx: Context, private val onLog: (String) -> 
         if (running) return
         running = true
         Thread({
-            try { detector = Detector(ctx); onLog("detector loaded") } catch (e: Throwable) { onLog("detector FAILED: ${e.message}") }
-            try { depth = DepthEstimator(ctx); onLog("depth model loaded") } catch (e: Throwable) { onLog("depth model unavailable: ${e.message}") }
-            try { reid = ReIdNet(ctx); onLog("re-id model loaded (OSNet x1.0)") } catch (e: Throwable) { onLog("re-id model unavailable, colour fallback: ${e.message}") }
+            var myDet: Detector? = null; var myDepth: DepthEstimator? = null; var myReid: ReIdNet? = null
+            try { myDet = Detector(ctx); detector = myDet; onLog("detector loaded") } catch (e: Throwable) { onLog("detector FAILED: ${e.message}") }
+            try { myDepth = DepthEstimator(ctx); depth = myDepth; onLog("depth model loaded") } catch (e: Throwable) { onLog("depth model unavailable: ${e.message}") }
+            try { myReid = ReIdNet(ctx); reid = myReid; onLog("re-id model loaded (OSNet x1.0)") } catch (e: Throwable) { onLog("re-id model unavailable, colour fallback: ${e.message}") }
             Diag.d("perf", "backends: detector ${detector?.backend ?: "-"} | depth ${depth?.backend ?: "-"} | re-id ${reid?.backend ?: "-"}")
-            startDepthThread()
+            val dThread = startDepthThread()
             var perfT0 = System.currentTimeMillis(); var perfFrames = 0; var perfDet = 0L; var perfReid = 0L; var perfReidN = 0
             var lastDone: RgbFrame? = null; var n = 0
+            try {
             while (running) {
                 val f = latest
                 if (f == null || f === lastDone) { Thread.sleep(8); continue }
@@ -263,15 +268,16 @@ class PerceptionEngine(private val ctx: Context, private val onLog: (String) -> 
                     onResult(tracks, dets, obstacle, "vision %.1f fps  det %d ms  depth %d ms  re-id %s".format(fps, lastDetMs, lastDepthMs, if (reid != null) "$lastReidMs ms" else "colour"))
                 } catch (e: Throwable) { onLog("perception error: ${e.javaClass.simpleName}: ${e.message}"); Thread.sleep(500) }
             }
+            } finally { try { dThread?.join(1500) } catch (_: InterruptedException) {}; try { myDet?.close() } catch (_: Throwable) {}; try { myDepth?.close() } catch (_: Throwable) {}; try { myReid?.close() } catch (_: Throwable) {} }
         }, "perception").also { it.isDaemon = true }.start()
     }
     fun stop() { running = false }
 
     @Volatile private var depthFrame: RgbFrame? = null
     /** Depth is the slowest model: it runs on its own thread at <= 4 Hz on the newest frame, so the detector/tracker keep their pace. */
-    private fun startDepthThread() {
-        val d = depth ?: return
-        Thread({
+    private fun startDepthThread(): Thread? {
+        val d = depth ?: return null
+        return Thread({
             var last: RgbFrame? = null
             while (running) {
                 val f = depthFrame
@@ -282,6 +288,6 @@ class PerceptionEngine(private val ctx: Context, private val onLog: (String) -> 
                 val spent = System.currentTimeMillis() - t0
                 if (spent < 250) try { Thread.sleep(250 - spent) } catch (_: InterruptedException) {}
             }
-        }, "depth").also { it.isDaemon = true }.start()
+        }, "depth").also { it.isDaemon = true; it.start() }
     }
 }
