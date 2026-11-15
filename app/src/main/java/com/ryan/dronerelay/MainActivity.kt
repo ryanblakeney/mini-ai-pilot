@@ -58,10 +58,12 @@ class MainActivity : AppCompatActivity() {
     private val server = TelemetryServer()
     private var pcLink: PcLink? = null
     private val logLines = ArrayDeque<String>()
+    private val logLock = Any()   // log() runs on the UI thread AND link-callback threads: logClock (not thread-safe) + logLines live behind this one lock
     @Volatile private var thermal = 0          // PowerManager.THERMAL_STATUS_*: 0 none .. 2 moderate, 3 severe, 4+ critical
     private var phoneBattPct: Int? = null
     private var lastPhoneBattMs = 0L
     private val logClock = SimpleDateFormat("HH:mm:ss", Locale.US)
+    private var thermalListener: android.os.PowerManager.OnThermalStatusChangedListener? = null   // registered API 29+, unregistered in onDestroy
     private var lastUi = 0L
     private var lastFrameMs = 0L
     private lateinit var pilot: Pilot
@@ -112,14 +114,16 @@ class MainActivity : AppCompatActivity() {
 
         if (useFlyLayout) buildFlyHud() else buildLegacyUi()
         if (android.os.Build.VERSION.SDK_INT >= 29) runCatching {
-            (getSystemService(POWER_SERVICE) as android.os.PowerManager).addThermalStatusListener(mainExecutor) { st ->
+            val tl = android.os.PowerManager.OnThermalStatusChangedListener { st ->
                 if (st != thermal) { thermal = st; engine.thermalLevel = st; Diag.d("perf", "phone thermal status $st (0 none, 2 moderate, 3 severe, 4+ critical)") }
             }
+            (getSystemService(POWER_SERVICE) as android.os.PowerManager).addThermalStatusListener(mainExecutor, tl)
+            thermalListener = tl   // kept so onDestroy can unregister (leak-free activity recreate)
         }
         server.start()
         pcLink = PcLink({ link }, { s -> Diag.d("pc", s); runOnUiThread { log(s) } }, { pilot.engaged })
         pcLink!!.start()
-        logTv?.text = logLines.joinToString("\n")
+        synchronized(logLock) { logTv?.text = logLines.joinToString("\n") }
         Diag.d("ui", "MainActivity created (" + (if (useFlyLayout) "fly hud" else "legacy") + ")")
         refreshButtons()
     }
@@ -169,7 +173,7 @@ class MainActivity : AppCompatActivity() {
         h.setVideo(video)
         // Wire the shared fields onto HUD widgets so every existing handler keeps working unchanged.
         hud = h
-        h.onPanelOpen = { logTv?.text = logLines.joinToString("\n") }
+        h.onPanelOpen = { synchronized(logLock) { logTv?.text = logLines.joinToString("\n") } }
         statusTv = h.statusTv
         telemTv = h.panelTelemTv          // the full monospace dump lives inside the settings panel
         visionTv = h.visionTv
@@ -609,11 +613,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     /** Draw one converted camera frame as the preview. */
-    // Two reusable preview bitmaps (the decoder thread fills the hidden one, the UI shows the other): the old code created a
-    // new 0.9 MB bitmap for every frame.
-    private val previewBmps = arrayOfNulls<Bitmap>(2); private var previewIdx = 0
+    // Three reusable preview bitmaps (the decoder thread fills the hidden one, the UI shows a newer one): the old code created a
+    // new 0.9 MB bitmap for every frame. 3 slots, not 2: a hardware-accelerated draw can lag a frame or two behind, so the slot
+    // being written must be one the UI cannot still be rendering.
+    private val previewBmps = arrayOfNulls<Bitmap>(3); private var previewIdx = 0
     private fun showPreview(f: RgbFrame) {
-        val i = previewIdx xor 1
+        val i = (previewIdx + 1) % 3
         var bmp = previewBmps[i]
         if (bmp == null || bmp.width != f.w || bmp.height != f.h) { bmp = Bitmap.createBitmap(f.w, f.h, Bitmap.Config.ARGB_8888); previewBmps[i] = bmp }
         bmp.setPixels(f.argb, 0, f.w, 0, 0, f.w, f.h)
@@ -621,7 +626,7 @@ class MainActivity : AppCompatActivity() {
         runOnUiThread { if (simImg.visibility != View.VISIBLE) simImg.visibility = View.VISIBLE; simImg.setImageBitmap(bmp) }
     }
 
-    private fun log(s: String) {
+    private fun log(s: String) = synchronized(logLock) {
         logLines.addFirst("${logClock.format(Date())} $s")
         while (logLines.size > 60) logLines.removeLast()
         if (hud?.isPanelOpen != false) logTv?.text = logLines.joinToString("\n")   // the log lives in the Settings panel: no text layout while it is closed
@@ -640,5 +645,5 @@ class MainActivity : AppCompatActivity() {
     }
     override fun onPause() { super.onPause(); autoRecState.pause(); mapPage?.pauseMap(); if (pilot.engaged) pilot.stop("app left the screen"); pcLink?.stopAll("app left the screen") }
     override fun onResume() { super.onResume(); mapPage?.resumeMap() }
-    override fun onDestroy() { pilot.stop("app closing"); pcLink?.stop(); recorder.stop(); engine.stop(); mapPage?.cancelTileSave(); tone?.release(); super.onDestroy(); link?.disconnect(); server.stop() }
+    override fun onDestroy() { pilot.stop("app closing"); pcLink?.stop(); recorder.stop(); engine.stop(); mapPage?.cancelTileSave(); tone?.release(); if (android.os.Build.VERSION.SDK_INT >= 29) runCatching { thermalListener?.let { (getSystemService(POWER_SERVICE) as android.os.PowerManager).removeThermalStatusListener(it) } }; thermalListener = null; super.onDestroy(); link?.disconnect(); server.stop() }
 }
