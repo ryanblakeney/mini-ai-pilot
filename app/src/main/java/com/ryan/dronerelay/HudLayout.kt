@@ -56,6 +56,9 @@ object HudZones {
     }
 }
 
+/** The one 'active' blue used by Track / Add: on / Offline: on tiles. */
+private val ACTIVE_BLUE = Color.rgb(25, 110, 190)
+
 /**
  * One HUD control: a rounded-square glass tile with a line icon and a small caps label. MainActivity keeps setting the
  * plain text it always set ("Record: ON", "ENGAGED: FOLLOW", "Cancel return"...); the tile turns that into a short label
@@ -92,11 +95,11 @@ class HudButton(ctx: Context, private val icon: HudIcon?, private val baseLabel:
             raw.startsWith("ENGAGED") -> "ENGAGED" to Color.rgb(11, 130, 88)
             raw.startsWith("ENGAGE") -> "ENGAGE" to null
             raw.startsWith("Record") -> "RECORD" to (if (on) Color.rgb(200, 30, 30) else null)
-            raw.startsWith("Track") -> "TRACK" to (if (on) Color.rgb(25, 110, 190) else null)
-            raw.startsWith("Add: on") -> "TAP MAP" to Color.rgb(25, 110, 190)
+            raw.startsWith("Track") -> "TRACK" to (if (on) ACTIVE_BLUE else null)
+            raw.startsWith("Add: on") -> "TAP MAP" to ACTIVE_BLUE
             raw.startsWith("Video") -> "VIDEO" to null
             raw.startsWith("Save area") -> "SAVE MAP" to null
-            raw.startsWith("Offline: on") -> "OFFLINE ON" to Color.rgb(25, 110, 190)
+            raw.startsWith("Offline: on") -> "OFFLINE ON" to ACTIVE_BLUE
             raw.startsWith("Offline") -> "OFFLINE" to null
             raw.startsWith("Check") -> "CHECK" to Color.rgb(16, 110, 60)
             raw.startsWith("route running") -> "RUNNING" to null

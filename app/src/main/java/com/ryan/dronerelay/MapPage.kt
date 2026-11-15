@@ -461,6 +461,11 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
      *  BEFORE the rename step, so the existing offline map survives. */
     fun cancelTileSave() { tileSaveCancelled = true }
 
+    override fun onDetachedFromWindow() {
+        super.onDetachedFromWindow()
+        layer.cancelDrag()   // a teardown mid-drag must stop the 16 ms edge-pan loop (it holds lastMv)
+    }
+
     /**
      * Tile-source toggle.
      * OFF -> ON: the ENTIRE heavy block (SQLite COUNT(*), MBTiles handle open, provider build)
@@ -771,7 +776,7 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
                 MotionEvent.ACTION_DOWN -> {
                     val wps = plan?.waypoints ?: return false
                     val p = pts(pr, wps)
-                    val i = MapHit.nearest(p, e.x, e.y, dp(MapHit.WP_GRAB_DP).toFloat())
+                    val i = MapHit.nearest(p, e.x, e.y, dp(MapHit.WP_GRAB_DP))
                     if (i >= 0) {                                   // a waypoint: grab it NOW (68 dp target), select it, drag on movement
                         gesture = 1; gIdx = i; downX = e.x; downY = e.y; fingerX = e.x; fingerY = e.y
                         grabDX = p[i].x - e.x; grabDY = p[i].y - e.y; dragging = false; undoPushed = false; lift = 0f
@@ -780,9 +785,9 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
                         return true
                     }
                     if (wps.size in 2 until RouteLimits.MAX_WAYPOINTS) {   // a midpoint handle: drag it to add a waypoint there
-                        val hs = MapHit.midpoints(p, dp(MapHit.MIN_SEGMENT_FOR_HANDLE_DP).toFloat())
+                        val hs = MapHit.midpoints(p, dp(MapHit.MIN_SEGMENT_FOR_HANDLE_DP))
                         var best = -1; var bd = Float.MAX_VALUE
-                        for ((k, h) in hs.withIndex()) { val d = Math.hypot((h.second.x - e.x).toDouble(), (h.second.y - e.y).toDouble()).toFloat(); if (d <= dp(MapHit.HANDLE_GRAB_DP) && d < bd) { best = k; bd = d } }
+                        for ((k, h) in hs.withIndex()) { val d = hypot(h.second.x - e.x, h.second.y - e.y); if (d <= dp(MapHit.HANDLE_GRAB_DP) && d < bd) { best = k; bd = d } }
                         if (best >= 0) {
                             gesture = 2; gIdx = hs[best].first; downX = e.x; downY = e.y; fingerX = e.x; fingerY = e.y
                             grabDX = hs[best].second.x - e.x; grabDY = hs[best].second.y - e.y; dragging = false; undoPushed = false; lift = 0f
@@ -796,7 +801,7 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
                     if (gesture == 0) return false
                     if (e.pointerCount > 1) { endGesture(mv, commit = true); return false }
                     fingerX = e.x; fingerY = e.y
-                    val moved = Math.hypot((e.x - downX).toDouble(), (e.y - downY).toDouble()).toFloat()
+                    val moved = hypot(e.x - downX, e.y - downY)
                     if (!dragging && moved > slop) {
                         dragging = true
                         if (gesture == 2) {                           // a handle became a real waypoint: insert at the midpoint, then drag it
@@ -811,7 +816,7 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
                         } else if (!undoPushed) { pushUndo(); undoPushed = true; haptic(mv, android.view.HapticFeedbackConstants.LONG_PRESS) }
                         if (!panning) { panning = true; panHandler.postDelayed(panTick, 16) }
                     }
-                    if (dragging) { lift = MapHit.lift(moved, dp(MapHit.DRAG_LIFT_DP).toFloat()); updatePin(mv) }
+                    if (dragging) { lift = MapHit.lift(moved, dp(MapHit.DRAG_LIFT_DP)); updatePin(mv) }
                     return true
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
@@ -825,9 +830,9 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
 
         private fun endGesture(mv: MapView, commit: Boolean) {
             val g = gesture; val idx = gIdx; val wasDragging = dragging
-            val lat = dragLat; val lon = dragLon
+            val lat = dragLat; val lon = dragLon; val valid = dragIdx >= 0
             cancelDrag()
-            if (commit && wasDragging && g == 1) {
+            if (commit && wasDragging && g == 1 && valid) {
                 val wps = plan?.waypoints
                 if (wps != null && idx in wps.indices) emit(RouteEditor.moved(wps, idx, lat, lon))
                 haptic(mv, android.view.HapticFeedbackConstants.VIRTUAL_KEY)
@@ -856,7 +861,7 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
                 return true
             }
             if (wps.size >= 2 && wps.size < RouteLimits.MAX_WAYPOINTS) {
-                val hit = MapHit.nearestOnSegments(pts(pr, wps), e.x, e.y, dp(MapHit.LINE_TAP_DP).toFloat())
+                val hit = MapHit.nearestOnSegments(pts(pr, wps), e.x, e.y, dp(MapHit.LINE_TAP_DP))
                 if (hit != null) {
                     val g = runCatching { pr.fromPixels(hit.x.toInt(), hit.y.toInt()) }.getOrNull()
                     val next = if (g != null) RouteEditor.inserted(wps, hit.segment, g.latitude, g.longitude) else null
@@ -902,8 +907,8 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
             var best = -1; var bestD = Float.MAX_VALUE
             for ((i, w) in wps.withIndex()) {
                 runCatching { pr.toPixels(GeoPoint(w.lat, w.lon), p1) }
-                val d = hypot((p1.x - e.x).toDouble(), (p1.y - e.y).toDouble()).toFloat()
-                if (d < dp(MapHit.WP_GRAB_DP).toFloat() && d < bestD) { best = i; bestD = d }
+                val d = hypot(p1.x - e.x, p1.y - e.y)
+                if (d < dp(MapHit.WP_GRAB_DP) && d < bestD) { best = i; bestD = d }
             }
             if (best < 0) return false
             showWpEditor(best)
@@ -967,7 +972,7 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
                 val sp = pts(p, wp)
                 // midpoint handles: drag (or tap) to add a waypoint on that leg. Hidden while running and while a pin is in the air.
                 if (!running && dragIdx < 0 && wp.size in 2 until RouteLimits.MAX_WAYPOINTS) {
-                    for ((_, h) in MapHit.midpoints(sp, dp(MapHit.MIN_SEGMENT_FOR_HANDLE_DP).toFloat())) {
+                    for ((_, h) in MapHit.midpoints(sp, dp(MapHit.MIN_SEGMENT_FOR_HANDLE_DP))) {
                         paint.style = Paint.Style.FILL; paint.color = Color.argb(70, 0, 0, 0); c.drawCircle(h.x, h.y + dp(1), dp(9).toFloat(), paint)
                         paint.color = Color.argb(235, 255, 255, 255); c.drawCircle(h.x, h.y, dp(8).toFloat(), paint)
                         paint.style = Paint.Style.STROKE; paint.strokeWidth = dp(2).toFloat(); paint.color = Color.rgb(200, 40, 40)
@@ -981,7 +986,7 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
                 if (dragIdx in wp.indices) {                       // the lifted pin, leader line and the finger ring
                     val pin = sp[dragIdx]
                     paint.style = Paint.Style.STROKE; paint.strokeWidth = dp(2).toFloat(); paint.color = Color.argb(170, 255, 255, 255)
-                    if (Math.hypot((pin.x - fingerX).toDouble(), (pin.y - fingerY).toDouble()) > dp(26)) c.drawLine(fingerX, fingerY, pin.x, pin.y, paint)
+                    if (hypot(pin.x - fingerX, pin.y - fingerY) > dp(26)) c.drawLine(fingerX, fingerY, pin.x, pin.y, paint)
                     paint.style = Paint.Style.FILL; paint.color = Color.argb(60, 255, 255, 255); c.drawCircle(fingerX, fingerY, dp(24).toFloat(), paint)
                     paint.style = Paint.Style.STROKE; paint.color = Color.argb(200, 255, 255, 255); c.drawCircle(fingerX, fingerY, dp(24).toFloat(), paint)
                     drawWaypoint(c, pin.x, pin.y, dragIdx + 1, wp[dragIdx].type, selected = true, scale = 1.25f)
