@@ -21,6 +21,7 @@ object MapHit {
     const val MIN_SEGMENT_FOR_HANDLE_DP = 76f     // shorter segments get no handle (they would sit on the waypoints)
     const val DRAG_LIFT_DP = 56f                  // how far above the fingertip a dragged pin rides
     const val EDGE_PAN_BAND_DP = 40f
+    const val EDGE_PAN_TOP_DP = 90f
 
     data class P(val x: Float, val y: Float)
     data class SegHit(val segment: Int, val t: Float, val x: Float, val y: Float, val dist: Float)
