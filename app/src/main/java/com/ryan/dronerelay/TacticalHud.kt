@@ -194,7 +194,7 @@ class TacticalHud(ctx: Context) : View(ctx) {
         val seen = tg.lostMs == 0L
         val b = if (seen) tg.box else tg.predicted(now)
         // boxes are normalised to the CAMERA PICTURE, which is a centred 16:9 rectangle inside this view (AspectFit)
-        val vr = AspectFit.rect(w.toInt(), h.toInt(), 16f / 9f); val vx = vr[0].toFloat(); val vy = vr[1].toFloat(); val vw = vr[2].toFloat(); val vh = vr[3].toFloat()
+        val vr = AspectFit.rect(w.toInt(), h.toInt(), AspectFit.ASPECT); val vx = vr[0].toFloat(); val vy = vr[1].toFloat(); val vw = vr[2].toFloat(); val vh = vr[3].toFloat()
         val x1 = vx + b.x1 * vw; val y1 = vy + b.y1 * vh; val x2 = vx + b.x2 * vw; val y2 = vy + b.y2 * vh
         val cx = (x1 + x2) / 2; val cy = (y1 + y2) / 2
         val state = when { !seen && tg.lostMs > 1500 -> "SEARCH"; !seen -> "COAST"; tg.hits < 6 -> "ACQUIRE"; else -> "LOCKED" }

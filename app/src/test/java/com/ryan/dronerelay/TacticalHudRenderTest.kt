@@ -46,7 +46,7 @@ class TacticalHudRenderTest {
         val video = FrameLayout(ctx)
         val bg = javaClass.classLoader!!.getResourceAsStream("hud_bg_sim.jpg").use { BitmapFactory.decodeStream(it) }
         video.setBackgroundColor(Color.BLACK)
-        val fit = AspectFit(ctx, 16f / 9f)      // same container the app uses: the picture keeps 16:9 on both Fold screens
+        val fit = AspectFit(ctx, AspectFit.ASPECT)      // same container the app uses: the picture keeps 16:9 on both Fold screens
         fit.addView(ImageView(ctx).apply { setImageBitmap(bg); scaleType = ImageView.ScaleType.FIT_XY }, FrameLayout.LayoutParams(-1, -1))
         video.addView(fit, FrameLayout.LayoutParams(-1, -1))
         val tac = TacticalHud(ctx)

@@ -136,7 +136,7 @@ class MainActivity : AppCompatActivity() {
         // The camera picture is 16:9 but the Fold 7 screens are not (cover ~21:9, inner ~10:9). The picture, the detection
         // boxes and tap-to-pick must share ONE fitted rectangle, or boxes and taps land beside the person (review 2026-11-13).
         val video = FrameLayout(this).apply { setBackgroundColor(android.graphics.Color.BLACK) }
-        val fit = AspectFit(this, 16f / 9f)
+        val fit = AspectFit(this, AspectFit.ASPECT)
         simImg.scaleType = ImageView.ScaleType.FIT_XY
         fit.addView(tex, FrameLayout.LayoutParams(-1, -1))
         fit.addView(simImg, FrameLayout.LayoutParams(-1, -1))
