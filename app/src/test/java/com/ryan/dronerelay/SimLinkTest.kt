@@ -10,6 +10,7 @@ import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * JVM regression tests for the sim link against a fake bridge speaking the same length-framed wire protocol
@@ -27,6 +28,7 @@ class SimLinkTest {
         private val frameCount = AtomicInteger()
         @Volatile private var live = true
         @Volatile private var client: Socket? = null
+        @Volatile private var clientOut: DataOutputStream? = null
 
         val port: Int get() = server.localPort
         val received: Int get() = frameCount.get()
@@ -37,7 +39,7 @@ class SimLinkTest {
                     val s = server.accept(); client = s
                     val tele = """{"t":1,"yaw":90,"lat":47.0,"lon":8.0,"alt":10.0,"batt":90,"homeSet":true,"homeLat":47.0,"homeLon":8.0}"""
                     val b = tele.toByteArray()
-                    val o = DataOutputStream(s.getOutputStream())
+                    val o = DataOutputStream(s.getOutputStream()); clientOut = o
                     synchronized(o) { o.writeByte('T'.code); o.writeInt(b.size); o.write(b); o.flush() }
                     val inp = DataInputStream(s.getInputStream())
                     while (live) {
@@ -55,6 +57,16 @@ class SimLinkTest {
             val deadline = System.currentTimeMillis() + ms
             while (frameCount.get() < n && System.currentTimeMillis() < deadline) Thread.sleep(10)
             return frameCount.get() >= n
+        }
+
+        /** Push one telemetry 'T' frame down the accepted connection (for receive-stamping regression tests). */
+        fun sendTelemetry(json: String, waitMs: Long = 5000) {
+            val deadline = System.currentTimeMillis() + waitMs
+            var o = clientOut
+            while (o == null && System.currentTimeMillis() < deadline) { Thread.sleep(10); o = clientOut }
+            requireNotNull(o) { "fake bridge never accepted a client" }
+            val b = json.toByteArray()
+            synchronized(o) { o.writeByte('T'.code); o.writeInt(b.size); o.write(b); o.flush() }
         }
 
         override fun close() {
@@ -137,6 +149,36 @@ class SimLinkTest {
             assertTrue("takeoff from foreign thread failed", ok)
             assertTrue("takeoff frame never arrived at the bridge", bridge.awaitFrames(1))
             assertTrue(bridge.frames.any { it.first == 'C' && it.second.contains("takeoff") })
+            link.disconnect()
+        }
+    }
+
+    /**
+     * NAV1-R fix 2 regression: the sim laptop's clock is NOT the app's clock (~1.7 s skew observed Yoga vs emulator).
+     * A 'T' frame declaring a wildly wrong clock (t = now - 5000 ms) must still be delivered stamped with the LOCAL
+     * receive time, or the Pilot loop's 1 s telemTimeoutMs gate would falsely trip "SAFETY: telemetry lost".
+     */
+    @Test fun telemetryIsReceiveStampedNotStampedWithTheBridgesDeclaredClock() {
+        FakeBridge().use { bridge ->
+            val link = SimLink("127.0.0.1", bridge.port)
+            link.onLog = { }
+            val latest = AtomicReference<Telemetry?>()
+            link.onTelemetry = { t -> latest.set(t) }
+            link.connect(); waitConnected(link)
+            // batt = 77 tags THIS frame: the handshake 'T' frame (batt 90) may arrive before onTelemetry is compared.
+            val skewedBridgeNow = System.currentTimeMillis() - 5000
+            bridge.sendTelemetry("""{"t":$skewedBridgeNow,"yaw":90,"lat":47.0,"lon":8.0,"alt":10.0,"batt":77}""")
+            val deadline = System.currentTimeMillis() + 5000
+            while (latest.get()?.batteryPct != 77 && System.currentTimeMillis() < deadline) Thread.sleep(10)
+            val t = latest.get()
+            assertNotNull("skewed telemetry frame never reached onTelemetry", t)
+            val receivedAt = System.currentTimeMillis()
+            assertTrue(
+                "tMs must be the LOCAL receive time, not the bridge's declared clock " +
+                    "(declared=$skewedBridgeNow delivered=${t!!.tMs} now=$receivedAt)",
+                kotlin.math.abs(receivedAt - t.tMs) <= 1000)
+            assertEquals(90.0, t.yaw, 0.001)   // every other field still parses from the wire
+            assertEquals(47.0, t.lat, 0.001)
             link.disconnect()
         }
     }

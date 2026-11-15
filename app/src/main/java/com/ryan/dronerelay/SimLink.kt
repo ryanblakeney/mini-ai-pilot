@@ -73,7 +73,10 @@ class SimLink(private val host: String, private val port: Int = 9930) : FlightLi
         lastYaw = j.optDouble("yaw", 0.0).toFloat()
         // The sim has no FC home; the bridge supplies homeSet/homeLat/homeLon in the telemetry JSON.
         onTelemetry?.invoke(Telemetry(
-            j.optLong("t", System.currentTimeMillis()), "sim",
+            // Receive-stamped with the APP clock, never the bridge's declared "t": the sim laptop and the phone/emulator
+            // clocks skew (~1.7 s observed), and every freshness gate (Pilot telemTimeoutMs, preflight link-live) compares
+            // tMs against the local clock — trusting the bridge clock made fresh telemetry look stale -> false "telemetry lost".
+            System.currentTimeMillis(), "sim",
             j.optDouble("pitch"), j.optDouble("roll"), j.optDouble("yaw"),
             j.optDouble("lat"), j.optDouble("lon"), j.optDouble("alt"),
             j.optDouble("vn"), j.optDouble("ve"), j.optDouble("vd"),
