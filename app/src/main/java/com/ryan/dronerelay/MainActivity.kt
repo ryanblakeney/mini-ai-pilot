@@ -107,8 +107,8 @@ class MainActivity : AppCompatActivity() {
             tac?.let { th -> th.tracks = tracks; th.targetId = pilot.targetId; th.following = pilot.engaged && pilot.mode == Mode.FOLLOW }
             runOnUiThread {
                 // frozen depth after depthEnabled=false must not read as live (same age rule as the safety layer:
-                // Vision stamps ObstacleInfo.tMs with System.currentTimeMillis, obstacleMaxAgeMs default 1500)
-                val freshOb = ob?.takeIf { System.currentTimeMillis() - it.tMs <= 1500 }
+                // Vision stamps ObstacleInfo.tMs with System.currentTimeMillis, gate = SafetyConfig.OBSTACLE_MAX_AGE_MS)
+                val freshOb = ob?.takeIf { System.currentTimeMillis() - it.tMs <= SafetyConfig.OBSTACLE_MAX_AGE_MS }
                 if (hud?.isPanelOpen != false) visionTv?.text = stats + (freshOb?.let { "  obstacle F%.2f L%.2f R%.2f".format(it.front, it.left, it.right) } ?: "  (no depth)")
                 overlay.invalidate(); tac?.invalidate()
             }
@@ -122,7 +122,7 @@ class MainActivity : AppCompatActivity() {
             }
             (getSystemService(POWER_SERVICE) as android.os.PowerManager).addThermalStatusListener(mainExecutor, tl)
             thermalListener = tl   // kept so onDestroy can unregister (leak-free activity recreate)
-        }
+        }.onFailure { Diag.d("perf", "thermal listener unavailable: ${it.message}") }   // silent failure = thermal back-off never works
         server.start()
         pcLink = PcLink({ link }, { s -> Diag.d("pc", s); runOnUiThread { log(s) } }, { pilot.engaged })
         pcLink!!.start()
@@ -629,10 +629,14 @@ class MainActivity : AppCompatActivity() {
         runOnUiThread { if (simImg.visibility != View.VISIBLE) simImg.visibility = View.VISIBLE; simImg.setImageBitmap(bmp) }
     }
 
-    private fun log(s: String) = synchronized(logLock) {
-        logLines.addFirst("${logClock.format(Date())} $s")
-        while (logLines.size > 60) logLines.removeLast()
-        if (hud?.isPanelOpen != false) logTv?.text = logLines.joinToString("\n")   // the log lives in the Settings panel: no text layout while it is closed
+    private fun log(s: String) {
+        val snapshot = synchronized(logLock) {
+            logLines.addFirst("${logClock.format(Date())} $s")
+            while (logLines.size > 60) logLines.removeLast()
+            if (hud?.isPanelOpen != false) logLines.joinToString("\n") else null
+        }
+        if (snapshot != null) runOnUiThread { logTv?.text = snapshot }   // view write always on the UI thread (link callbacks log off-main); lock not held
+        // the log lives in the Settings panel: no text layout while it is closed
     }
 
     // Either volume key is a hardware STOP.

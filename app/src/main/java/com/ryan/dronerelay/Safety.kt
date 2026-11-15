@@ -24,8 +24,10 @@ data class SafetyConfig(
     val batteryRthPct: Int = 25,
     val obstacleStop: Float = 0.75f,
     val obstacleSlow: Float = 0.5f,
-    val obstacleMaxAgeMs: Long = 1500, // stale depth is ignored (and reported)
-)
+    val obstacleMaxAgeMs: Long = OBSTACLE_MAX_AGE_MS, // stale depth is ignored (and reported)
+) {
+    companion object { const val OBSTACLE_MAX_AGE_MS = 1500L }   // one number: the HUD freshness gate (MainActivity) must match the safety layer
+}
 
 enum class SafetyAction { NONE, HOVER, RTH }
 
