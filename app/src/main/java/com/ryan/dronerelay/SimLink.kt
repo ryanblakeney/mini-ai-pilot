@@ -6,6 +6,7 @@ import org.json.JSONObject
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.net.Socket
+import java.util.concurrent.Executors
 
 /**
  * The SIMULATOR (Unreal / Project AirSim on the laptop) behind the same [FlightLink] interface, so the phone runs the exact same
@@ -27,6 +28,13 @@ class SimLink(private val host: String, private val port: Int = 9930) : FlightLi
     @Volatile private var sock: Socket? = null
     @Volatile private var out: DataOutputStream? = null
     @Volatile private var run = false
+    @Volatile private var lastWriteErr: String? = null
+
+    /** Control writes are blocking socket I/O; the UI calls engage/takeoff/land/home from the main thread,
+     *  where they would throw NetworkOnMainThreadException (swallowed -> "sim enable: not connected").
+     *  Funnel every control frame through this single daemon thread; done-callbacks fire there (callers already
+     *  wrap UI work in runOnUiThread). */
+    private val tx = Executors.newSingleThreadExecutor { r -> Thread(r, "sim-tx").apply { isDaemon = true } }
 
     override fun connect() {
         if (run) return
@@ -51,6 +59,7 @@ class SimLink(private val host: String, private val port: Int = 9930) : FlightLi
                     }
                 } catch (e: Exception) {
                     status = "sim link lost: ${e.message}"
+                    onLog?.invoke("sim link lost: ${e.message}")
                     out = null
                     try { sock?.close() } catch (_: Exception) { }
                     if (run) Thread.sleep(2000)
@@ -75,11 +84,23 @@ class SimLink(private val host: String, private val port: Int = 9930) : FlightLi
 
     private fun send(type: Char, json: String): Boolean {
         val o = out ?: return false
-        return try { val b = json.toByteArray(); synchronized(o) { o.writeByte(type.code); o.writeInt(b.size); o.write(b); o.flush() }; true } catch (e: Exception) { false }
+        return try { val b = json.toByteArray(); synchronized(o) { o.writeByte(type.code); o.writeInt(b.size); o.write(b); o.flush() }; lastWriteErr = null; true } catch (e: Exception) {
+            // Surface WHY the write died (was silently swallowed: NetworkOnMainThreadException looked like "not connected").
+            val reason = "sim write failed: ${e.javaClass.simpleName}: ${e.message}"
+            if (reason != lastWriteErr) { lastWriteErr = reason; onLog?.invoke(reason) }
+            false
+        }
     }
-    private fun control(cmd: String, done: (Boolean, String) -> Unit) { val ok = send('C', "{\"cmd\":\"$cmd\"}"); onLog?.invoke("sim $cmd: ${if (ok) "sent" else "not connected"}"); done(ok, if (ok) "ok" else "sim not connected") }
+    private fun control(cmd: String, done: (Boolean, String) -> Unit) {
+        // Off the caller's thread: the UI (Pilot engage/takeoff/land/home) calls this on the Android main thread.
+        tx.execute {
+            val ok = send('C', "{\"cmd\":\"$cmd\"}")
+            onLog?.invoke("sim $cmd: ${if (ok) "sent" else "not connected"}")
+            done(ok, if (ok) "ok" else "sim not connected")
+        }
+    }
     override fun enableControl(done: (Boolean, String) -> Unit) { control("enable") { ok, m -> controlOn = ok; done(ok, m) } }
-    override fun disableControl() { controlOn = false; send('V', "{\"fwd\":0,\"right\":0,\"down\":0,\"yaw\":0}"); control("disable") { _, _ -> } }
+    override fun disableControl() { controlOn = false; tx.execute { send('V', "{\"fwd\":0,\"right\":0,\"down\":0,\"yaw\":0}") }; control("disable") { _, _ -> } }
     override fun sendVel(cmd: VelCmd): Boolean = controlOn && send('V', "{\"fwd\":${cmd.fwd},\"right\":${cmd.right},\"down\":${cmd.down},\"yaw\":${cmd.yawRate}}")
     /** PC link path: the sim world is NED, the bridge message is body-frame, so rotate by the current heading. */
     override fun sendGroundVel(vn: Float, ve: Float, vd: Float, yawRate: Float): Boolean {
