@@ -60,7 +60,18 @@ object MapHit {
         return best
     }
 
-    /** The pin lifts smoothly with the drag (no hop on grab): fully lifted after the finger has moved ~[maxLift]/1.6 px. */
+    /**
+     * Where a tap should insert a route waypoint: the nearest point on the polyline, but ONLY
+     * if the tap is outside the existing waypoints' grab radius — a tap on a waypoint is a
+     * grab/select already handled by onTouchEvent, never an insert (regression guard: taps on
+     * a midpoint handle / on a waypoint were inserted twice).
+     */
+    fun lineInsertForTap(points: List<P>, x: Float, y: Float, lineTol: Float, grabRadius: Float): SegHit? {
+        if (nearest(points, x, y, grabRadius) >= 0) return null
+        return nearestOnSegments(points, x, y, lineTol)
+    }
+
+    /** The pin lifts smoothly with the drag (no hop): fully lifted after the finger has moved ~[maxLift]/1.6 px. */
     fun lift(movedPx: Float, maxLift: Float): Float = min(maxLift, max(0f, movedPx) * 1.6f)
 
     /** How hard to scroll the map when the finger is within [band] of an edge: 0..1 (1 = at/over the edge). */

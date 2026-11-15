@@ -61,4 +61,25 @@ class MapHitTest {
         val full = List(RouteLimits.MAX_WAYPOINTS) { a }
         assertNull(RouteEditor.inserted(full, 0, 0.0, 0.0))
     }
+
+    // Regression (map bug 2026-11-15): the same tap that grabbed a waypoint / midpoint handle also
+    // reached onSingleTapConfirmed's nearestOnSegments and inserted a duplicate waypoint.
+    @Test fun aTapOnAWaypointIsNeverAnInsert() {
+        assertNotNull(MapHit.nearestOnSegments(pts, 100f, 100f, 22f))      // the old path: the line IS within tap tolerance at a waypoint
+        assertNull(MapHit.lineInsertForTap(pts, 100f, 100f, 22f, 34f))     // inside the grab radius: select/grab, never insert
+        assertNull(MapHit.lineInsertForTap(pts, 300f, 300f, 22f, 34f))     // the last waypoint too
+        assertNull(MapHit.lineInsertForTap(pts, 300f, 112f, 22f, 34f))     // 12 px from (300,100): on the line, but within grab radius
+    }
+
+    @Test fun aTapMidSegmentOutsideTheGrabRadiusInsertsOnThatSegment() {
+        val h = MapHit.lineInsertForTap(pts, 200f, 110f, 22f, 34f)!!       // ~100 px from each endpoint, 10 px off segment 0
+        assertEquals(0, h.segment); assertEquals(200f, h.x, 1e-3f); assertEquals(100f, h.y, 1e-3f); assertEquals(10f, h.dist, 1e-3f)
+        val h2 = MapHit.lineInsertForTap(pts, 290f, 200f, 22f, 34f)!!      // on segment 1, clear of both waypoints
+        assertEquals(1, h2.segment); assertEquals(300f, h2.x, 1e-3f); assertEquals(200f, h2.y, 1e-3f)
+    }
+
+    @Test fun aTapFarFromTheRouteInsertsNothing() {
+        assertNull(MapHit.lineInsertForTap(pts, 250f, 140f, 22f, 34f))     // 40 px off the line: empty map
+        assertNull(MapHit.lineInsertForTap(pts, 400f, 400f, 22f, 34f))
+    }
 }

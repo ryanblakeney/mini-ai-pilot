@@ -733,6 +733,7 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
         private var downX = 0f; private var downY = 0f
         private var grabDX = 0f; private var grabDY = 0f   // pin centre minus fingertip at grab time (no hop)
         private var dragging = false
+        private var downGrabbed = false            // ACTION_DOWN grabbed a wp/handle: suppress the follow-up tap so it cannot insert again
         private var undoPushed = false
         private var lastMv: MapView? = null
         private var panning = false
@@ -769,6 +770,7 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
             lastMv = mv
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    downGrabbed = false
                     val wps = plan?.waypoints ?: return false
                     val p = pts(pr, wps)
                     val i = MapHit.nearest(p, e.x, e.y, dp(MapHit.WP_GRAB_DP).toFloat())
@@ -778,6 +780,7 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
                         dragLat = wps[i].lat; dragLon = wps[i].lon   // seed at grab: updatePin may never succeed (null projection)
                         if (selectedWp != i) { selectedWp = i; refreshWpStrip() }
                         haptic(mv, android.view.HapticFeedbackConstants.VIRTUAL_KEY); mv.postInvalidate()
+                        downGrabbed = true
                         return true
                     }
                     if (wps.size in 2 until RouteLimits.MAX_WAYPOINTS) {   // a midpoint handle: drag it to add a waypoint there
@@ -788,6 +791,7 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
                             gesture = 2; gIdx = hs[best].first; downX = e.x; downY = e.y; fingerX = e.x; fingerY = e.y
                             grabDX = hs[best].second.x - e.x; grabDY = hs[best].second.y - e.y; dragging = false; undoPushed = false; lift = 0f
                             haptic(mv, android.view.HapticFeedbackConstants.VIRTUAL_KEY)
+                            downGrabbed = true
                             return true
                         }
                     }
@@ -847,6 +851,7 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
         /** Taps on empty map: ADD mode drops a waypoint at the finger; a tap near the route line inserts one on it; otherwise deselect. */
         override fun onSingleTapConfirmed(e: MotionEvent, mv: MapView): Boolean {
             if (running) return false
+            if (downGrabbed) { downGrabbed = false; return false }   // the touch handler already grabbed/committed this gesture
             val pr = runCatching { mv.projection }.getOrNull() ?: return false
             val wps = plan?.waypoints ?: emptyList()
             if (addMode) {
@@ -857,7 +862,7 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
                 return true
             }
             if (wps.size >= 2 && wps.size < RouteLimits.MAX_WAYPOINTS) {
-                val hit = MapHit.nearestOnSegments(pts(pr, wps), e.x, e.y, dp(MapHit.LINE_TAP_DP).toFloat())
+                val hit = MapHit.lineInsertForTap(pts(pr, wps), e.x, e.y, dp(MapHit.LINE_TAP_DP), dp(MapHit.WP_GRAB_DP))
                 if (hit != null) {
                     val g = runCatching { pr.fromPixels(hit.x.toInt(), hit.y.toInt()) }.getOrNull()
                     val next = if (g != null) RouteEditor.inserted(wps, hit.segment, g.latitude, g.longitude) else null
