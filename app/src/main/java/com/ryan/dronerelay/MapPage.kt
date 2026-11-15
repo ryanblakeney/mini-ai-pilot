@@ -461,6 +461,11 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
      *  BEFORE the rename step, so the existing offline map survives. */
     fun cancelTileSave() { tileSaveCancelled = true }
 
+    override fun onDetachedFromWindow() {
+        super.onDetachedFromWindow()
+        layer.cancelDrag()   // a teardown mid-drag must stop the 16 ms edge-pan loop (it holds lastMv)
+    }
+
     /**
      * Tile-source toggle.
      * OFF -> ON: the ENTIRE heavy block (SQLite COUNT(*), MBTiles handle open, provider build)
