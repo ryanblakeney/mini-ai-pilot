@@ -6,7 +6,7 @@ Score(candidate) = max cosine to the gallery. Reports, per method: same-person v
 true-accept at fixed false-lock rates, and a 'crowd' test: target returns among K random bystanders - how often the
 best-scoring candidate above threshold is the WRONG person (what Ryan saw), right person, or nobody (keeps searching).
 Usage: python eval_market.py <market_dir> [n_ids]"""
-import sys, os, random, glob, json, math
+import sys, os, random, glob, json
 import numpy as np
 from PIL import Image
 import onnxruntime as ort
@@ -69,7 +69,7 @@ def hist_embed(f):
     f_ = np.zeros(54, np.float32); f_[:36] = hist
     for k in range(4): f_[36 + k] = mx[k * 16:(k + 1) * 16].mean()
     for k in range(3):
-        band = a[int(k * 64 / 3):int((k + 1) * 64 / 3)] if False else a[[y for y in range(64) if y * 3 // 64 == k]]
+        band = a[[y for y in range(64) if y * 3 // 64 == k]]
         f_[40 + 3 * k:43 + 3 * k] = band.reshape(-1, 3).mean(0)
     f_[49:52] = a.reshape(-1, 3).mean(0)
     lum = 0.299 * r + 0.587 * g + 0.114 * b; f_[52] = lum.std()
@@ -118,4 +118,5 @@ out.append(evaluate({f: hist_embed(f) for f in need}, "colour fingerprint (app 0
 for m in ("osnet_x0_25_msmt17.onnx", "osnet_x1_0_msdc.onnx"):
     print("embedding:", m, flush=True)
     out.append(evaluate(osnet(m), m))
-json.dump(out, open("eval_market_results.json", "w"), indent=1)
+with open("eval_market_results.json", "w") as fh:
+    json.dump(out, fh, indent=1)

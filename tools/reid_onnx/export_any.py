@@ -4,6 +4,8 @@ import sys, os, numpy as np, torch
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "dl"))
 mod, fac, w, out = sys.argv[1:5]
 m = getattr(__import__(mod), fac)(num_classes=1000, pretrained=False, loss="softmax")
+# weights_only=True cannot load torchreid checkpoints (they embed non-tensor config objects; verified torch 2.15 on this file).
+# Integrity of <w> is enforced by the sha256 pins in tools/fetch_models.sh — only feed this script files fetched through that script.
 sd = torch.load(w, map_location="cpu", weights_only=False)
 if isinstance(sd, dict) and "state_dict" in sd: sd = sd["state_dict"]
 sd = {k[7:] if k.startswith("module.") else k: v for k, v in sd.items() if "classifier" not in k}
