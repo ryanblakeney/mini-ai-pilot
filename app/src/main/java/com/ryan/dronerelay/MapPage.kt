@@ -1,14 +1,12 @@
 package com.ryan.dronerelay
 
 import android.content.Context
-import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Point
 import android.graphics.Typeface
-import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
@@ -36,7 +34,6 @@ import org.osmdroid.util.GeoPoint
 import org.osmdroid.util.MapTileIndex
 import org.osmdroid.views.MapView
 import org.osmdroid.views.Projection
-import org.osmdroid.views.overlay.Marker
 import org.osmdroid.views.overlay.Overlay
 import java.io.File
 import java.net.HttpURLConnection
@@ -156,7 +153,7 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
     private var pausedUi = false
     // waypoints are drawn and touched by FlightLayer (large grab area, lifted drag pin), not by osmdroid Markers
     private var addMode = false
-    private lateinit var hintTv: TextView
+    private val hintTv: TextView
     private val storeDir = File(ctx.applicationContext.filesDir, "plans")
 
     // --- hold-to-activate (1.2 s press; release early = abort) ---
@@ -342,7 +339,7 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
         if (selectedWp >= (p?.waypoints?.size ?: 0)) selectedWp = -1
         refreshWpStrip()
         refreshMarkers()
-        if (::hintTv.isInitialized) updateHint()
+        updateHint()
         mapView?.postInvalidate()
     }
 
@@ -738,6 +735,7 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
         private var downX = 0f; private var downY = 0f
         private var grabDX = 0f; private var grabDY = 0f   // pin centre minus fingertip at grab time (no hop)
         private var dragging = false
+        private var downGrabbed = false            // ACTION_DOWN grabbed a wp/handle: suppress the follow-up tap so it cannot insert again
         private var undoPushed = false
         private var lastMv: MapView? = null
         private var panning = false
@@ -762,8 +760,8 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
         private val panTick = object : Runnable { override fun run() {
             val mv = lastMv ?: return
             if (!dragging || gesture != 1) { panning = false; return }
-            val ax = MapHit.edgePan(fingerX, mv.width.toFloat(), dp(40).toFloat())
-            val ay = MapHit.edgePan(fingerY, mv.height.toFloat(), dp(40).toFloat(), topBand = dp(90).toFloat())
+            val ax = MapHit.edgePan(fingerX, mv.width.toFloat(), dp(MapHit.EDGE_PAN_BAND_DP))
+            val ay = MapHit.edgePan(fingerY, mv.height.toFloat(), dp(MapHit.EDGE_PAN_BAND_DP), topBand = dp(MapHit.EDGE_PAN_TOP_DP))
             if (ax != 0f || ay != 0f) { mv.scrollBy((ax * dp(14)).toInt(), (ay * dp(14)).toInt()); updatePin(mv) }
             panHandler.postDelayed(this, 16)
         } }
@@ -774,14 +772,17 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
             lastMv = mv
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    downGrabbed = false
                     val wps = plan?.waypoints ?: return false
                     val p = pts(pr, wps)
                     val i = MapHit.nearest(p, e.x, e.y, dp(MapHit.WP_GRAB_DP))
                     if (i >= 0) {                                   // a waypoint: grab it NOW (68 dp target), select it, drag on movement
                         gesture = 1; gIdx = i; downX = e.x; downY = e.y; fingerX = e.x; fingerY = e.y
                         grabDX = p[i].x - e.x; grabDY = p[i].y - e.y; dragging = false; undoPushed = false; lift = 0f
+                        dragLat = wps[i].lat; dragLon = wps[i].lon   // seed at grab: updatePin may never succeed (null projection)
                         if (selectedWp != i) { selectedWp = i; refreshWpStrip() }
                         haptic(mv, android.view.HapticFeedbackConstants.VIRTUAL_KEY); mv.postInvalidate()
+                        downGrabbed = true
                         return true
                     }
                     if (wps.size in 2 until RouteLimits.MAX_WAYPOINTS) {   // a midpoint handle: drag it to add a waypoint there
@@ -792,6 +793,7 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
                             gesture = 2; gIdx = hs[best].first; downX = e.x; downY = e.y; fingerX = e.x; fingerY = e.y
                             grabDX = hs[best].second.x - e.x; grabDY = hs[best].second.y - e.y; dragging = false; undoPushed = false; lift = 0f
                             haptic(mv, android.view.HapticFeedbackConstants.VIRTUAL_KEY)
+                            downGrabbed = true
                             return true
                         }
                     }
@@ -851,6 +853,7 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
         /** Taps on empty map: ADD mode drops a waypoint at the finger; a tap near the route line inserts one on it; otherwise deselect. */
         override fun onSingleTapConfirmed(e: MotionEvent, mv: MapView): Boolean {
             if (running) return false
+            if (downGrabbed) { downGrabbed = false; return false }   // the touch handler already grabbed/committed this gesture
             val pr = runCatching { mv.projection }.getOrNull() ?: return false
             val wps = plan?.waypoints ?: emptyList()
             if (addMode) {
@@ -861,7 +864,7 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
                 return true
             }
             if (wps.size >= 2 && wps.size < RouteLimits.MAX_WAYPOINTS) {
-                val hit = MapHit.nearestOnSegments(pts(pr, wps), e.x, e.y, dp(MapHit.LINE_TAP_DP))
+                val hit = MapHit.lineInsertForTap(pts(pr, wps), e.x, e.y, dp(MapHit.LINE_TAP_DP), dp(MapHit.WP_GRAB_DP))
                 if (hit != null) {
                     val g = runCatching { pr.fromPixels(hit.x.toInt(), hit.y.toInt()) }.getOrNull()
                     val next = if (g != null) RouteEditor.inserted(wps, hit.segment, g.latitude, g.longitude) else null
