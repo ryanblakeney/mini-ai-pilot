@@ -63,6 +63,7 @@ class FollowBehavior(
     @Deprecated("ignored, kept for API compat; SCAN sweeps until searchBudgetMs expires") private val scanDeg: Float = 360f,
     private val searchBudgetMs: Long = 30000,
     private val swapAfter: Int = 5,
+    private val swapAfterNewEmb: Int = 3,
 ) : Behavior {
     override val name = "follow"
 
@@ -111,7 +112,7 @@ class FollowBehavior(
                         lastSwapEmbMs = t.embMs
                         lowSimStreak = if (sc < ReID.swapBelowFor(te)) lowSimStreak + 1 else 0
                     }
-                    if (lowSimStreak >= (if (t.embMs == 0L) swapAfter else 3)) seen = false   // identity swap: treat as lost, the gallery stays
+                    if (lowSimStreak >= (if (t.embMs == 0L) swapAfter else swapAfterNewEmb)) seen = false   // identity swap: treat as lost, the gallery stays
                 }
             }
         }

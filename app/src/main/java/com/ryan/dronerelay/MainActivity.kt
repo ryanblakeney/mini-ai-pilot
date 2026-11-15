@@ -106,7 +106,10 @@ class MainActivity : AppCompatActivity() {
             overlay.tracks = tracks; overlay.dets = dets; overlay.targetId = pilot.targetId; overlay.goalFt = pilot.followFt
             tac?.let { th -> th.tracks = tracks; th.targetId = pilot.targetId; th.following = pilot.engaged && pilot.mode == Mode.FOLLOW }
             runOnUiThread {
-                if (hud?.isPanelOpen != false) visionTv?.text = stats + (ob?.let { "  obstacle F%.2f L%.2f R%.2f".format(it.front, it.left, it.right) } ?: "  (no depth)")
+                // frozen depth after depthEnabled=false must not read as live (same age rule as the safety layer:
+                // Vision stamps ObstacleInfo.tMs with System.currentTimeMillis, obstacleMaxAgeMs default 1500)
+                val freshOb = ob?.takeIf { System.currentTimeMillis() - it.tMs <= 1500 }
+                if (hud?.isPanelOpen != false) visionTv?.text = stats + (freshOb?.let { "  obstacle F%.2f L%.2f R%.2f".format(it.front, it.left, it.right) } ?: "  (no depth)")
                 overlay.invalidate(); tac?.invalidate()
             }
         }
