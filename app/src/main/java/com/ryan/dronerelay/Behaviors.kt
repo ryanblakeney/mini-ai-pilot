@@ -49,6 +49,8 @@ object ScanBehavior : Behavior {
  * sweep runs until the search budget expires, and the budget replaces the old give-up timeout.
  * WRONG PERSON: while chasing, if the target's fingerprint stops matching the one captured at lock ([ReID.swapBelow] for [swapAfter]
  * consecutive steps — the byte-tracker swapped identity on a crossing) the behaviour drops into the search plan with the same look.
+ * Once tracks carry timestamped embeddings (every real frame from Perception), the stricter [swapAfterNewEmb] applies instead: each
+ * counted step is then a fresh distinct embedding, so fewer consecutive mismatches already prove the swap.
  */
 class FollowBehavior(
     private val desiredM: () -> Float = { 4.5f },

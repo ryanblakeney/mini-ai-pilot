@@ -618,15 +618,21 @@ class MainActivity : AppCompatActivity() {
     /** Draw one converted camera frame as the preview. */
     // Three reusable preview bitmaps (the decoder thread fills the hidden one, the UI shows a newer one): the old code created a
     // new 0.9 MB bitmap for every frame. 3 slots, not 2: a hardware-accelerated draw can lag a frame or two behind, so the slot
-    // being written must be one the UI cannot still be rendering.
+    // being written must be one the UI cannot still be rendering. A slot is CLAIMED (previewBusy) before setPixels and released
+    // on the next Choreographer frame, by which time the RenderThread has consumed the previous upload — all busy = drop frame.
     private val previewBmps = arrayOfNulls<Bitmap>(3); private var previewIdx = 0
+    private val previewBusy = java.util.concurrent.atomic.AtomicIntegerArray(3)   // 1 = slot posted, RenderThread may still own it (AtomicBooleanArray is absent from android.jar)
     private fun showPreview(f: RgbFrame) {
-        val i = (previewIdx + 1) % 3
+        val i = (1..3).map { (previewIdx + it) % 3 }.firstOrNull { previewBusy.compareAndSet(it, 0, 1) } ?: return
+        previewIdx = i
         var bmp = previewBmps[i]
         if (bmp == null || bmp.width != f.w || bmp.height != f.h) { bmp = Bitmap.createBitmap(f.w, f.h, Bitmap.Config.ARGB_8888); previewBmps[i] = bmp }
         bmp.setPixels(f.argb, 0, f.w, 0, 0, f.w, f.h)
-        previewIdx = i
-        runOnUiThread { if (simImg.visibility != View.VISIBLE) simImg.visibility = View.VISIBLE; simImg.setImageBitmap(bmp) }
+        runOnUiThread {
+            if (simImg.visibility != View.VISIBLE) simImg.visibility = View.VISIBLE
+            simImg.setImageBitmap(bmp)
+            android.view.Choreographer.getInstance().postFrameCallback { previewBusy.set(i, 0) }   // released next frame
+        }
     }
 
     private fun log(s: String) {
