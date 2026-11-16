@@ -1,0 +1,28 @@
+plugins {
+    id 'org.jetbrains.kotlin.jvm'
+    id 'application'
+}
+
+java {
+    sourceCompatibility = JavaVersion.VERSION_17
+    targetCompatibility = JavaVersion.VERSION_17
+}
+
+tasks.withType(org.jetbrains.kotlin.gradle.tasks.KotlinCompile).configureEach {
+    kotlinOptions.jvmTarget = '17'
+}
+
+application {
+    mainClass = 'com.ryan.dronerelay.pilot.runner.MainKt'
+}
+
+// ship the runner at the repo-root build/ so tools/run_headless_step0.sh has one stable path
+tasks.named('installDist') {
+    destinationDir = new File(rootProject.buildDir, 'install/pilot-runner')
+}
+
+dependencies {
+    implementation project(':pilot')
+    implementation 'org.json:json:20240303'
+    testImplementation 'junit:junit:4.13.2'
+}

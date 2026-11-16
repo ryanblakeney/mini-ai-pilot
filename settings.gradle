@@ -6,3 +6,4 @@ dependencyResolutionManagement {
 rootProject.name = "DroneRelay"
 include ":app"
 include ":pilot"
+include ":pilot-runner"
