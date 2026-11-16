@@ -44,6 +44,11 @@ class WorldHudRenderTest {
     private val isBackground = { r: Int, g: Int, b: Int -> r <= 5 && g <= 5 && b <= 7 }
     private val isGreenPath = { r: Int, g: Int, b: Int -> r in 0..115 && g >= 185 && b in 35..150 }
     private val isOrangePath = { r: Int, g: Int, b: Int -> r >= 205 && g in 95..190 && b <= 100 }
+    /** slate/steel-blue LOW ramp tier + white marker windows (same as WorldRenderTest's QC bars). */
+    private val isLowTierBlue = { r: Int, g: Int, b: Int ->
+        r >= 20 && g >= r && b >= g + 15 && b >= 60 && r + g + b > 90
+    }
+    private val isWhiteish = { r: Int, g: Int, b: Int -> r >= 235 && g >= 235 && b >= 235 }
 
     private class Rig(val ctx: Context, val hud: FlyHud, val coord: WorldCoordinator)
 
@@ -82,21 +87,35 @@ class WorldHudRenderTest {
         return Rect(x, y, x + v.width, y + v.height)
     }
 
-    /** Drive the replay driver (fake clock) to the frame whose log time is nearest [tMs] and hand it to the panel. */
+    /**
+     * Mirror WorldRenderTest's proven recipe through the REAL WorldFeed/coordinator path: step the
+     * replay driver frame 0..tMs with the fake clock, one step + one scene poll per frame, so the
+     * scene ingests every frame of the session and the widening-only colour window carries the whole
+     * z span into the panel. (A single clock jump publishes all frames into the one-slot bus but the
+     * scene only ever polls the last one — that was the QC blocker: grey panel, 8 px marker.)
+     */
     private fun driveTo(coord: WorldCoordinator, tMs: Long): WorldSnapshot {
         val frames = coord.frames!!
         val target = frames.last { it.tMs <= tMs }
+        val view = coord.worldView!!
         coord.stepReplayForTest()                 // first step pins the replay origin at the current clock
-        fakeNs = tMs * 1_000_000L
-        coord.stepReplayForTest()
+        for (f in frames.takeWhile { it.tMs <= tMs }) {
+            fakeNs = f.tMs * 1_000_000L + 1
+            coord.stepReplayForTest()             // publish the frames due at this clock tick
+            view.sceneForTest()                   // ... and let the scene poll THIS one before the next lands
+        }
         return target
     }
 
-    private fun chaseCam(view: WorldView, snap: WorldSnapshot, orbitDeg: Double = 0.0, dist: Double = 16.0) {
-        view.sceneForTest()                       // poll the bus so the chase snap sees the fed pose
+    /**
+     * Chase cam on [snap], then the raised QC framing from WorldRenderTest: the voxel mass rides
+     * ABOVE the drone, so the default +30 deg chase pitch frames empty ground; orbit(0, -95)
+     * pitches up to -65 deg elevation so the mass fills the panel as solid massing.
+     */
+    private fun chaseCam(view: WorldView, snap: WorldSnapshot, orbitDeg: Double = 0.0, pitchDeg: Double = -95.0, dist: Double = 16.0) {
         view.cam.snapBehind(OrbitCam.yawDegFromQuatWxyz(snap.pose.quatWxyz))
         view.cam.focusOn(snap.pose.pos)
-        if (orbitDeg != 0.0) view.cam.orbit(orbitDeg, -15.0)
+        view.cam.orbit(orbitDeg, pitchDeg)
         view.cam.distM = dist
         view.sceneForTest()
     }
@@ -144,8 +163,15 @@ class WorldHudRenderTest {
         assertEquals("video holds the left half", 416, hud.getChildAt(0).width)
         val bmp = render(hud, 832, 750)
         save(bmp, "world_split_inner.png")
-        val colored = count(bmp, Rect(416, 0, 832, 750)) { r, g, b -> !isBackground(r, g, b) }
+        val half = Rect(416, 0, 832, 750)
+        val colored = count(bmp, half) { r, g, b -> !isBackground(r, g, b) }
         assertTrue("right half needs >= 1500 coloured non-background px (real voxel content), got $colored", colored >= 1500)
+        // QC bars (frame-by-frame feed + raised camera must land the colour tiers + marker floor)
+        val slate = count(bmp, half, isLowTierBlue)
+        assertTrue("world-half slate/steel LOW ramp tier > 300 px, got $slate", slate > 300)
+        val white = count(bmp, half, isWhiteish)
+        assertTrue("white drone marker >= 100 px, got $white", white >= 100)
+        println("[world-perf] hud split colored=$colored slate=$slate white=$white")
     }
 
     @Test fun worldOverlayCover() {
@@ -175,11 +201,11 @@ class WorldHudRenderTest {
         hud.worldBtn.performClick()
         measure(hud, 832, 750)
         val frames = coord.frames!!
-        driveTo(coord, frames.last().tMs)          // one clock jump publishes the whole log; the last paths frame wins
+        driveTo(coord, frames.last().tMs)          // frame-by-frame replay of the whole log; the last paths frame wins
         val last = frames.last()
         assertTrue("fixture's last frame carries paths", last.paths != null)
         val view = coord.worldView!!
-        chaseCam(view, last, orbitDeg = 56.0, dist = 9.0)   // toward the explored frontier (same recipe as WorldRenderTest)
+        chaseCam(view, last, orbitDeg = 56.0, pitchDeg = -15.0, dist = 9.0)   // toward the explored frontier (same recipe as WorldRenderTest)
         val bmp = render(hud, 832, 750)
         save(bmp, "world_paths_hud.png")
         val green = count(bmp, isGreenPath)
