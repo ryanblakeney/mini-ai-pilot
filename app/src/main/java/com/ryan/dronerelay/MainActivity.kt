@@ -296,12 +296,17 @@ class MainActivity : AppCompatActivity() {
         awaitingTakeoff = true
         log("route: taking off first…")
         l.takeoff { ok, m -> runOnUiThread {
-            if (!ok) { awaitingTakeoff = false; log("route: take-off failed: $m"); refreshButtons(); return@runOnUiThread }
+            // Mavic Mini firmware quirk (DJI MSDK 4.13 release notes): take-off can report an error and still take off.
+            // On the generic code 255 keep watching (same 25 s / >=1 m test); any other refusal is final.
+            if (!ok && !m.contains("code 255")) { awaitingTakeoff = false; log("route: take-off failed: $m"); refreshButtons(); return@runOnUiThread }
+            if (!ok) log("route: DJI said '$m' - known Mavic Mini quirk, watching whether it takes off anyway (25 s)")
+            var lastDiag = 0L
             val t0 = System.currentTimeMillis(); var upSince = 0L
             val h = android.os.Handler(mainLooper)
             h.post(object : Runnable { override fun run() {
                 if (token != takeoffWaitToken) { awaitingTakeoff = false; return }   // cancelled (STOP / new attempt)
                 val t = pilot.tele; val now = System.currentTimeMillis()
+                if (now - lastDiag >= 2000) { lastDiag = now; Diag.d("route", "take-off watch: alt=%.2f flying=%s | %s".format(t?.altM ?: -1.0, t?.flying, dji?.stateSummary() ?: "-")) }
                 if (t != null && t.flying && t.altM >= 1.0) { if (upSince == 0L) upSince = now } else upSince = 0L
                 when {
                     upSince != 0L && now - upSince >= 1500 -> { awaitingTakeoff = false; log("route: airborne at %.1f m - starting plan".format(t?.altM ?: 0.0)); next() }
