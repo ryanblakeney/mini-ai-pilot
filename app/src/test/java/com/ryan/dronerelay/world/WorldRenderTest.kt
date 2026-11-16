@@ -21,8 +21,12 @@ import kotlin.math.abs
  * sizes for the look review (docs/screenshots/world_*.png), pattern copied from
  * TacticalHudRenderTest (Robolectric NATIVE graphics). Data is the bundled replay fixture
  * pushed through the real [WorldScene]; the camera uses the chase cam (double-tap
- * snapBehind from the snapshot pose), plus one manual orbit on the frontier shot because
- * the unknown-frontier shell sits ~60 deg off the body heading — same orbit a user does.
+ * snapBehind from the snapshot pose) + one extra orbit: in this log the occupied mass
+ * rides ABOVE the drone's altitude, so a straight +30 deg chase pitch frames empty ground
+ * (zero of the 3000 cubes' faces land on screen). QC fix: pitch up (-95 deg orbit =>
+ * -65 deg elevation) so the mass fills the panel as SOLID massing, matching the VIZ-1
+ * laptop render, which frames the same mass from its side. The paths shot orbits toward
+ * the unknown-frontier shell (~56 deg off the body heading, near-horizontal depression).
  *
  * Also the 5 ms budget evidence: prints the median raster render ms over 100 renders of a
  * 3000-cube frame (sable number, report honestly).
@@ -80,45 +84,73 @@ class WorldRenderTest {
     private val isWireGrey = { r: Int, g: Int, b: Int -> r >= 85 && r <= 190 && abs(r - g) <= 4 && b >= r && b - r <= 16 }
     private val isWhiteish = { r: Int, g: Int, b: Int -> r >= 235 && g >= 235 && b >= 235 }
 
+    /** slate/steel-blue LOW ramp tier (the family the old shrinking window never showed). */
+    private val isLowTierBlue = { r: Int, g: Int, b: Int ->
+        r >= 20 && g >= r && b >= g + 15 && b >= 60 && r + g + b > 90
+    }
+    private val isBright = { r: Int, g: Int, b: Int -> r + g + b > 90 }
+
     @Test fun innerMidRunFrame() {
         val (view, bmp) = makeView(832, 750)
-        // "mid-run frame with lots of occupied cells": the most-occupied frame of the log
+        // "mid-run frame with lots of occupied cells": the most-occupied frame of the log.
+        // The scene is driven like a real replay session — every frame 0..13 is built — so
+        // the widening-only colour window carries the whole session's z span into this frame
+        // (that is what lands the low voxels in the slate/steel tier, matching VIZ-1).
         val mid = frames[13]
         assertTrue(mid.voxels.occ.size / 3 >= 2000)
-        view.feed.publish(mid)
+        for (f0 in frames.take(14)) {
+            view.feed.publish(f0)
+            view.sceneForTest()
+        }
         view.cam.snapBehind(OrbitCam.yawDegFromQuatWxyz(mid.pose.quatWxyz))
         view.cam.focusOn(mid.pose.pos)
+        view.cam.orbit(0.0, -95.0)   // pitch up (-65 deg elevation) to frame the voxel mass
         view.cam.distM = 16.0
         val frame = view.sceneForTest()
         assertTrue(frame != null)
         view.renderFrameForTest(Canvas(bmp))
         save(bmp, "world_inner.png")
 
+        // post-QC-fix bar: min-size faces make the mass read solid (VIZ-1 parity)
         val colored = count(bmp) { r, g, b -> !isBackground(r, g, b) }
-        assertTrue("world_inner needs >= 2000 non-background px, got $colored", colored >= 2000)
+        assertTrue("world_inner needs > 8000 non-background px, got $colored", colored > 8000)
+        val bright = count(bmp, isBright)
+        assertTrue("world_inner needs > 8000 bright (RGB-sum>90) px, got $bright", bright > 8000)
+        val slate = count(bmp, isLowTierBlue)
+        assertTrue("slate/steel-blue LOW ramp tier needs > 500 px, got $slate", slate > 500)
         val white = count(bmp, isWhiteish)
         assertTrue("white drone marker window >= 20 px, got $white", white >= 20)
-        println("[world-perf] inner colored=$colored white=$white")
+        println("[world-perf] inner colored=$colored bright=$bright slate=$slate white=$white")
     }
 
     @Test fun coverMidRunFrame() {
         val (view, bmp) = makeView(960, 411)
         val mid = frames[13]
-        view.feed.publish(mid)
+        for (f0 in frames.take(14)) {
+            view.feed.publish(f0)
+            view.sceneForTest()
+        }
         view.cam.snapBehind(OrbitCam.yawDegFromQuatWxyz(mid.pose.quatWxyz))
         view.cam.focusOn(mid.pose.pos)
+        view.cam.orbit(0.0, -95.0)   // pitch up toward the voxel mass (see innerMidRunFrame)
         view.cam.distM = 16.0
         assertTrue(view.sceneForTest() != null)
         view.renderFrameForTest(Canvas(bmp))
         save(bmp, "world_cover.png")
         val colored = count(bmp) { r, g, b -> !isBackground(r, g, b) }
-        assertTrue("cover needs >= 2000 non-background px, got $colored", colored >= 2000)
+        assertTrue("cover needs > 8000 non-background px, got $colored", colored > 8000)
+        val slate = count(bmp, isLowTierBlue)
+        assertTrue("cover slate/steel-blue low tier > 500 px, got $slate", slate > 500)
+        println("[world-perf] cover colored=$colored slate=$slate")
     }
 
     @Test fun lastFramePathsAndFrontier() {
         val (view, bmp) = makeView(832, 750)
-        // build the scene through every frame first (trail + colour window history)
-        for (f in frames) view.feed.publish(f)
+        // build the scene through every frame first (trail + widening-only colour window history)
+        for (f in frames) {
+            view.feed.publish(f)
+            view.sceneForTest()
+        }
         val last = frames.last()
         view.feed.publish(last)
         // chase snap, then orbit toward the explored frontier (~55 deg off heading)
@@ -137,7 +169,9 @@ class WorldRenderTest {
         val total = bmp.width * bmp.height
         println("[world-perf] paths green=$green orange=$orange grey=$grey bg%=${100.0 * bg / total}")
         assertTrue("chosen-path green px > 500, got $green", green > 500)
-        assertTrue("backup-path orange px > 300, got $orange", orange > 300)
+        // the trail (QC fix 3: now >= 3 px visible) lies on top and overlaps a stretch of the
+        // backup path, so the orange bar is a bit lower than the pre-QC render (was ~375).
+        assertTrue("backup-path orange px > 250, got $orange", orange > 250)
         assertTrue("grey path/frontier window px > 800, got $grey", grey > 800)
         assertTrue("near-black background > 30% of px, got ${100.0 * bg / total}%", bg > 0.30 * total)
     }

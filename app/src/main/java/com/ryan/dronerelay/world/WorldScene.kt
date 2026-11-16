@@ -34,7 +34,7 @@ class SceneFrame(
     val targetPos: FloatArray?,
     val targetColorArgb: Int,
     val paths: List<PolylineBatch>,
-    /** current slow-smoothed height window (debug / colour evidence). */
+    /** current widening-only height window (debug / colour evidence). */
     val zMin: Double,
     val zMax: Double
 )
@@ -43,7 +43,9 @@ class SceneFrame(
  * Snapshot -> draw batches, with all size caps of APPVIZ_DESIGN decision 5 enforced here:
  * <= 4000 occupied cubes (uniform subsample), <= 1500 unknown wireframes, <= 8 candidate
  * paths, <= 32 points per path, trail <= 60 poses. One instance holds the per-replay colour
- * window and trail state, so replay and live each get their own.
+ * window and trail state, so replay and live each get their own. The height window is
+ * widening-only within a session (widen immediately, NEVER shrink) so the phone ramp keeps
+ * the same cool/warm spread as the VIZ-1 laptop render; [resetColorWindow] restarts it.
  */
 class WorldScene {
 
@@ -54,9 +56,6 @@ class WorldScene {
         const val MAX_CANDIDATE_PATHS = 8
         const val MAX_PATH_POINTS = 32
         const val CUBE_SIZE_SCALE = 0.96
-
-        /** window contraction rate per frame — expansion is immediate ("slow-smoothed"). */
-        private const val SLOW_ALPHA = 0.05
 
         /** pick index i of a uniform `want`-of-`n` subsample (exactly `want` items kept). */
         fun sampleIndex(i: Int, n: Int, want: Int): Int = ((i.toLong() * n) / want).toInt()
@@ -69,6 +68,13 @@ class WorldScene {
     /** duration of the most recent [buildTimed] in ns (timing evidence / watchdog input). */
     var lastBuildNanos = 0L; private set
 
+    /**
+     * Forget the colour window (view/feed restart: toggle-off, feed pause, budget reset).
+     * The next [build] seeds a fresh window from its own frame — widening-only state must
+     * not leak across sessions (APPVIZ decision 4 window lifetime).
+     */
+    fun resetColorWindow() { zMin = Double.NaN; zMax = Double.NaN }
+
     fun build(s: WorldSnapshot): SceneFrame = buildTimed(s).first
 
     /** [build] + how long it took — the measureSceneBuild timing helper (median it in tests). */
@@ -77,7 +83,9 @@ class WorldScene {
         val v = s.voxels
         val cell = v.cell
 
-        // ---- slow-smoothed running min/max of occupied world z (design decision 4)
+        // ---- widening-only running min/max of occupied world z (design decision 4):
+        // the window widens immediately and never shrinks inside a session, so tall early
+        // frames keep the slate-blue low tier alive on later shallow frames (VIZ-1 parity).
         var fMin = Double.POSITIVE_INFINITY
         var fMax = Double.NEGATIVE_INFINITY
         var k = 2
@@ -91,9 +99,7 @@ class WorldScene {
         if (zMin.isNaN()) {
             zMin = fMin; zMax = fMax
         } else {
-            zMin = min(zMin, fMin); zMax = max(zMax, fMax)          // widen now
-            zMin += SLOW_ALPHA * max(0.0, fMin - zMin)              // shrink slowly
-            zMax -= SLOW_ALPHA * max(0.0, zMax - fMax)
+            zMin = min(zMin, fMin); zMax = max(zMax, fMax)          // widen now, never shrink
         }
         if (zMax - zMin < 1e-6) { val mid = (zMax + zMin) / 2.0; zMin = mid - 0.5; zMax = mid + 0.5 }
         val span = zMax - zMin

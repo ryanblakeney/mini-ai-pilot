@@ -60,6 +60,32 @@ class WorldSceneTest {
         }
     }
 
+    @Test fun colourWindowWidensOnlyAndResets() {
+        fun snapZ(seq: Int, zLo: Int, zHi: Int): WorldSnapshot {
+            val occ = intArrayOf(0, 0, zLo, 0, 1, zHi)
+            return WorldSnapshot(
+                seq, seq * 100L,
+                Pose(doubleArrayOf(0.0, 0.0, 0.0), doubleArrayOf(1.0, 0.0, 0.0, 0.0)),
+                Voxels(occ, IntArray(0), IntArray(0), doubleArrayOf(0.0, 0.0, 0.0), 0.2),
+                null, null, null
+            )
+        }
+        val scene = WorldScene()
+        val seed = scene.build(snapZ(0, -20, 10))
+        assertEquals((-20 + 0.5) * 0.2, seed.zMin, 1e-9)
+        assertEquals((10 + 0.5) * 0.2, seed.zMax, 1e-9)
+        val narrow = scene.build(snapZ(1, -5, 0))              // fully inside the old window
+        assertEquals("never shrinks", seed.zMin, narrow.zMin, 1e-9)
+        assertEquals("never shrinks", seed.zMax, narrow.zMax, 1e-9)
+        val wider = scene.build(snapZ(2, -30, 25))             // widening is immediate
+        assertEquals((-30 + 0.5) * 0.2, wider.zMin, 1e-9)
+        assertEquals((25 + 0.5) * 0.2, wider.zMax, 1e-9)
+        scene.resetColorWindow()                               // view/feed restart reseeds
+        val fresh = scene.build(snapZ(3, -5, 0))
+        assertEquals((-5 + 0.5) * 0.2, fresh.zMin, 1e-9)
+        assertEquals((0 + 0.5) * 0.2, fresh.zMax, 1e-9)
+    }
+
     @Test fun trailGrowsToCap() {
         val scene = WorldScene()
         for (i in 0 until 80) {

@@ -19,6 +19,13 @@ import kotlin.math.tan
  * in the same pass, polylines on top (thin grey candidates, bright-green chosen, orange
  * backup), white drone cube + fading trail, muted-red target ring, faint ground grid.
  *
+ * Minimum-visible-size pass (visual QC fix): any projected face whose bbox is < 3 px in
+ * both dims is drawn as a solid 3 px square of its face colour, and a far wireframe box
+ * collapses to a 3 px grey outline square — the voxel mass must read as SOLID massing
+ * (VIZ-1 laptop parity), not sub-pixel dust. The trail is a >= 3 px round-capped stroke and
+ * the drone marker keeps a >= 14 px on-screen floor; the ground grid fades out linearly
+ * below 30 deg camera depression (near-horizontal views would degenerate into flat bands).
+ *
  * Allocation discipline: every scratch buffer is sized once at the [WorldScene] caps
  * (4000 cubes + 1500 wireframes); a full-capacity frame allocates no per-cube objects —
  * quads go through one reused [Path], shaded colours through a bounded cache.
@@ -82,7 +89,12 @@ class RasterRenderer {
         private const val TOP_BOOST = 1.15
         private const val SHADE_CACHE_CAP = 12288
         private const val GRID_EXTENT_M = 45.0
-        private const val GRID_STEP_M = 5.0
+        private const val GRID_STEP_M = 8.0            // 12 lines/axis = 24 total (<= 25)
+        private const val GRID_FADE_FULL_DEP = 30.0    // deg depression: full alpha at/above, 0 at 0
+        private const val MIN_FACE_PX = 3f             // sub-pixel faces -> solid 3 px dot
+        private const val MIN_FACE_HALF = 1.5f
+        private const val TRAIL_MIN_W_PX = 3.5f        // round-capped, visible on phone renders
+        private const val DRONE_MIN_PX = 14f           // drone marker on-screen floor
     }
 
     private val maxPrims = WorldScene.MAX_CUBES + WorldScene.MAX_UNKNOWN
@@ -126,7 +138,7 @@ class RasterRenderer {
             nView[fi][1] = (vm[1] * nx + vm[5] * ny + vm[9] * nz).toFloat()
             nView[fi][2] = (vm[2] * nx + vm[6] * ny + vm[10] * nz).toFloat()
         }
-        if (grid) drawGrid(f, vp, w, h, canvas)
+        if (grid) drawGrid(f, cam, vp, w, h, canvas)
 
         // ---- project + depth-key all solids and wireframes, then draw far-to-near
         var m = 0
@@ -230,13 +242,28 @@ class RasterRenderer {
             if (nv[0] * (eyeView[0] - cvx) + nv[1] * (eyeView[1] - cvy) + nv[2] * (eyeView[2] - cvz) <= 0f) continue
             val i0 = FACE[fi * 4]; val i1 = i0 + 1; val i2 = i0 + 2; val i3 = i0 + 3   // quad is stored in order
             if (cornerVd[base + i0] < 0f || cornerVd[base + i1] < 0f || cornerVd[base + i2] < 0f || cornerVd[base + i3] < 0f) continue
+            // projected face bbox — under 3 px in both dims it would vanish into sub-pixel
+            // dust, so stamp a solid face-coloured square at the face centre instead.
+            var minX = cornerX[base + i0]; var maxX = minX
+            var minY = cornerY[base + i0]; var maxY = minY
+            if (cornerX[base + i1] < minX) minX = cornerX[base + i1] else if (cornerX[base + i1] > maxX) maxX = cornerX[base + i1]
+            if (cornerX[base + i2] < minX) minX = cornerX[base + i2] else if (cornerX[base + i2] > maxX) maxX = cornerX[base + i2]
+            if (cornerX[base + i3] < minX) minX = cornerX[base + i3] else if (cornerX[base + i3] > maxX) maxX = cornerX[base + i3]
+            if (cornerY[base + i1] < minY) minY = cornerY[base + i1] else if (cornerY[base + i1] > maxY) maxY = cornerY[base + i1]
+            if (cornerY[base + i2] < minY) minY = cornerY[base + i2] else if (cornerY[base + i2] > maxY) maxY = cornerY[base + i2]
+            if (cornerY[base + i3] < minY) minY = cornerY[base + i3] else if (cornerY[base + i3] > maxY) maxY = cornerY[base + i3]
+            fillPaint.color = shade(color, fi)
+            if (maxX - minX < MIN_FACE_PX && maxY - minY < MIN_FACE_PX) {
+                val hx = (minX + maxX) * 0.5f; val hy = (minY + maxY) * 0.5f
+                canvas.drawRect(hx - MIN_FACE_HALF, hy - MIN_FACE_HALF, hx + MIN_FACE_HALF, hy + MIN_FACE_HALF, fillPaint)
+                continue
+            }
             quad.rewind()
             quad.moveTo(cornerX[base + i0], cornerY[base + i0])
             quad.lineTo(cornerX[base + i1], cornerY[base + i1])
             quad.lineTo(cornerX[base + i2], cornerY[base + i2])
             quad.lineTo(cornerX[base + i3], cornerY[base + i3])
             quad.close()
-            fillPaint.color = shade(color, fi)
             canvas.drawPath(quad, fillPaint)
         }
     }
@@ -244,6 +271,22 @@ class RasterRenderer {
     private fun drawWire(color: Int, base: Int, c3: Int, canvas: Canvas) {
         strokePaint.color = color
         strokePaint.strokeWidth = 1.5f
+        // whole-box projected bbox: a far box under 3 px collapses to a grey outline square
+        // so the unknown frontier still reads at phone distance (same min-size rule as solids).
+        var minX = Float.MAX_VALUE; var maxX = -Float.MAX_VALUE
+        var minY = Float.MAX_VALUE; var maxY = -Float.MAX_VALUE
+        for (j in 0 until 8) {
+            if (cornerVd[base + j] < 0f) continue
+            val x = cornerX[base + j]; val y = cornerY[base + j]
+            if (x < minX) minX = x; if (x > maxX) maxX = x
+            if (y < minY) minY = y; if (y > maxY) maxY = y
+        }
+        if (maxX < minX) return   // no visible corners
+        if (maxX - minX < MIN_FACE_PX && maxY - minY < MIN_FACE_PX) {
+            val hx = (minX + maxX) * 0.5f; val hy = (minY + maxY) * 0.5f
+            canvas.drawRect(hx - MIN_FACE_HALF, hy - MIN_FACE_HALF, hx + MIN_FACE_HALF, hy + MIN_FACE_HALF, strokePaint)
+            return
+        }
         box.rewind()
         var any = false
         for (e in EDGE_A.indices) {
@@ -278,17 +321,43 @@ class RasterRenderer {
     private fun drawTrail(f: SceneFrame, vp: DoubleArray, aspect: Float, w: Float, h: Float, canvas: Canvas) {
         val t = f.trail
         if (t.count < 2) return
-        strokePaint.strokeWidth = 2.5f
+        strokePaint.strokeWidth = TRAIL_MIN_W_PX   // >= 3 px round-cap so the trail reads on phone
+        val pos = t.positions
         for (i in 1 until t.count) {
-            val a = project(vp, t.positions[(i - 1) * 3].toDouble(), t.positions[(i - 1) * 3 + 1].toDouble(), t.positions[(i - 1) * 3 + 2].toDouble(), aspect, w, h, tmp)
-            val ax = tmp[0]; val ay = tmp[1]
-            val b = project(vp, t.positions[i * 3].toDouble(), t.positions[i * 3 + 1].toDouble(), t.positions[i * 3 + 2].toDouble(), aspect, w, h, tmp)
-            if (a > 0.05f && b > 0.05f) {
-                strokePaint.color = VizColors.trailArgb(t.fade[i])
-                canvas.drawLine(ax, ay, tmp[0], tmp[1], strokePaint)
-            }
+            val ax = pos[(i - 1) * 3].toDouble(); val ay = pos[(i - 1) * 3 + 1].toDouble(); val az = pos[(i - 1) * 3 + 2].toDouble()
+            val bx = pos[i * 3].toDouble(); val by = pos[i * 3 + 1].toDouble(); val bz = pos[i * 3 + 2].toDouble()
+            val da = project(vp, ax, ay, az, aspect, w, h, trailA)
+            val x1p = trailA[0]; val y1p = trailA[1]
+            val db = project(vp, bx, by, bz, aspect, w, h, tmp)
+            var x1 = x1p; var y1 = y1p; var x2 = tmp[0]; var y2 = tmp[1]
+            if (da <= 0.05f && db <= 0.05f) continue   // skip only if BOTH ends project behind the camera
+            if (da <= 0.05f) { clipNearToCamera(ax, ay, az, bx, by, bz, vp, aspect, w, h, trailB); x1 = trailB[0]; y1 = trailB[1] }
+            else if (db <= 0.05f) { clipNearToCamera(bx, by, bz, ax, ay, az, vp, aspect, w, h, trailB); x2 = trailB[0]; y2 = trailB[1] }
+            strokePaint.color = VizColors.trailArgb(t.fade[i])
+            canvas.drawLine(x1, y1, x2, y2, strokePaint)
         }
     }
+
+    /**
+     * Segment a(behind camera)->b(in front): bisect toward a and write the projected point
+     * closest to a that still lands in front of the camera near-limit into [out].
+     */
+    private fun clipNearToCamera(
+        ax: Double, ay: Double, az: Double, bx: Double, by: Double, bz: Double,
+        vp: DoubleArray, aspect: Float, w: Float, h: Float, out: FloatArray
+    ) {
+        var lo = 0.0; var hi = 1.0                      // lo (b side) is in front, hi (a side) is not
+        repeat(12) {
+            val mid = (lo + hi) * 0.5
+            val d = project(vp, bx + (ax - bx) * mid, by + (ay - by) * mid, bz + (az - bz) * mid, aspect, w, h, clipOut)
+            if (d > 0.05f) lo = mid else hi = mid
+        }
+        project(vp, bx + (ax - bx) * lo, by + (ay - by) * lo, bz + (az - bz) * lo, aspect, w, h, out)
+    }
+
+    private val trailA = FloatArray(2)
+    private val trailB = FloatArray(2)
+    private val clipOut = FloatArray(2)
 
     /** White drone cube (bigger than a voxel cell so it reads at chase distance). */
     private fun drawDrone(f: SceneFrame, vp: DoubleArray, vm: DoubleArray, aspect: Float, w: Float, h: Float, canvas: Canvas) {
@@ -297,6 +366,18 @@ class RasterRenderer {
         val cx = p[0].toDouble(); val cy = p[1].toDouble(); val cz = p[2].toDouble()
         val vz = vm[2] * cx + vm[6] * cy + vm[10] * cz + vm[14]
         if (vz > -0.05) return
+        // on-screen size floor: at chase/cover distance the cube form would be a few px and
+        // antialias smears it away, so under 14 px projected edge stamp a solid 14 px square.
+        val pxPerM = (h * 0.5f) / ((-vz).toFloat() * tan(Math.toRadians(OrbitCam.DEFAULT_FOVY_DEG / 2.0)).toFloat())
+        if (size * pxPerM < DRONE_MIN_PX) {
+            val d = project(vp, cx, cy, cz, aspect, w, h, tmp)
+            if (d > 0.05f) {
+                fillPaint.color = f.droneColorArgb
+                canvas.drawRect(tmp[0] - DRONE_MIN_PX / 2f, tmp[1] - DRONE_MIN_PX / 2f,
+                    tmp[0] + DRONE_MIN_PX / 2f, tmp[1] + DRONE_MIN_PX / 2f, fillPaint)
+            }
+            return
+        }
         val cvx = (vm[0] * cx + vm[4] * cy + vm[8] * cz + vm[12]).toFloat()
         val cvy = (vm[1] * cx + vm[5] * cy + vm[9] * cz + vm[13]).toFloat()
         for (j in 0 until 8) {
@@ -330,9 +411,13 @@ class RasterRenderer {
     private val tmpCornerY = FloatArray(8)
     private val tmpCornerVd = FloatArray(8)
 
-    /** Faint ground grid at the drone's altitude, centred on the camera focus. */
-    private fun drawGrid(f: SceneFrame, vp: DoubleArray, w: Float, h: Float, canvas: Canvas) {
-        strokePaint.color = VizColors.GRID
+    /** Faint ground grid at the drone's altitude, centred on the camera focus; fades out
+     * linearly to 0 alpha below 30 deg camera depression (near-horizontal views would
+     * degenerate into flat horizontal bands). */
+    private fun drawGrid(f: SceneFrame, cam: OrbitCam, vp: DoubleArray, w: Float, h: Float, canvas: Canvas) {
+        val fade = (cam.pitchDeg / GRID_FADE_FULL_DEP).coerceIn(0.0, 1.0)
+        if (fade <= 0.0) return
+        strokePaint.color = (VizColors.GRID and 0x00FFFFFF) or ((255.0 * fade).toInt() shl 24)
         strokePaint.strokeWidth = 1f
         val fx = f.dronePos[0].toDouble(); val fy = f.dronePos[1].toDouble(); val z = f.dronePos[2].toDouble()
         var k = -GRID_EXTENT_M

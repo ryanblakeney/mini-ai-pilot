@@ -141,8 +141,9 @@ class WorldView(context: Context, val forceRaster: Boolean = false) : FrameLayou
     /** Hand the watchdog's freshest battery/thermal/pilot-slip readings to the GL render thread (no-op on raster). */
     fun noteStatus(batteryPct: Int?, thermal: ThermalLevel?, slipMs: Long?) { gl?.noteStatus(batteryPct, thermal, slipMs) }
 
-    /** Pause the GL render thread when the panel is torn down (no-op on raster). */
-    fun pauseRender() { runCatching { gl?.onPause() } }
+    /** Pause the GL render thread when the panel is torn down (no-op on raster); also
+     * restarts the widening-only colour window so the next session seeds a fresh one. */
+    fun pauseRender() { scene.resetColorWindow(); runCatching { gl?.onPause() } }
 
     // ---- deterministic test hooks (Robolectric drives the raster path through these) ----
 
