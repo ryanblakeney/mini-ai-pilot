@@ -106,6 +106,7 @@ class DjiLink(private val ctx: Context) : FlightLink {
         status = "aircraft connected: ${p.model}"
         try {
             (p as? Aircraft)?.flightController?.setStateCallback { s: FlightControllerState ->
+                lastState = s
                 pitch = s.attitude.pitch; roll = s.attitude.roll; yaw = s.attitude.yaw
                 val l = s.aircraftLocation
                 lat = l.latitude; lon = l.longitude; alt = l.altitude.toDouble()
@@ -146,6 +147,18 @@ class DjiLink(private val ctx: Context) : FlightLink {
     }
 
     override fun disconnect() { codec?.cleanSurface(); codec = null; started = false }
+
+    @Volatile private var lastState: FlightControllerState? = null
+
+    /** One line of everything DJI says can block a take-off ("Undefined Error" = abnormal aircraft status per DJI). */
+    fun stateSummary(): String = runCatching {
+        val s = lastState ?: return "no flight-controller state yet"
+        val c = fc()?.compass
+        "motors=${s.areMotorsOn()} flying=${s.isFlying} mode=${s.flightModeString} gps=${s.gpsSignalLevel} sats=${s.satelliteCount} " +
+            "home=${s.isHomeLocationSet} imuWarming=${s.isIMUPreheating} compassErr=${c?.hasError()} compassCal=${c?.isCalibrating} " +
+            "lowBatt=${s.isLowerThanBatteryWarningThreshold} seriousLowBatt=${s.isLowerThanSeriousBatteryWarningThreshold} " +
+            "visionPos=${s.isVisionPositioningSensorBeingUsed} ultrasonicErr=${s.doesUltrasonicHaveError()} wind=${s.flightWindWarning} sim=${simGate.simConfirmed}"
+    }.getOrElse { "state summary failed: $it" }
 
     private fun fc(): FlightController? = (DJISDKManager.getInstance().product as? Aircraft)?.flightController
     private fun cb(what: String, done: (Boolean, String) -> Unit) = object : CommonCallbacks.CompletionCallback<DJIError> {
@@ -282,7 +295,15 @@ class DjiLink(private val ctx: Context) : FlightLink {
      *  (0.13.5 and earlier sent startTakeoff to the real aircraft unconditionally.) */
     override fun takeoff(done: (Boolean, String) -> Unit) {
         if (!simGate.simConfirmed) { log("take-off refused: FC simulator not running (bench build)"); return done(false, "locked - turn the FC simulator ON first (props off)") }
-        val f = fc() ?: return done(false, "no flight controller"); f.startTakeoff(cb("takeoff", done))
+        val f = fc() ?: return done(false, "no flight controller")
+        log("takeoff requested | " + stateSummary())
+        f.startTakeoff(object : CommonCallbacks.CompletionCallback<DJIError> {
+            override fun onResult(e: DJIError?) {
+                if (e == null) { log("takeoff: ok"); done(true, "ok"); return }
+                log("takeoff: REFUSED code=${e.errorCode} '${e.description}' | " + stateSummary())
+                done(false, "${e.description} (code ${e.errorCode})")
+            }
+        })
     }
     override fun land(done: (Boolean, String) -> Unit) { val f = fc() ?: return done(false, "no flight controller"); f.startLanding(cb("land", done)) }
     override fun goHome(done: (Boolean, String) -> Unit) { val f = fc() ?: return done(false, "no flight controller"); f.startGoHome(cb("return to home", done)) }
