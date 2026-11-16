@@ -69,7 +69,7 @@ class SimLink(private val host: String, private val port: Int = 9930) : FlightLi
         lastYaw = j.optDouble("yaw", 0.0).toFloat()
         // The sim has no FC home; the bridge supplies homeSet/homeLat/homeLon in the telemetry JSON.
         onTelemetry?.invoke(Telemetry(
-            j.optLong("t", System.currentTimeMillis()), "sim",
+            System.currentTimeMillis(), "sim",   // RECEIVE time on the phone (like DjiLink): the bridge "t" is the laptop clock -> skew tripped "telemetry lost" (2026-11-15)
             j.optDouble("pitch"), j.optDouble("roll"), j.optDouble("yaw"),
             j.optDouble("lat"), j.optDouble("lon"), j.optDouble("alt"),
             j.optDouble("vn"), j.optDouble("ve"), j.optDouble("vd"),
