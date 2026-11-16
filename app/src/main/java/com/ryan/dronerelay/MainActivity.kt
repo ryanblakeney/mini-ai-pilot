@@ -152,9 +152,9 @@ class MainActivity : AppCompatActivity() {
             engage = { confirmEngage() },
             // the HUD's press-and-hold IS the confirmation (DJI Fly pattern), so no dialog here
             takeoff = { link?.takeoff { ok, m -> log("takeoff: $m") } },
-            land = { pilot.stop("landing"); link?.land { ok, m -> log("land: $m") } },
+            land = { takeoffWaitToken++; pilot.stop("landing"); link?.land { ok, m -> log("land: $m") } },
             rth = { rth() },
-            stop = { pilot.stop("STOP pressed"); pcLink?.stopAll("STOP pressed") },
+            stop = { takeoffWaitToken++; pilot.stop("STOP pressed"); pcLink?.stopAll("STOP pressed") },
             record = { toggleRecord() },
             track = { toggleTrack() },
             follow = { cls -> follow(cls) },
@@ -187,7 +187,7 @@ class MainActivity : AppCompatActivity() {
         // NAV1 §1: root stacks [FlyHud, MapPage]. No setContentView swap — video surface and links stay alive under the map.
         val mp = MapPage(this, MapActions(
             video = { showHud() },
-            stop = { pilot.stop("STOP pressed"); pcLink?.stopAll("STOP pressed") },
+            stop = { takeoffWaitToken++; pilot.stop("STOP pressed"); pcLink?.stopAll("STOP pressed") },
             log = { s -> Diag.d("map", s); log(s) },
             planChanged = { p -> navPlan = p; mapPage?.setPlan(p) },
             check = { showChecklist() },
@@ -270,12 +270,39 @@ class MainActivity : AppCompatActivity() {
         if (pilot.mode == Mode.ROUTE) return log("route already running")
         if (!pilot.engaged) {
             if (pcLink?.engaged == true) { log("PC link has control"); return }
-            confirm("Take control to fly the plan?", "The app will take the sticks, hover, then fly '${plan.name}' (${plan.waypoints.size} wp). STOP (red button or either volume key) always wins.") {
-                pilot.engage { ok, m -> runOnUiThread {
+            val onGround = pilot.tele?.flying != true
+            confirm("Take control to fly the plan?", (if (onGround) "The aircraft is on the ground: it will TAKE OFF first (simulator only in this build), " else "The app will ") +
+                    "take the sticks, hover, then fly '${plan.name}' (${plan.waypoints.size} wp). STOP (red button or either volume key) always wins.") {
+                val go = { pilot.engage { ok, m -> runOnUiThread {
                     if (ok) startRouteNow(plan) else { log("engage failed: $m"); refreshButtons() }
-                } }
+                } } }
+                if (onGround) takeoffThen(go) else go()
             }
         } else startRouteNow(plan)
+    }
+
+    /** Route start from the ground: DJI take-off (locked to the FC simulator in DjiLink), then wait until airborne at >= 1 m
+     *  and 1.5 s settled before handing over. Gives up after 25 s. Any STOP / app leaving the screen cancels (engaged stays false). */
+    private var takeoffWaitToken = 0
+    private fun takeoffThen(next: () -> Unit) {
+        val l = link ?: return log("no aircraft link")
+        val token = ++takeoffWaitToken
+        log("route: taking off first…")
+        l.takeoff { ok, m -> runOnUiThread {
+            if (!ok) { log("route: take-off failed: $m"); refreshButtons(); return@runOnUiThread }
+            val t0 = System.currentTimeMillis(); var upSince = 0L
+            val h = android.os.Handler(mainLooper)
+            h.post(object : Runnable { override fun run() {
+                if (token != takeoffWaitToken) return                          // cancelled (STOP / screen left / new attempt)
+                val t = pilot.tele; val now = System.currentTimeMillis()
+                if (t != null && t.flying && t.altM >= 1.0) { if (upSince == 0L) upSince = now } else upSince = 0L
+                when {
+                    upSince != 0L && now - upSince >= 1500 -> { log("route: airborne at %.1f m - starting plan".format(t?.altM ?: 0.0)); next() }
+                    now - t0 > 25_000 -> { log("route: take-off did not reach 1 m in 25 s - plan NOT started"); refreshButtons() }
+                    else -> h.postDelayed(this, 250)
+                }
+            } })
+        } }
     }
 
     private fun startRouteNow(plan: RoutePlan) {
@@ -369,7 +396,7 @@ class MainActivity : AppCompatActivity() {
         root.addView(row(btn("Follow person") { follow(0) }, btn("Follow bike") { follow(1) }, btn("Follow car") { follow(2) }, btn("Look around") { needEngaged { pilot.setMode(Mode.SCAN) } }))
         rthBtn = btn("Return home") { rth() }
         root.addView(row(btn("Take off") { confirm("Take off?", "The aircraft will take off and hover. Area clear, props on?") { link?.takeoff { ok, m -> log("takeoff: $m") } } },
-            btn("Land") { confirm("Land now?", "The aircraft will descend and land where it is.") { pilot.stop("landing"); link?.land { ok, m -> log("land: $m") } } }, rthBtn))
+            btn("Land") { confirm("Land now?", "The aircraft will descend and land where it is.") { takeoffWaitToken++; pilot.stop("landing"); link?.land { ok, m -> log("land: $m") } } }, rthBtn))
         boxesBtn = btn("Boxes") { toggleBoxes() }
         trackBtn = btn("Track") { toggleTrack() }
         root.addView(row(boxesBtn, trackBtn, avoidBtn, recBtn))
@@ -379,7 +406,7 @@ class MainActivity : AppCompatActivity() {
         root.addView(row(btn("-5 m") { setFence(pilot.fenceM - 5f) }, fenceTv, btn("+5 m") { setFence(pilot.fenceM + 5f) }))
         val stop = Button(this).apply {
             text = "STOP  (give control back to the remote)"; textSize = 20f; setTextColor(Color.WHITE); setBackgroundColor(Color.rgb(200, 0, 0))
-            setOnClickListener { pilot.stop("STOP pressed"); pcLink?.stopAll("STOP pressed") }
+            setOnClickListener { takeoffWaitToken++; pilot.stop("STOP pressed"); pcLink?.stopAll("STOP pressed") }
         }
         root.addView(stop, LinearLayout.LayoutParams(-1, 220).apply { topMargin = 12; bottomMargin = 8 })
         val l = TextView(this).apply { textSize = 10f; setTextColor(Color.GRAY) }
@@ -544,7 +571,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startInner(sim: Boolean) {
-        pilot.stop("switching link")
+        takeoffWaitToken++; pilot.stop("switching link")
         autoRecState.reset()
         pcLink?.stopAll("switching link")
         link?.disconnect()
@@ -585,7 +612,7 @@ class MainActivity : AppCompatActivity() {
         l.onSticks = { lx, ly, rx, ry ->
             recorder.sticks(lx, ly, rx, ry)
             if ((pilot.engaged || pcLink?.engaged == true) && maxOf(Math.abs(lx), Math.abs(ly), Math.abs(rx), Math.abs(ry)) > 0.25f) {
-                pilot.stop("remote stick moved"); pcLink?.stopAll("remote stick moved")
+                takeoffWaitToken++; pilot.stop("remote stick moved"); pcLink?.stopAll("remote stick moved")
             }
         }
         l.onTelemetry = { t ->
@@ -667,7 +694,7 @@ class MainActivity : AppCompatActivity() {
 
     // Either volume key is a hardware STOP.
     override fun onKeyDown(keyCode: Int, e: KeyEvent?): Boolean {
-        if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN || keyCode == KeyEvent.KEYCODE_VOLUME_UP) { pilot.stop("volume key"); pcLink?.stopAll("volume key"); return true }
+        if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN || keyCode == KeyEvent.KEYCODE_VOLUME_UP) { takeoffWaitToken++; pilot.stop("volume key"); pcLink?.stopAll("volume key"); return true }
         return super.onKeyDown(keyCode, e)
     }
     /** Fold / unfold / resize: the manifest keeps this activity alive (a restart would drop the drone link, the recording and
@@ -676,7 +703,7 @@ class MainActivity : AppCompatActivity() {
         super.onConfigurationChanged(c)
         Diag.d("ui", "screen changed: ${c.screenWidthDp}x${c.screenHeightDp}dp sw=${c.smallestScreenWidthDp}dp (fold/unfold or resize; no restart)")
     }
-    override fun onPause() { super.onPause(); autoRecState.pause(); mapPage?.pauseMap(); if (pilot.engaged) pilot.stop("app left the screen"); pcLink?.stopAll("app left the screen") }
+    override fun onPause() { super.onPause(); autoRecState.pause(); mapPage?.pauseMap(); takeoffWaitToken++; if (pilot.engaged) pilot.stop("app left the screen"); pcLink?.stopAll("app left the screen") }
     override fun onResume() { super.onResume(); mapPage?.resumeMap() }
-    override fun onDestroy() { pilot.stop("app closing"); pcLink?.stop(); recorder.stop(); engine.stop(); mapPage?.cancelTileSave(); tone?.release(); if (android.os.Build.VERSION.SDK_INT >= 29) runCatching { thermalListener?.let { (getSystemService(POWER_SERVICE) as android.os.PowerManager).removeThermalStatusListener(it) } }; thermalListener = null; super.onDestroy(); link?.disconnect(); server.stop() }
+    override fun onDestroy() { takeoffWaitToken++; pilot.stop("app closing"); pcLink?.stop(); recorder.stop(); engine.stop(); mapPage?.cancelTileSave(); tone?.release(); if (android.os.Build.VERSION.SDK_INT >= 29) runCatching { thermalListener?.let { (getSystemService(POWER_SERVICE) as android.os.PowerManager).removeThermalStatusListener(it) } }; thermalListener = null; super.onDestroy(); link?.disconnect(); server.stop() }
 }

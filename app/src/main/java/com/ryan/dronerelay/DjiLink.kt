@@ -278,7 +278,12 @@ class DjiLink(private val ctx: Context) : FlightLink {
         return true
     }
 
-    override fun takeoff(done: (Boolean, String) -> Unit) { val f = fc() ?: return done(false, "no flight controller"); f.startTakeoff(cb("takeoff", done)) }
+    /** Bench build: take-off is locked exactly like the sticks - only while the FC simulator is CONFIRMED running (fail closed).
+     *  (0.13.5 and earlier sent startTakeoff to the real aircraft unconditionally.) */
+    override fun takeoff(done: (Boolean, String) -> Unit) {
+        if (!simGate.simConfirmed) { log("take-off refused: FC simulator not running (bench build)"); return done(false, "locked - turn the FC simulator ON first (props off)") }
+        val f = fc() ?: return done(false, "no flight controller"); f.startTakeoff(cb("takeoff", done))
+    }
     override fun land(done: (Boolean, String) -> Unit) { val f = fc() ?: return done(false, "no flight controller"); f.startLanding(cb("land", done)) }
     override fun goHome(done: (Boolean, String) -> Unit) { val f = fc() ?: return done(false, "no flight controller"); f.startGoHome(cb("return to home", done)) }
     override fun cancelGoHome(done: (Boolean, String) -> Unit) { val f = fc() ?: return done(false, "no flight controller"); f.cancelGoHome(cb("cancel return to home", done)) }
