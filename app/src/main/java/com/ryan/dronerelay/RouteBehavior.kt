@@ -29,6 +29,7 @@ class RouteBehavior(private val legs: List<FlightLeg>, private val onLog: (Strin
 
     private var prevMs = 0L
     private var dwellMs = 0L
+    private var nearMs = 0L     // time spent inside NEAR_M of the current waypoint without reaching REACH_M
     private val kP = 0.3f   // m/s per metre of horizontal error
     private val kYaw = 1.5f // deg/s per degree of heading error (SafetyLayer caps at 30 deg/s)
 
@@ -70,8 +71,11 @@ class RouteBehavior(private val legs: List<FlightLeg>, private val onLog: (Strin
         val errE = leg.e - o.eastM
         val distH = hypot(errN, errE)
         val dUp = leg.up - t.altM.toFloat()
-        if (distH <= RouteLimits.REACH_M && abs(dUp) <= RouteLimits.ALT_BAND_M) {
-            onLog("wp $waypointIndex reached")
+        if (distH <= RouteLimits.NEAR_M) nearMs += dtMs else nearMs = 0L
+        val gpsLimit = nearMs >= RouteLimits.NEAR_TIMEOUT_MS
+        if ((distH <= RouteLimits.REACH_M || gpsLimit) && abs(dUp) <= RouteLimits.ALT_BAND_M) {
+            onLog("wp $waypointIndex reached" + if (distH > RouteLimits.REACH_M) " (GPS limit: %.1f m after %d s close by)".format(distH, nearMs / 1000) else " (%.1f m)".format(distH))
+            nearMs = 0L
             if (leg.hoverSec <= 0L) advance() else { phase = Phase.DWELL; dwellMs = 0L }
             return VelCmd.ZERO
         }
