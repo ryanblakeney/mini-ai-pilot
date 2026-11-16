@@ -137,4 +137,12 @@ class RouteBehaviorTest {
         assertEquals(-20f, RouteBehavior.angleDiff(350f, 10f), 1e-4f)
         assertEquals(180f, kotlin.math.abs(RouteBehavior.angleDiff(180f, 0f)), 1e-4f)
     }
+
+    /** 1 m reach, but a drone stuck just outside it (GPS noise) still moves on after NEAR_TIMEOUT_MS. */
+    @Test fun nearTimeoutCountsAsReached() {
+        val b = RouteBehavior(listOf(FlightLeg(1.8f, 0f, 5f, 1f, 0L, WaypointType.NORMAL)))
+        var now = 0L
+        repeat((RouteLimits.NEAR_TIMEOUT_MS / 50L + 5).toInt()) { now += 50L; b.step(Observation(tele(5.0), now, null, null, 0f, 0f, 0f)) }   // position frozen 1.8 m away
+        assertTrue("moved on after the near timeout", b.finished)
+    }
 }

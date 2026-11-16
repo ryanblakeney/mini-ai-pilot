@@ -28,7 +28,9 @@ object RouteLimits {
     const val SPEED_MAX = 1.0f
     const val HOVER_MAX = 120
     const val MAX_WAYPOINTS = 30
-    const val REACH_M = 2.5f            // honest: phone/aircraft GPS is metres-off; "reached" = within ~2-3 m
+    const val REACH_M = 1.0f            // Ryan 2026-11-15: pass over the point (was 2.5). Real GPS is ~1-2 m off, hence NEAR_*:
+    const val NEAR_M = 2.5f             // within this for NEAR_TIMEOUT_MS without making 1 m -> counted reached ("GPS limit")
+    const val NEAR_TIMEOUT_MS = 8000L
     const val ALT_BAND_M = 1f
     const val MAX_DIST_DEFAULT_M = 100f // line-of-sight pref default
     const val MIN_SATS = 10             // sats are the only accuracy signal telemetry carries
