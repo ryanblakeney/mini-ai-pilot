@@ -88,7 +88,9 @@ with `u = (col+0.5-cx)/fx`, `v = (row+0.5-cy)/fy`. Subsample: ray i samples colu
 
 Ryan writes the core (his learning goal). This card ships: this design note, `MAP1_GUIDE.md`
 (steps, each with a named test), typed stubs + `MemoryGrid` interface in
-`app/src/main/java/com/ryan/dronerelay/map/`, failing JUnit tests `Map1Step*Test` in
-`app/src/test/java/com/ryan/dronerelay/map/`, and two private replay fixtures (analytic room +
-M2 sim capture subsampled to 64x36). Repo stays local: branch, commit, never push; fixtures and
-flight data never published.
+`app/src/main/java/com/ryan/dronerelay/pilot/map/` (pure Kotlin — **no `android.*` imports**;
+PILOT-CORE `t_732d48b6` moves this package into the pure-Kotlin pilot module unchanged),
+failing JUnit tests `Map1Step*Test` in
+`app/src/test/java/com/ryan/dronerelay/pilot/map/`, and two private replay fixtures (analytic
+room + M2 sim capture subsampled to 64x36). Repo stays local: branch, commit, never push;
+fixtures and flight data never published.

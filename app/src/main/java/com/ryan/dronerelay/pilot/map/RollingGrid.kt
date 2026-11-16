@@ -1,4 +1,4 @@
-package com.ryan.dronerelay.map
+package com.ryan.dronerelay.pilot.map
 
 /**
  * The rolling 3-D memory grid Ryan implements step-by-step (docs/MAP1_GUIDE.md):

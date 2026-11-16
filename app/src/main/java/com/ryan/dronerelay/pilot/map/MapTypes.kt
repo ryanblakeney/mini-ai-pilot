@@ -1,4 +1,4 @@
-package com.ryan.dronerelay.map
+package com.ryan.dronerelay.pilot.map
 
 // MAP-1 spike contracts — see docs/MAP1_GUIDE.md and docs/M5_DESIGN.md (§3-§5).
 // Do not change these signatures: the Map1Step*Test suite compiles against them.

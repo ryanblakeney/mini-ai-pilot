@@ -1,9 +1,10 @@
 # MAP-1 guide — a rolling 3-D memory the drone can trust
 
 You build the core; the stubs and the tests are already in the repo on branch **`map1-spike`**
-(`~/projects/dji-relay`, package `com.ryan.dronerelay.map`). Each step ends when its named test
-goes green. Design rationale lives in `M5_DESIGN.md` next to this file — read its §3–§5 once
-before step 5.
+(`~/projects/dji-relay`, package `com.ryan.dronerelay.pilot.map` — pure Kotlin, no `android.*`
+imports; PILOT-CORE later moves this package into the pilot module as-is). Each step ends when
+its named test goes green. Design rationale lives in `M5_DESIGN.md` next to this file — read its
+§3–§5 once before step 5.
 
 The picture: the Mini's camera gives a metric depth image; the drone's telemetry gives its pose;
 you fuse both into a robot-centred, forgetful 3-D grid — free / occupied / UNKNOWN — so a
@@ -19,12 +20,12 @@ phone later; the laptop perf test is only a proxy).
 cd ~/projects/dji-relay
 git checkout map1-spike        # the spike branch; never push, never touch app_key.env
 # run one step's tests (step number as a glob):
-./build.sh :app:testDebugUnitTest --tests 'com.ryan.dronerelay.map.Map1Step2KeysTest'
+./build.sh :app:testDebugUnitTest --tests 'com.ryan.dronerelay.pilot.map.Map1Step2KeysTest'
 # everything:
-./build.sh :app:testDebugUnitTest --tests 'com.ryan.dronerelay.map.*'
+./build.sh :app:testDebugUnitTest --tests 'com.ryan.dronerelay.pilot.map.*'
 ```
 
-Files you own (all in `app/src/main/java/com/ryan/dronerelay/map/`):
+Files you own (all in `app/src/main/java/com/ryan/dronerelay/pilot/map/`):
 
 | File | You add | Steps |
 |---|---|---|
@@ -47,7 +48,7 @@ Default `GridConfig` (the tests assume these): cell 0.25 m, radius 30 m, `lHit=+
 Nothing to code. Run everything:
 
 ```bash
-./build.sh :app:testDebugUnitTest --tests 'com.ryan.dronerelay.map.*'
+./build.sh :app:testDebugUnitTest --tests 'com.ryan.dronerelay.pilot.map.*'
 ```
 
 `Map1Step1SanityTest` must be green (fixtures load, a synthetic wall exists) and every other

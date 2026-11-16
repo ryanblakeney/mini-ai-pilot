@@ -1,4 +1,4 @@
-package com.ryan.dronerelay.map
+package com.ryan.dronerelay.pilot.map
 
 /**
  * World point <-> voxel key helpers (MAP1_GUIDE.md step 2): floor-based cell index per axis,

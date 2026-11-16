@@ -1,4 +1,4 @@
-package com.ryan.dronerelay.map
+package com.ryan.dronerelay.pilot.map
 
 import java.nio.ByteBuffer
 import java.nio.ByteOrder

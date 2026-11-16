@@ -1,4 +1,4 @@
-package com.ryan.dronerelay.map
+package com.ryan.dronerelay.pilot.map
 
 /**
  * Depth pixel -> world ray directions (MAP1_GUIDE.md step 5, convention in M5_DESIGN §4):
