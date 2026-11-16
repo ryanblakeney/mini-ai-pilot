@@ -28,5 +28,13 @@ class SimGate {
     companion object {
         /** Static view of the exact same decision (unit tests target this entry point). */
         fun permitStick(simConfirmed: Boolean, controlOn: Boolean): Boolean = simConfirmed && controlOn
+
+        /** A usable sim home: finite, in range, not the 0,0 "no fix" value. DJI reports NaN lat/lon without a fix (0.13.3 bug: NaN was pre-filled). */
+        fun validHome(lat: Double, lon: Double): Boolean =
+            lat.isFinite() && lon.isFinite() && lat in -90.0..90.0 && lon in -180.0..180.0 && !(lat == 0.0 && lon == 0.0)
+
+        /** First valid candidate in priority order (aircraft home, aircraft position, phone, last used), or null. */
+        fun pickHome(candidates: List<Pair<Double, Double>?>): Pair<Double, Double>? =
+            candidates.firstOrNull { it != null && validHome(it.first, it.second) }
     }
 }

@@ -392,32 +392,46 @@ class MainActivity : AppCompatActivity() {
     private fun confirm(title: String, msg: String, ok: () -> Unit) {
         AlertDialog.Builder(this).setTitle(title).setMessage(msg).setNegativeButton("Cancel", null).setPositiveButton("Yes") { _, _ -> ok() }.show()
     }
-    /** DEV bench (props-off only): start/stop DJI's flight-controller-internal simulator. Long-press the Aircraft button to open. */
+    /** DEV bench (props-off only): ONE TAP toggles DJI's flight-controller-internal simulator.
+     *  Home is picked automatically (aircraft home -> aircraft position -> phone location -> last used -> last map spot);
+     *  the typing dialog only appears when none of those is valid. DJI reports NaN without a GPS fix (indoors), so NaN/0,0 are skipped. */
     private fun devSimDialog() {
         val d = dji ?: return log("connect the Aircraft link first")
+        if (d.simGate.simConfirmed) { log("stopping FC sim"); d.stopSim { _, m -> runOnUiThread { log(m); refreshButtons() } }; return }
         val t = pilot.tele
-        val (preLat, preLon) = when {
-            t != null && t.homeSet -> t.homeLat.toString() to t.homeLon.toString()
-            t != null && t.sats > 0 && t.lat != 0.0 -> t.lat.toString() to t.lon.toString()
-            else -> (prefs.getString("simHomeLat", "") ?: "") to (prefs.getString("simHomeLon", "") ?: "")
-        }
-        val num = android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL or android.text.InputType.TYPE_NUMBER_FLAG_SIGNED
-        val latEt = EditText(this).apply { hint = "home latitude"; inputType = num; setText(preLat) }
-        val lonEt = EditText(this).apply { hint = "home longitude"; inputType = num; setText(preLon) }
-        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(48, 12, 48, 0); addView(latEt); addView(lonEt) }
-        AlertDialog.Builder(this).setTitle("DEV — FC simulator (props-off bench only)").setView(box)
-            .setPositiveButton("Start FC sim") { _, _ ->
-                val lat = latEt.text.toString().toDoubleOrNull()
-                val lon = lonEt.text.toString().toDoubleOrNull()
-                if (lat == null || lon == null || lat == 0.0 || lon == 0.0 || lat !in -90.0..90.0 || lon !in -180.0..180.0) {
-                    log("DEV FC sim: enter a valid non-zero home latitude and longitude"); return@setPositiveButton
-                }
-                prefs.edit().putString("simHomeLat", lat.toString()).putString("simHomeLon", lon.toString()).apply()
-                d.startSim(lat, lon) { _, m -> runOnUiThread { log(m); refreshButtons() } }
+        val phone: Pair<Double, Double>? = runCatching {
+            if (androidx.core.content.ContextCompat.checkSelfPermission(this, android.Manifest.permission.ACCESS_COARSE_LOCATION) != android.content.pm.PackageManager.PERMISSION_GRANTED) null
+            else {
+                val lm = getSystemService(android.content.Context.LOCATION_SERVICE) as android.location.LocationManager
+                lm.getProviders(true).mapNotNull { runCatching { lm.getLastKnownLocation(it) }.getOrNull() }.maxByOrNull { it.time }?.let { it.latitude to it.longitude }
             }
-            .setNegativeButton("Stop FC sim") { _, _ -> d.stopSim { _, m -> runOnUiThread { log(m); refreshButtons() } } }
+        }.getOrNull()
+        val saved = prefs.getString("simHomeLat", null)?.toDoubleOrNull()?.let { la -> prefs.getString("simHomeLon", null)?.toDoubleOrNull()?.let { la to it } }
+        val mapSp = getSharedPreferences("mappage", android.content.Context.MODE_PRIVATE)
+        val mapSpot = if (mapSp.contains("lat")) mapSp.getFloat("lat", 0f).toDouble() to mapSp.getFloat("lon", 0f).toDouble() else null
+        val home = SimGate.pickHome(listOf(
+            t?.takeIf { it.homeSet }?.let { it.homeLat to it.homeLon }, t?.let { it.lat to it.lon }, phone, saved, mapSpot))
+        if (home != null) { startSimAt(d, home.first, home.second); return }
+        // nothing usable: ask (fields start EMPTY, never "NaN")
+        val num = android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL or android.text.InputType.TYPE_NUMBER_FLAG_SIGNED
+        val latEt = EditText(this).apply { hint = "home latitude"; inputType = num }
+        val lonEt = EditText(this).apply { hint = "home longitude"; inputType = num }
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(48, 12, 48, 0); addView(latEt); addView(lonEt) }
+        AlertDialog.Builder(this).setTitle("FC simulator: no position found").setView(box)
+            .setPositiveButton("Start FC sim") { _, _ ->
+                val lat = latEt.text.toString().toDoubleOrNull(); val lon = lonEt.text.toString().toDoubleOrNull()
+                if (lat == null || lon == null || !SimGate.validHome(lat, lon)) { log("DEV FC sim: enter a valid non-zero home latitude and longitude"); return@setPositiveButton }
+                startSimAt(d, lat, lon)
+            }
             .setNeutralButton("Cancel", null).show()
     }
+
+    private fun startSimAt(d: DjiLink, lat: Double, lon: Double) {
+        prefs.edit().putString("simHomeLat", lat.toString()).putString("simHomeLon", lon.toString()).apply()
+        log("starting FC sim (props OFF) - tap again to stop")
+        d.startSim(lat, lon) { _, m -> runOnUiThread { log(m); refreshButtons() } }
+    }
+
     /** The dev bench FC-sim flag appended to the status line whenever the SDK confirmed the simulator running. */
     private fun simTag() = if (dji?.simGate?.simConfirmed == true) "  FC-SIM ON" else ""
     private fun setStatus(s: String) { statusBase = s; if (::statusTv.isInitialized) statusTv.text = s + simTag() }
