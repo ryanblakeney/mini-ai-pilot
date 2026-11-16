@@ -583,6 +583,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startInner(sim: Boolean) {
+        if (sim) {   // repeat tap on Simulator while already connecting/connected to the same laptop: keep that link
+            val h = simHost?.text?.toString()?.trim()?.ifEmpty { "192.168.0.2" } ?: "192.168.0.2"
+            if ((link as? SimLink)?.isActiveFor(h) == true) { log("simulator already connecting/connected to $h"); return }
+        }
         takeoffWaitToken++; pilot.stop("switching link")
         autoRecState.reset()
         pcLink?.stopAll("switching link")
