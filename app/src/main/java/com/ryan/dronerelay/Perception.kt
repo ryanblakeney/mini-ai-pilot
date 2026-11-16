@@ -183,6 +183,30 @@ class DepthEstimator(ctx: Context) {
     fun close() { try { session.close() } catch (_: Throwable) {} }
 }
 
+/**
+ * Tracker long-gap re-acquisition gate for [Tracker.update] (TRK-1): embeds the candidate crop with the deep
+ * ReIdNet when present, else the colour fingerprint ([ReID.embed]), and compares to the lost track's embedding
+ * with the same thresholds as everywhere else ([ReID.matchMinFor]). Where no embedding can be produced (no frame,
+ * no track embedding, crop too small/clipped, severe-thermal throttle) it returns FALSE without blocking the
+ * frame: the long-gap id simply stays lost and the detection gets a fresh id — a wrong re-lock is worse than one
+ * extra re-lock cycle ([FollowBehavior]/[TargetIdentity] then work the proper re-lock).
+ */
+class ReIdAppearanceGate(reid: ReIdNet?) : AppearanceGate {
+    @Volatile var reid: ReIdNet? = reid
+    /** Frame the current detections belong to (same thread as Tracker.update — the perception thread sets it each frame). */
+    @Volatile var frame: RgbFrame? = null
+    @Volatile var thermal: Int = 0
+    override fun sameAsLost(trackEmb: FloatArray?, det: Det): Boolean {
+        val f = frame ?: return false
+        if (trackEmb == null) return false
+        val net = reid
+        if (net != null && thermal >= 3) return false                 // phone hot: no deep match this frame, id stays lost
+        val e = (if (net != null) net.embed(f, det) else null) ?: ReID.embed(f, det) ?: return false
+        if (e.size != trackEmb.size) return false                     // embedding model changed: never accept blind
+        return ReID.similarity(trackEmb, e) >= ReID.matchMinFor(trackEmb)
+    }
+}
+
 /** Runs the models off the video thread: newest frame wins, older frames are dropped, so latency never builds up. */
 class PerceptionEngine(private val ctx: Context, private val onLog: (String) -> Unit,
                        private val onResult: (List<Track>, List<Det>, ObstacleInfo?, String) -> Unit) {
@@ -192,6 +216,11 @@ class PerceptionEngine(private val ctx: Context, private val onLog: (String) -> 
     @Volatile private var detector: Detector? = null
     @Volatile private var depth: DepthEstimator? = null
     @Volatile private var reid: ReIdNet? = null
+    private val camGate = ReIdAppearanceGate(null)
+    private var prevGray: Pair<CameraMotion.Gray, Long>? = null       // camera motion between processed frames (gray + frame tMs)
+    /** Telemetry angular rates (deg/s, EMA-smoothed in MainActivity ~500 ms): the no-texture fallback prior for CameraMotion. */
+    @Volatile var yawRateDegS = 0.0
+    @Volatile var gimbalPitchRateDegS = 0.0
     /** Track id the pilot/selection cares about: its look is refreshed first (set from the UI/pilot thread). */
     @Volatile var focusId = -1
     @Volatile var lastReidMs = 0L; private set
@@ -205,7 +234,7 @@ class PerceptionEngine(private val ctx: Context, private val onLog: (String) -> 
     private var frames = 0; private var fpsT0 = 0L; private var fps = 0f
 
     fun submit(f: RgbFrame) { latest = f }
-    fun resetTracks() { tracker.reset() }
+    fun resetTracks() { tracker.reset(); prevGray = null }
 
     fun start() {
         if (running) return
@@ -228,7 +257,14 @@ class PerceptionEngine(private val ctx: Context, private val onLog: (String) -> 
                 try {
                     val dets = det.detect(f)
                     val nowMs = System.currentTimeMillis(); val now0 = nowMs
-                    val tracks = tracker.update(dets, nowMs)
+                    // Global camera motion from the previous processed frame (flow; telemetry rates are the no-texture
+                    // fallback). Same frames the detector sees, so the shift applies to detection coords directly.
+                    val grayNow = CameraMotion.gray(f)
+                    val prev = prevGray
+                    val cam = if (prev != null) CameraMotion.estimateGray(prev.first, grayNow, f.tMs - prev.second, yawRateDegS, gimbalPitchRateDegS) else CamMotion.NONE
+                    prevGray = Pair(grayNow, f.tMs)
+                    camGate.frame = f; camGate.reid = reid; camGate.thermal = thermalLevel
+                    val tracks = tracker.update(dets, nowMs, cam, camGate)
                     // keep the fingerprint of every matched person fresh (32x64 crop) so FollowBehavior can re-lock by looks;
                     // only non-null results overwrite, so a frame-edge clip never wipes the last good fingerprint. PERF NOTE: this
                     // recomputes every matched person every frame - throttling (every Nth frame) is possible if detection fps matters.

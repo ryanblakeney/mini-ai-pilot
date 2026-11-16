@@ -637,6 +637,7 @@ class MainActivity : AppCompatActivity() {
         }
         l.onTelemetry = { t ->
             pilot.tele = t
+            updateCamRates(t)
             autoRecState.autoRecord(t)   // auto-record each flight (ownership lives in AutoRecordState)
             recorder.telemetry(t)
             server.publish(t)
@@ -674,6 +675,24 @@ class MainActivity : AppCompatActivity() {
         l.connect()
         statusTv.postDelayed(object : Runnable { override fun run() {
             if (link === l) { autoRecState.watchdog(); updateAnnunciator(); setStatus("${l.name}: ${l.status}" + if (hud == null) "   mode ${pilot.mode}" else ""); updateMapRouteUi(); statusTv.postDelayed(this, 1000) } } }, 1000)
+    }
+
+    // TRK-1: EMA of aircraft angular rates (~500 ms window) fed to the perception thread: CameraMotion uses it as the
+    // prior when the image has no texture to flow on. Yaw is unwrapped at +-180; wall clock, not t.tMs (link stamps vary).
+    private var camRateT0 = 0L; private var camRateYaw = 0.0; private var camRatePitch = 0.0
+    private var camYawRate = 0.0; private var camPitchRate = 0.0
+    private fun updateCamRates(t: Telemetry) {
+        val now = System.currentTimeMillis()
+        val dt = if (camRateT0 == 0L) 0.0 else (now - camRateT0) / 1000.0
+        camRateT0 = now
+        if (dt <= 0.0 || dt > 2.0) { camRateYaw = t.yaw; camRatePitch = t.gimbalPitch; return }
+        var dyaw = t.yaw - camRateYaw
+        if (dyaw > 180.0) dyaw -= 360.0; if (dyaw < -180.0) dyaw += 360.0
+        val a = dt / (dt + 0.5)                                                   // ~500 ms EMA time constant
+        camYawRate += (dyaw / dt - camYawRate) * a
+        camPitchRate += ((t.gimbalPitch - camRatePitch) / dt - camPitchRate) * a
+        camRateYaw = t.yaw; camRatePitch = t.gimbalPitch
+        engine.yawRateDegS = camYawRate; engine.gimbalPitchRateDegS = camPitchRate
     }
 
     /** Draw one converted camera frame as the preview. */
