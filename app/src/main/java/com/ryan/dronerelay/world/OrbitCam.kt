@@ -60,6 +60,9 @@ class OrbitCam {
     /** pinch zoom in metres (+ = out); setter clamps 3..40. */
     fun zoomBy(dMeters: Double) { distM += dMeters }
 
+    /** Explicit focus placement (test/emulator hook; does not touch chase-follow). */
+    fun setFocus(pos: DoubleArray) { focus = pos.copyOf() }
+
     /** double-tap: snap behind the drone and follow it until the next manual orbit. */
     fun snapBehind(bodyYawDeg: Double) {
         yawDeg = bodyYawDeg
