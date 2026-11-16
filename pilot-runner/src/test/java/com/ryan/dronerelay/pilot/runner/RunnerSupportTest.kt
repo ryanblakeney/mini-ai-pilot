@@ -29,6 +29,70 @@ class SimpleArgsTest {
     }
 }
 
+class SimEndpointResolveTest {
+    @Test fun defaultsToSimvmBridge() {
+        val e = SimpleArgs.resolveSimEndpoint(emptyMap(), emptyMap())
+        assertEquals("192.168.68.98", e.host)
+        assertEquals(9930, e.port)
+    }
+
+    @Test fun envFallbackWhenNoFlag() {
+        val e = SimpleArgs.resolveSimEndpoint(emptyMap(), mapOf("SIM_HOST" to "100.121.140.22:9930"))
+        assertEquals("100.121.140.22", e.host)
+        assertEquals(9930, e.port)
+    }
+
+    @Test fun flagBeatsEnv() {
+        val m = SimpleArgs.parse(arrayOf("--sim-host", "10.0.0.5"))
+        val e = SimpleArgs.resolveSimEndpoint(m, mapOf("SIM_HOST" to "100.121.140.22:9931"))
+        assertEquals("10.0.0.5", e.host)
+        assertEquals(9930, e.port)   // no port in value, no --port -> default port
+    }
+
+    @Test fun hostColonPortValue() {
+        val m = SimpleArgs.parse(arrayOf("--sim-host", "100.121.140.22:9931"))
+        val e = SimpleArgs.resolveSimEndpoint(m, emptyMap())
+        assertEquals("100.121.140.22", e.host)
+        assertEquals(9931, e.port)
+    }
+
+    @Test fun portFlagOverridesEmbeddedPort() {
+        val m = SimpleArgs.parse(arrayOf("--sim-host", "10.0.0.5:9931", "--port", "9932"))
+        val e = SimpleArgs.resolveSimEndpoint(m, emptyMap())
+        assertEquals("10.0.0.5", e.host)
+        assertEquals(9932, e.port)
+    }
+
+    @Test fun portFlagOverridesEnvPort() {
+        val e = SimpleArgs.resolveSimEndpoint(SimpleArgs.parse(arrayOf("--port", "9933")), mapOf("SIM_HOST" to "10.0.0.5:9931"))
+        assertEquals("10.0.0.5", e.host)
+        assertEquals(9933, e.port)
+    }
+
+    @Test fun deprecatedHostAliasStillWorks() {
+        val m = SimpleArgs.parse(arrayOf("--host", "192.0.2.7:9935"))
+        val e = SimpleArgs.resolveSimEndpoint(m, emptyMap())
+        assertEquals("192.0.2.7", e.host)
+        assertEquals(9935, e.port)
+    }
+
+    @Test fun simHostWinsOverDeprecatedHost() {
+        val m = SimpleArgs.parse(arrayOf("--host", "192.0.2.7", "--sim-host", "192.0.2.8"))
+        assertEquals("192.0.2.8", SimpleArgs.resolveSimEndpoint(m, emptyMap()).host)
+    }
+
+    @Test fun bareSimHostFlagFallsThroughToDefault() {
+        val m = SimpleArgs.parse(arrayOf("--sim-host", "--lead", "0.2"))
+        assertEquals("192.168.68.98", SimpleArgs.resolveSimEndpoint(m, emptyMap()).host)
+    }
+
+    @Test fun rejectsBadEndpointValues() {
+        assertThrows(IllegalArgumentException::class.java) { SimpleArgs.resolveSimEndpoint(mapOf("sim-host" to "10.0.0.5:notaport"), emptyMap()) }
+        assertThrows(IllegalArgumentException::class.java) { SimpleArgs.resolveSimEndpoint(mapOf("sim-host" to "10.0.0.5:99999"), emptyMap()) }
+        assertThrows(IllegalArgumentException::class.java) { SimpleArgs.resolveSimEndpoint(mapOf("sim-host" to ":9930"), emptyMap()) }
+    }
+}
+
 class RouteParseTest {
     @Test fun defaultRouteMatchesCard() {
         val legs = defaultRoute(1.0f)

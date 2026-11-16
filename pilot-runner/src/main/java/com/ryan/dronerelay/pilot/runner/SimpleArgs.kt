@@ -24,4 +24,38 @@ object SimpleArgs {
         m[key]?.toIntOrNull() ?: (m[key]?.let { throw IllegalArgumentException("--$key: not an int: $it") } ?: def)
     fun float(m: Map<String, String>, key: String, def: Float): Float =
         m[key]?.toFloatOrNull() ?: (m[key]?.let { throw IllegalArgumentException("--$key: not a number: $it") } ?: def)
+
+    /** Resolved bridge endpoint (host + effective port). */
+    data class SimEndpoint(val host: String, val port: Int)
+
+    /**
+     * Resolve the sim bridge endpoint.
+     * Precedence: --sim-host flag (or deprecated --host alias) > SIM_HOST env > DEFAULT_SIM_HOST:DEFAULT_SIM_PORT.
+     * Value format is `host` or `host:port`; an explicit --port flag overrides the port part of any value.
+     * env is injectable for testability; defaults to the process environment.
+     * These defaults live ONLY in the runner — the :pilot module must never hard-code a sim IP
+     * (it ships inside the phone app); PilotSourcePurityTest enforces that.
+     */
+    fun resolveSimEndpoint(m: Map<String, String>, env: Map<String, String> = System.getenv()): SimEndpoint {
+        val portOverride = m["port"]?.toIntOrNull()
+            ?: m["port"]?.let { throw IllegalArgumentException("--port: not an int: $it") }
+        val raw = (m["sim-host"] ?: m["host"] ?: env["SIM_HOST"])
+            ?.trim()?.takeIf { it.isNotEmpty() && it != "true" }   // bare "--sim-host" with no value -> fall through
+        var host = DEFAULT_SIM_HOST
+        var port = DEFAULT_SIM_PORT
+        if (raw != null) {
+            val colon = raw.lastIndexOf(':')
+            if (colon >= 0) {
+                host = raw.substring(0, colon)
+                val p = raw.substring(colon + 1).toIntOrNull()
+                require(p != null && p in 1..65535) { "bad sim endpoint '$raw' (expected host or host:port)" }
+                port = p
+            } else host = raw
+            require(host.isNotEmpty()) { "bad sim endpoint '$raw' (empty host)" }
+        }
+        return SimEndpoint(host, portOverride ?: port)
+    }
+
+    const val DEFAULT_SIM_HOST = "192.168.68.98"   // Linux sim VM 'simvm' — nav1_simlink-compatible bridge
+    const val DEFAULT_SIM_PORT = 9930
 }

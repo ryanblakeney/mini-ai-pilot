@@ -26,8 +26,10 @@ import kotlin.system.exitProcess
  * takeoff -> 20 Hz pilot loop -> land choreography — minus Android. Proven end-to-end
  * against the bridge's `--no-sim` synthetic drone.
  *
- * Usage: pilot-runner --host <ip> [--port 9930] [--lead 0.3] [--out runner.fpvlog.jsonl]
+ * Usage: pilot-runner [--sim-host <host[:port]>] [--port 9930] [--lead 0.3] [--out runner.fpvlog.jsonl]
  *                    [--max-min 10] [--leg-speed 1.0] [--route "n,e[,up[,spd[,TYPE]]];..."]
+ * Sim endpoint precedence: --sim-host > SIM_HOST env > ${SimpleArgs.DEFAULT_SIM_HOST}:${SimpleArgs.DEFAULT_SIM_PORT}
+ * (the simvm bridge). --host is accepted as a deprecated alias for --sim-host.
  * Exit codes: 0 finished+landed · 1 takeoff/land/safety failure · 2 telemetry gap · 3 max-min cap.
  */
 
@@ -46,11 +48,16 @@ class SimSink(private val send: (Char, String) -> Boolean) : CommandSink {
 fun main(args: Array<String>) {
     val parsed = try { SimpleArgs.parse(args) } catch (e: IllegalArgumentException) {
         System.err.println("[runner] ${e.message}")
-        System.err.println("usage: pilot-runner --host <ip> [--port 9930] [--lead 0.3] [--out f.jsonl] [--max-min 10] [--leg-speed 1.0] [--route ...]")
-        exitProcess(64)
+        usageAndExit()
     }
-    val host = parsed["host"] ?: run { System.err.println("[runner] --host is required"); exitProcess(64) }
-    val port = SimpleArgs.int(parsed, "port", 9930)
+    if (parsed.containsKey("host") && !parsed.containsKey("sim-host"))
+        System.err.println("[runner] WARN: --host is deprecated; use --sim-host <host[:port]> (or SIM_HOST env)")
+    val sim = try { SimpleArgs.resolveSimEndpoint(parsed) } catch (e: IllegalArgumentException) {
+        System.err.println("[runner] ${e.message}")
+        usageAndExit()
+    }
+    val host = sim.host
+    val port = sim.port
     val lead = SimpleArgs.float(parsed, "lead", 0.3f).coerceIn(0f, LatencyPredictor.MAX_LEAD_S)
     val outPath = SimpleArgs.str(parsed, "out", "runner.fpvlog.jsonl")
     val maxMin = SimpleArgs.float(parsed, "max-min", 10f)
@@ -206,6 +213,12 @@ fun main(args: Array<String>) {
         Thread.sleep((50L - work).coerceAtLeast(1L))
     }
     fail(2, "link lost mid-flight")
+}
+
+private fun usageAndExit(): Nothing {
+    System.err.println("usage: pilot-runner [--sim-host <host[:port]>] [--port 9930] [--lead 0.3] [--out f.jsonl] [--max-min 10] [--leg-speed 1.0] [--route ...]")
+    System.err.println("       sim endpoint: --sim-host > SIM_HOST env > ${SimpleArgs.DEFAULT_SIM_HOST}:${SimpleArgs.DEFAULT_SIM_PORT} (--host is a deprecated alias)")
+    exitProcess(64)
 }
 
 private fun printSummary(out: String, legs: Int, rc: Int) {
