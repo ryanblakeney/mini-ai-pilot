@@ -76,9 +76,13 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION), 1)
+        ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION) +
+            (if (android.os.Build.VERSION.SDK_INT >= 33) arrayOf(Manifest.permission.POST_NOTIFICATIONS) else emptyArray()), 1)   // notifications: background-flight STOP
         Range.c = prefs.getFloat("rangeC", Range.c)
         pilot = Pilot({ s -> Diag.d("pilot", s); runOnUiThread { log(s) } }, { refreshButtons() })
+        FlightService.active = { pilot.engaged || awaitingTakeoff }
+        FlightService.status = { if (awaitingTakeoff) "taking off…" else if (pilot.mode == Mode.ROUTE) "ROUTE wp ${pilot.routeIndex + 1}/${navPlan?.waypoints?.size ?: 0}" else "${pilot.mode}" }
+        FlightService.stop = { runOnUiThread { takeoffWaitToken++; awaitingTakeoff = false; pilot.stop("STOP (notification)"); pcLink?.stopAll("STOP (notification)") } }
         recorder = Recorder(applicationContext) { s -> Diag.d("rec", s); runOnUiThread { log(s) } }
         autoRecState = AutoRecordState(isRecording = { recorder.recording }, start = { recorder.start() }, stop = { recorder.stop() }, onLog = { s -> runOnUiThread { log(s) } })
         pilot.recorder = recorder
@@ -284,21 +288,23 @@ class MainActivity : AppCompatActivity() {
     /** Route start from the ground: DJI take-off (locked to the FC simulator in DjiLink), then wait until airborne at >= 1 m
      *  and 1.5 s settled before handing over. Gives up after 25 s. Any STOP / app leaving the screen cancels (engaged stays false). */
     private var takeoffWaitToken = 0
+    @Volatile private var awaitingTakeoff = false
     private fun takeoffThen(next: () -> Unit) {
         val l = link ?: return log("no aircraft link")
         val token = ++takeoffWaitToken
+        awaitingTakeoff = true
         log("route: taking off first…")
         l.takeoff { ok, m -> runOnUiThread {
-            if (!ok) { log("route: take-off failed: $m"); refreshButtons(); return@runOnUiThread }
+            if (!ok) { awaitingTakeoff = false; log("route: take-off failed: $m"); refreshButtons(); return@runOnUiThread }
             val t0 = System.currentTimeMillis(); var upSince = 0L
             val h = android.os.Handler(mainLooper)
             h.post(object : Runnable { override fun run() {
-                if (token != takeoffWaitToken) return                          // cancelled (STOP / screen left / new attempt)
+                if (token != takeoffWaitToken) { awaitingTakeoff = false; return }   // cancelled (STOP / new attempt)
                 val t = pilot.tele; val now = System.currentTimeMillis()
                 if (t != null && t.flying && t.altM >= 1.0) { if (upSince == 0L) upSince = now } else upSince = 0L
                 when {
-                    upSince != 0L && now - upSince >= 1500 -> { log("route: airborne at %.1f m - starting plan".format(t?.altM ?: 0.0)); next() }
-                    now - t0 > 25_000 -> { log("route: take-off did not reach 1 m in 25 s - plan NOT started"); refreshButtons() }
+                    upSince != 0L && now - upSince >= 1500 -> { awaitingTakeoff = false; log("route: airborne at %.1f m - starting plan".format(t?.altM ?: 0.0)); next() }
+                    now - t0 > 25_000 -> { awaitingTakeoff = false; log("route: take-off did not reach 1 m in 25 s - plan NOT started"); refreshButtons() }
                     else -> h.postDelayed(this, 250)
                 }
             } })
@@ -703,7 +709,18 @@ class MainActivity : AppCompatActivity() {
         super.onConfigurationChanged(c)
         Diag.d("ui", "screen changed: ${c.screenWidthDp}x${c.screenHeightDp}dp sw=${c.smallestScreenWidthDp}dp (fold/unfold or resize; no restart)")
     }
-    override fun onPause() { super.onPause(); autoRecState.pause(); mapPage?.pauseMap(); takeoffWaitToken++; if (pilot.engaged) pilot.stop("app left the screen"); pcLink?.stopAll("app left the screen") }
-    override fun onResume() { super.onResume(); mapPage?.resumeMap() }
+    /** Leaving the screen no longer ends the flight (Ryan 2026-11-15). Routes and HOLD continue (they need only telemetry);
+     *  camera modes (FOLLOW/SCAN/POLICY) drop to HOLD = hover in place, because vision is not reliable off-screen.
+     *  FlightService keeps the process alive and puts STOP in the notification (volume keys do not work off-screen). */
+    override fun onPause() {
+        super.onPause(); autoRecState.pause(); mapPage?.pauseMap()
+        if (pilot.engaged || awaitingTakeoff) {
+            if (pilot.engaged && pilot.mode != Mode.ROUTE && pilot.mode != Mode.HOLD) { log("left the app: ${pilot.mode} needs the screen -> HOLD (hover)"); pilot.setMode(Mode.HOLD) }
+            Diag.d("bg", "app left the screen while flying (${pilot.mode}) - continuing in background")
+            FlightService.start(this)
+        }
+        pcLink?.stopAll("app left the screen")
+    }
+    override fun onResume() { super.onResume(); mapPage?.resumeMap(); FlightService.end(this) }
     override fun onDestroy() { takeoffWaitToken++; pilot.stop("app closing"); pcLink?.stop(); recorder.stop(); engine.stop(); mapPage?.cancelTileSave(); tone?.release(); if (android.os.Build.VERSION.SDK_INT >= 29) runCatching { thermalListener?.let { (getSystemService(POWER_SERVICE) as android.os.PowerManager).removeThermalStatusListener(it) } }; thermalListener = null; super.onDestroy(); link?.disconnect(); server.stop() }
 }

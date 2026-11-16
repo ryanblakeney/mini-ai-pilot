@@ -1,0 +1,81 @@
+package com.ryan.dronerelay
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.PowerManager
+
+/**
+ * Keeps a flight going while the app is NOT on screen (Ryan 2026-11-15: "run in the background").
+ * A foreground service (pinned notification) stops Android freezing/killing the process, a partial wake lock keeps the
+ * 20 Hz pilot thread running with the screen off, and the notification's STOP button replaces the volume-key STOP that
+ * only works on screen. It polls [active] every second and removes itself once nothing is flying.
+ */
+class FlightService : Service() {
+    companion object {
+        const val CH = "flight"; const val ID = 4711; const val ACTION_STOP = "com.ryan.dronerelay.STOP"
+        /** Set by MainActivity: is anything in progress that must keep running? */
+        @Volatile var active: () -> Boolean = { false }
+        /** Set by MainActivity: one-line status for the notification. */
+        @Volatile var status: () -> String = { "" }
+        /** Set by MainActivity: the same STOP as the red button. */
+        @Volatile var stop: () -> Unit = {}
+        fun start(ctx: Context) = runCatching {
+            val i = Intent(ctx, FlightService::class.java)
+            if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i) else ctx.startService(i)
+        }.onFailure { Diag.d("bg", "flight service start failed: $it") }
+        fun end(ctx: Context) { runCatching { ctx.stopService(Intent(ctx, FlightService::class.java)) } }
+    }
+
+    private val h = Handler(Looper.getMainLooper())
+    private var wake: PowerManager.WakeLock? = null
+    private var lastText = ""
+
+    override fun onBind(i: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            Diag.d("bg", "STOP from notification")
+            runCatching { stop() }; stopSelf(); return START_NOT_STICKY
+        }
+        val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+        if (Build.VERSION.SDK_INT >= 26 && nm.getNotificationChannel(CH) == null)
+            nm.createNotificationChannel(NotificationChannel(CH, "Flight in progress", NotificationManager.IMPORTANCE_HIGH))
+        startForeground(ID, build(status()))
+        if (wake == null) wake = (getSystemService(POWER_SERVICE) as PowerManager)
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "dronerelay:flight").apply { setReferenceCounted(false); acquire(60 * 60 * 1000L) }
+        Diag.d("bg", "flight continues in the background (notification STOP available)")
+        h.removeCallbacks(poll); h.postDelayed(poll, 1000)
+        return START_NOT_STICKY
+    }
+
+    private val poll = object : Runnable { override fun run() {
+        if (!runCatching { active() }.getOrDefault(false)) { Diag.d("bg", "nothing flying - background service off"); stopSelf(); return }
+        val t = runCatching { status() }.getOrDefault("")
+        if (t != lastText) { lastText = t; (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).notify(ID, build(t)) }
+        h.postDelayed(this, 1000)
+    } }
+
+    private fun build(text: String): Notification {
+        val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP), flags)
+        val stopPi = PendingIntent.getService(this, 1, Intent(this, FlightService::class.java).setAction(ACTION_STOP), flags)
+        val b = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, CH) else @Suppress("DEPRECATION") Notification.Builder(this)
+        return b.setSmallIcon(android.R.drawable.ic_menu_mylocation)
+            .setContentTitle("Drone Relay is flying")
+            .setContentText(text.ifEmpty { "Tap to open. STOP gives control back to the remote." })
+            .setOngoing(true).setContentIntent(open)
+            .addAction(Notification.Action.Builder(null, "STOP - give control to remote", stopPi).build())
+            .build()
+    }
+
+    override fun onDestroy() { h.removeCallbacks(poll); runCatching { wake?.release() }; wake = null; super.onDestroy() }
+}
