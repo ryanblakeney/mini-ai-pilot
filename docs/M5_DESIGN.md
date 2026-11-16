@@ -18,9 +18,10 @@ tests use.
 
 Decision: **everything autonomous stays on the phone** (north star §2: "everything runs on the
 Fold 7, the Mini is the body"). The laptop is a workbench, not a dependency. No new runtime
-libraries: own small Kotlin voxel hash (Bonxai is a C++ design reference only, no ROS, no
-JNI/native deps — simpler to build and test than calling foreign map libs, and M1/MAPPING_RESEARCH
-found no phone-benchmarked library we are allowed to lean on blindly; we measure our own).
+libraries: own dense ring-buffer grid (below). Bonxai (github.com/facontidavide/Bonxai —
+corrected link; reference only) is the sparse-block design we do NOT need at this size:
+a dense 120x120x40 window is 0.6 MB and simpler. No ROS, no JNI/native deps. Research basis:
+`RESEARCH_VETTING_20261116.md` s2/s10.
 
 ## 2. S4 status (honesty box)
 
@@ -56,25 +57,40 @@ Ray direction (world NED): with yaw psi (deg, clockwise from north) and camera p
 with `u = (col+0.5-cx)/fx`, `v = (row+0.5-cy)/fy`. Subsample: ray i samples column
 `min(W-1, floor((i+0.5)*W/raysX))`, rows likewise; `raysX x raysY = 64 x 36`.
 
-## 5. Grid contract (the numbers the tests assert)
+## 5. Grid contract (the numbers the tests assert — v2, OctoMap-based)
 
-- Cell `0.25 m`, rolling radius `30 m` from the current pose, world-fixed voxel hash keyed by
-  (cellN, cellE, cellD) packed into a Long (21 signed bits/axis is plenty).
-- Log-odds: hit `+0.85`, free `-0.35`, clamp `[-2, +3]`. **Decay**: each voxel stores last-seen
-  time; effective `l = stored * exp(-age/tau)`, `tau = 25 s` (north-star 20-30 s window).
-  Three-state view: `l_eff >= +1.0 OCCUPIED`, `l_eff <= -0.5 FREE`, otherwise UNKNOWN
-  (UNKNOWN includes "never seen"). **Unknown is not free** (north-star rule 1) — that rule is
-  the planner's job; MAP-1 only has to answer truthfully.
-- On write: decay first (`l = l_eff(now) + delta`), clamp, `lastSeen = now`.
-- `prune(pose)`: drop voxels whose centre is > radius from the pose, and drop `|l_eff| < 0.05`
-  (fully decayed).
-- Raycast per frame (in `update`): skip invalid pose; for each of 64x36 rays read `d` metres
-  at its sampled pixel: `d < minRay(0.4 m)` or NaN -> trust nothing (skip); `d` finite and
-  <= `maxRay(30 m)` -> mark FREE along the ray up to the hit, OCCUPIED-hit delta at the hit
-  cell; no return (sky / `d <= 0` / `d > maxRay`) -> FREE along up to maxRay. March step =
-  `cell/2 = 0.125 m`, mark a cell the first time it is visited on that ray (no per-frame
-  double-marking within a ray; repeats across frames are what push log-odds over +1.0).
+Research basis 2026-11-16 (`RESEARCH_VETTING_20261116.md` s2, s10): OctoMap sensor model
+(Wurm et al. 2010), Amanatides-Woo voxel traversal (1987), dense rolling/ring buffers
+(Usenko et al. 2017 ROG-Map).
+
+- **Storage: dense ring window** `ringX x ringY x ringZ = 120x120x40` cells @ 0.25 m =
+  30x30x10 m around the drone, ~0.6 MB as one quantised log-odds byte per cell. Slot =
+  `(cell - origin) mod ringSize` per axis (correct for negatives; `query` refuses
+  out-of-window points to defeat torus aliasing). Origin = current pose cell; moving the
+  drone copies nothing — the window rolls and old far cells are overwritten. (At this size
+  the dense ring is simpler than Bonxai-style sparse blocks; Bonxai stays a reference.)
+- **Sensor model (OctoMap)**: `P(hit)=0.7` -> `lHit = ln(0.7/0.3) = +0.847`;
+  `P(miss)=0.4` -> `lFree = ln(0.4/0.6) = -0.405`; clamp to probability 0.1192..0.971 =
+  log-odds `[-2.0, +3.51]`. **OCCUPIED at p > 0.5 ⇔ l > 0**, **FREE at p ≤ 0.4 ⇔ l ≤ -0.405**;
+  everything else UNKNOWN (absent, undecided, or decayed below the evidence cutoff).
+- **Decay toward UNKNOWN, never toward the opposite state**: `l_eff = l * exp(-age/tau)`,
+  `tau = 25 s`; multiplicative decay crosses zero only asymptotically, and once
+  `|l_eff| < decayCutoff (0.35)` the cell reads UNKNOWN — a single hit fades to UNKNOWN in
+  ~one tau (North Star 20-30 s). On write: decay first (`l = l_eff(now) + delta`), clamp,
+  `lastSeen = now`. `prune(pose)` resets cells below the cutoff (frees ring slots) and counts.
+- **Insertion is confidence-gated**: each depth pixel carries `conf` in `[0,1]`;
+  `conf < minConf (0.3)` -> the ray writes NOTHING (no free, no hit). **Tracked persons are
+  masked out before insertion** (`DepthFrame.maskBox` zeroes conf over each live detection
+  bbox) so people never map as walls and the space behind them stays UNKNOWN, not false-free.
+  Raycast also skips `d < minRay (0.4 m)`.
+- **Raycast per frame** (in `update`): skip invalid pose; move ring origin to the pose cell;
+  for each of 64x36 rays walk with **Amanatides-Woo DDA** (face-connected, no corner skips):
+  no return -> FREE to the **15 m ray cap**; finite `minRay <= d <= 15` -> FREE along (hit
+  cell exclusive) + OCCUPIED delta at the hit cell; `d > 15` -> FREE to the cap only. The
+  cap matches the ±15 m half-window of the ring (30 m cube).
 - `toPly(path)`: one point per OCCUPIED cell centre (debug view / Ryan's visual check).
+- **Unknown is not free** (north star rule 1) — that rule is the planner's job; MAP-1 only
+  has to answer truthfully.
 
 ## 6. What MAP-1 consumes and produces
 

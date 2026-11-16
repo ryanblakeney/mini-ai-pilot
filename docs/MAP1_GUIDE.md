@@ -29,17 +29,22 @@ Files you own (all in `app/src/main/java/com/ryan/dronerelay/pilot/map/`):
 
 | File | You add | Steps |
 |---|---|---|
-| `VoxelKeys.kt` | cell index / key pack+unpack / centre | 2 |
-| `RollingGrid.kt` | store, log-odds, query, decay, prune, rays integration, PLY | 3, 4, 6, 7, 9 |
+| `VoxelKeys.kt` | cell index / key pack+unpack / centre, ring slot mapping | 2, 4b |
+| `RollingGrid.kt` | store, log-odds, query, decay, prune, ray-walk update, PLY | 3, 4, 6, 7, 9 |
 | `CameraRays.kt` | depth pixel -> world ray directions | 5 |
 
 Already provided — **do not change signatures** (the tests compile against them): `MapTypes.kt`
 (`GridPose`, `DepthFrame`, `CellState`, `GridConfig`, `MemoryGrid`). Test helpers you may
 read but need not touch: `Map1Fixtures.kt`, the `Map1Step*Test` files.
 
-Default `GridConfig` (the tests assume these): cell 0.25 m, radius 30 m, `lHit=+0.85`,
-`lFree=-0.35`, clamp `[-2, +3]`, OCCUPIED at `l>=+1.0`, FREE at `l<=-0.5`, decay
-`tau=25 s`, rays 64x36, `minRay=0.4 m`, `maxRay=30 m`.
+Default `GridConfig` (the tests assume these — OctoMap sensor model, Wurm et al. 2010):
+cell 0.25 m; dense ring window **120x120x40 cells = 30x30x10 m around the drone**
+(`ringX/ringY/ringZ`); `P(hit)=0.7 -> lHit=+0.847`, `P(miss)=0.4 -> lFree=-0.405`;
+clamped to probability 0.1192..0.971 = log-odds `lMin=-2.0 .. lMax=+3.51`;
+OCCUPIED at `p>0.5` ⇔ `l > occAt(0)`, FREE at `p<=0.4` ⇔ `l <= freeAt(-0.405)`, everything
+else UNKNOWN; decay `tau=25 s` multiplying toward UNKNOWN (never across the line);
+evidence cutoff `|l_eff| < 0.35 -> UNKNOWN`; rays 64x36, `minRay=0.4 m`,
+**ray cap `maxRay=15 m`**, `minConf=0.3` (below it a pixel inserts nothing at all).
 
 ---
 
@@ -76,35 +81,45 @@ through centre, far cells collide with nothing.
 
 **Done when:** Step2 green.
 
-## Step 3 — log-odds store (`RollingGrid.kt`, no time yet)
+## Step 3 — the OctoMap sensor store (`RollingGrid.kt`, no time yet)
 
 Two parallel structures keyed by the Step-2 `Long`: log-odds value and last-seen time.
 Start with plain `HashMap<Long, Float>` / `HashMap<Long, Long>` — the perf step is where you
-may replace them.
+may replace them. This is the classic OctoMap model (p_hit 0.7, p_miss 0.4, clamps 0.1192
+/ 0.971) written in log-odds: one observation of a surface (p 0.7 > 0.5) makes a cell
+OCCUPIED; one observation of emptiness (p 0.4) makes it FREE; repeats just push toward the
+clamps.
 
 Implement `updateCell(key, delta, nowMs)` and `queryCell(key, nowMs)` (+ the `cfg` property):
 
 ```kotlin
 l = decay(stored, lastSeen, nowMs) + delta   // decay = stored * exp(-age/tau), tau = cfg.decayTauMs
 l = l.coerceIn(cfg.lMin, cfg.lMax)
-state: absent -> UNKNOWN; l >= cfg.occAt -> OCCUPIED; l <= cfg.freeAt -> FREE; else UNKNOWN
+state: absent -> UNKNOWN
+       |l_eff| < cfg.decayCutoff (0.35) -> UNKNOWN   // no live evidence either way
+       l_eff > cfg.occAt  -> OCCUPIED                // p > 0.5
+       l_eff <= cfg.freeAt -> FREE                  // p <= 0.4
+       else -> UNKNOWN                               // seen but undecided
 ```
 
 `updateCell` stores the decayed-and-updated value and `lastSeen = nowMs`. `queryCell` does NOT
-mutate: it computes the effective value from `nowMs`. Everything in between the thresholds is
-UNKNOWN — "observed but undecided" is not free and not occupied.
+mutate: it computes the effective value from `nowMs`. Note a single miss (-0.405) is exactly
+`freeAt` (same constant) so it reads FREE; the cutoff band only swallows decayed remains.
 
-**Test:** `Map1Step3StoreTest` — clamps at both ends, 3 hits to cross OCCUPIED (0.85 x 3 > 1.0
-after the first two decay away at the same fake time — same time = no decay), 2 frees cross
-FREE, a single hit sits in UNKNOWN, absent stays UNKNOWN.
+**Test:** `Map1Step3StoreTest` — one hit -> OCCUPIED (0.847 > 0.5 odds-line), one miss ->
+FREE, hit-after-miss still OCCUPIED (+0.847-0.405 > 0), absent UNKNOWN at any time, clamps
+proven by saturation + timed decay (both ends: an unclamped sum would disagree with the
+clamped one at the chosen query time), `queryCell` leaves the store unchanged.
 
 **Done when:** Step3 green.
 
 ## Step 4 — time and forgetting (decay + prune + world query)
 
-Decay formula you wrote in step 3 is the whole trick: an occupied voxel whose last observation
-ages by `tau = 25 s` has `l_eff = l / e`, under the OCCUPIED threshold again -> memory of a
-moved scene fades in ~25 s (north star 20–30 s).
+Decay is multiplicative toward zero, so a cell fades OCCUPIED -> UNKNOWN or FREE -> UNKNOWN —
+it **never crosses toward the opposite state** (this is the "decay toward unknown, never
+toward free" rule; the planner's UNKNOWN-is-not-free policy lives above this). One hit at
++0.847 fades below the 0.35 cutoff at about one `tau = 25 s` — remembered space goes stale
+in the north-star 20-30 s window unless seen again.
 
 Add to `RollingGrid`:
 
@@ -114,15 +129,44 @@ fun prune(pose: GridPose): Int                  // clock = pose.tMs
 fun occupiedCount(nowMs: Long): Int
 ```
 
-`prune` drops (and counts) voxels whose centre is farther than `cfg.radius` from the pose, and
-voxels with `|l_eff| < 0.05` (fully faded — don't leak memory over a long flight).
+`prune` resets (and counts) cells whose live evidence is gone: `|l_eff(now)| < cfg.decayCutoff`.
+With the ring storage in step 4b this is what frees a slot for reuse.
 `queryCell`/`query`/`occupiedCount` are all read-only views through the decay.
+`query` must also answer UNKNOWN for any point outside the half-window around the
+current origin (torus aliasing guard — step 4b).
 
-**Test:** `Map1Step4RollingTest` — fake clock: +tau -> occupied decays to UNKNOWN, +tau/2 still
-OCCUPIED; a voxel at 35 m from pose is pruned, one at 25 m survives; `query` agrees with
-`queryCell` at the cell centre; `occupiedCount` tracks decay.
+**Test:** `Map1Step4RollingTest` — fake clock: one hit OCCUPIED at t0 and at tau/2, UNKNOWN at
+tau (0.847/e=0.31 < 0.35); a fading OCCUPIED cell is never observed FREE at any sampled time
+up to 4 tau (decay never crosses zero); a fading FREE cell is never observed OCCUPIED;
+`prune` removes fully-faded cells and counts them; `query` agrees with `queryCell` at cell
+centres and UNKNOWN beyond the window; `occupiedCount` tracks decay.
 
 **Done when:** Step4 green.
+
+## Step 4b — the dense ring slot map (`VoxelKeys.ringSlot`)
+
+At 0.25 m a 30x30x10 m world is 120x120x40 = 576k cells — 0.6 MB as one byte of log-odds per
+cell. Store the world in a fixed dense array addressed **modulo the ring dimensions**
+(Usenko et al. 2017 ROG-Map trick; no copying when the drone moves — far-away cells simply
+get overwritten when the window rolls over them):
+
+```kotlin
+fun ringSlot(cfg: GridConfig, cellIdx: IntArray, originIdx: IntArray): Long
+// per axis: s = ((cell - origin) % N + N) % N   (correct for negatives!)
+// flat slot: (sD * ringY + sE) * ringX + sN
+```
+
+`originIdx` is the cell of the current pose; `RollingGrid` keeps it updated on every
+`update()` and before `query`. Aliasing is the accepted trade-off: a world cell exactly
+`ringX` away from its witness maps to the same slot — harmless while decay (25 s) is much
+faster than the drone crossing 30 m, and `query` refuses out-of-window points.
+
+**Test:** `Map1Step4bRingTest` — slots in `0 until ringX*ringY*ringZ`; negatives handled;
+the 120 cells of a full window row map 1:1 to slots; two cells a full `ringX` apart share a
+slot (documented alias); when the origin advances by 1 cell every window cell's slot shifts
+by exactly one — deterministically, no copying.
+
+**Done when:** Step4b green.
 
 ## Step 5 — depth pixels -> world rays (`CameraRays.kt`)
 
@@ -150,22 +194,41 @@ fan outward, subsample mapping on a 128x72 frame at rays 64x36 (ray i samples co
 
 ## Step 6 — one frame, one pose: `update()`
 
-Put 5 + 3 together. For a frame: skip if `!pose.valid`. For each ray, read metres `d` at its
-sampled pixel and march from the pose position along the direction with step `cfg.cell / 2`
-(0.125 m):
+Put 5 + 3 together. For a frame: skip if `!pose.valid`. Update the ring origin to the pose
+cell (step 4b). For each of the `raysX x raysY` rays read metres `d` and confidence `c` at
+its sampled pixel, then walk the voxel lattice with the **Amanatides-Woo 3-D DDA** (the
+classic fast voxel traversal, 1987):
 
-- `d` non-finite or `<= 0` (sky / no return): FREE along the ray up to `cfg.maxRay`.
+```
+for each axis: step = sign(dir), tDelta = cell / |dir|, tMax = first axis-plane crossing
+loop: mark current cell; advance the axis with the smallest tMax (one new cell per step —
+      face-connected, never corner-skips); stop when travelled distance > rayEnd
+```
+
+Rules per ray (`rayEnd = cfg.maxRayM`, the 15 m memory cap):
+
+- `c < cfg.minConf` (or masked via `DepthFrame.maskBox`): **skip entirely** — write nothing,
+  not even free. This is how tracked persons stay out of the map: the app masks every live
+  person bbox in the depth frame before insertion, so a person never becomes a floating wall
+  and — importantly — the space behind them stays UNKNOWN, not falsely free.
+- `d` non-finite or `<= 0` (sky / no return): FREE along the walk up to `rayEnd`.
 - `d < cfg.minRay` (near-plane junk): skip this ray entirely — trust nothing.
-- `cfg.minRay <= d <= cfg.maxRay`: FREE along up to `d` (exclusive of the hit cell), OCCUPIED
+- `cfg.minRay <= d <= rayEnd`: FREE along up to `d` (exclusive of the hit cell), OCCUPIED
   delta at the cell containing `origin + d * dir`.
-- `d > cfg.maxRay`: FREE along up to `maxRay` (memory ends there).
+- `d > rayEnd`: FREE along up to `rayEnd` (memory ends there).
 
-Each ray marks a cell at most once (track last-visited cell index and skip repeats). FREE
-cells get `updateCell(key, cfg.lFree, t)`, hits `updateCell(key, cfg.lHit, t)`; `t = pose.tMs`.
+Each ray marks a cell at most once (DDA visits each cell once anyway). FREE cells get
+`updateCell(key, cfg.lFree, t)`, hits `updateCell(key, cfg.lHit, t)`; `t = pose.tMs`.
+Confidence arrives as the optional `DepthFrame.conf` array (null = everything trusted);
+`maskBox(row0,col0,row1,col1)` zeroes confidence over a rect — it is provided, use it.
 
 **Test:** `Map1Step6RayCastTest` — synthetic single wall frame: a column of OCCUPIED at the
-right range, FREE before it, UNKNOWN far behind it; sky frame marks FREE to maxRay only;
-all-near-zero frame marks nothing; NaN pose leaves the grid untouched.
+right range, FREE before it, UNKNOWN far behind it; axis ray walks a gap-free contiguous run
+of cells (no corner skips); sky frame marks FREE to the 15 m cap only and UNKNOWN beyond
+(n free at 14.5, none at 15.5+); all-near-zero frame marks nothing; NaN pose leaves the grid
+untouched; a person-shaped nearer patch (`d=5` blob in a `6.5` wall frame) becomes an
+OCCUPIED ghost when unmasked and — after `maskBox` over it — inserts nothing at the 5 m band
+while the wall behind still maps.
 
 **Done when:** Step6 green.
 
@@ -188,9 +251,11 @@ north-wall cells the flight actually saw read OCCUPIED; >= 60 % of the floor cel
 flight line read OCCUPIED; the corridor band between drone start and the wall (down band
 -1.75..-1.25 — camera height, east within +-0.5 m, n 1..5.25) has >= 80 % FREE and **zero**
 OCCUPIED;
-no OCCUPIED voxel more than 2 cells off a real surface; everything within 30 m of some pose.
+no OCCUPIED voxel more than 2 cells off a real surface; everything within the 15 m ray cap
+of some pose.
 Also: `Map1Step7bM2ReplayTest` replays the recorded M2 sim flight (47 GT-depth frames + poses,
-subsampled to 64x36) — soft bar: no crash, thousands of occupied voxels, all inside the radius;
+subsampled to 64x36) — soft bar: no crash, at least 200 occupied voxels within the window
+(rays cap at 15 m), all inside the ring window;
 run with `-Dmap1.dumpPly=/tmp/m2.ply` to eyeball it in MeshLab (optional, fun).
 
 **Done when:** Step7 green. (This is the heart of MAP-1.)
@@ -203,11 +268,10 @@ on the Fold 7 — you measure that later in shadow mode, not today).
 
 Optimisation ladder if it's slow, in order (only take what you need):
 1. stop allocating per ray (reuse a direction array / index triples),
-2. primitive map: one open-addressed `LongFloatMap` you write (~60 lines: linear probing,
-   power-of-two table, 0-key reserved via a sentinel or used[] bitmap) replacing the boxed
-   HashMaps — decay times can ride a parallel `LongLongMap` or a `Float` seconds-since-epoch
-   value,
-3. early-out: don't march past the radius,
+2. move the store into the dense ring from step 4b: one `ByteArray(ringX*ringY*ringZ)` of
+   quantised log-odds (plus one parallel array for last-seen, e.g. seconds as Int) — zero
+   hashing, zero copying on move, ~0.6 MB fixed,
+3. early-out: stop the walk at the 15 m cap,
 4. subsample to 48x27 by config if needed (tests stay at 64x36).
 
 **Test:** `Map1Step8PerfTest`.
