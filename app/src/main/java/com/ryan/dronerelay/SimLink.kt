@@ -78,11 +78,22 @@ class SimLink(private val host: String, private val port: Int = 9930) : FlightLi
             homeSet = j.optBoolean("homeSet", false)))
     }
 
+    /** Socket writes never run on the UI thread: Android throws NetworkOnMainThreadException there, and control()
+     *  (enable/takeoff/land) is called from UI callbacks - it was silently reported as "not connected" (2026-11-15). */
+    private val io = java.util.concurrent.Executors.newSingleThreadExecutor { r -> Thread(r, "sim-send").apply { isDaemon = true } }
+    @Volatile private var sendErrLogged = false
+
     private fun send(type: Char, json: String): Boolean {
         val o = out ?: return false
-        return try { val b = json.toByteArray(); synchronized(o) { o.writeByte(type.code); o.writeInt(b.size); o.write(b); o.flush() }; true } catch (e: Exception) { false }
+        val write = {
+            try { val b = json.toByteArray(); synchronized(o) { o.writeByte(type.code); o.writeInt(b.size); o.write(b); o.flush() }; true }
+            catch (e: Exception) { if (!sendErrLogged) { sendErrLogged = true; onLog?.invoke("sim send failed: ${e.javaClass.simpleName} ${e.message ?: ""}") }; false }
+        }
+        if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) return write()
+        return try { io.submit(java.util.concurrent.Callable { write() }).get(1500, java.util.concurrent.TimeUnit.MILLISECONDS) }
+               catch (e: Exception) { onLog?.invoke("sim send timed out/failed: ${e.javaClass.simpleName}"); false }
     }
-    private fun control(cmd: String, done: (Boolean, String) -> Unit) { val ok = send('C', "{\"cmd\":\"$cmd\"}"); onLog?.invoke("sim $cmd: ${if (ok) "sent" else "not connected"}"); done(ok, if (ok) "ok" else "sim not connected") }
+    private fun control(cmd: String, done: (Boolean, String) -> Unit) { val ok = send('C', "{\"cmd\":\"$cmd\"}"); onLog?.invoke("sim $cmd: ${if (ok) "sent" else if (out == null) "not connected" else "send failed"}"); done(ok, if (ok) "ok" else "sim not connected") }
     override fun enableControl(done: (Boolean, String) -> Unit) { control("enable") { ok, m -> controlOn = ok; done(ok, m) } }
     override fun disableControl() { controlOn = false; send('V', "{\"fwd\":0,\"right\":0,\"down\":0,\"yaw\":0}"); control("disable") { _, _ -> } }
     override fun sendVel(cmd: VelCmd): Boolean = controlOn && send('V', "{\"fwd\":${cmd.fwd},\"right\":${cmd.right},\"down\":${cmd.down},\"yaw\":${cmd.yawRate}}")
