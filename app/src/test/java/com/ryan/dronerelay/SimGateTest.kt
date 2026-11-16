@@ -34,4 +34,12 @@ class SimGateTest {
         g.confirmStarted(1_700_000_000_000L)
         assertTrue(g.simStartedMs > 0)
     }
+
+    @org.junit.Test fun simHomeSkipsNanAndZero() {
+        org.junit.Assert.assertFalse(SimGate.validHome(Double.NaN, Double.NaN))
+        org.junit.Assert.assertFalse(SimGate.validHome(0.0, 0.0))
+        org.junit.Assert.assertTrue(SimGate.validHome(32.4, -86.3))
+        org.junit.Assert.assertEquals(32.4 to -86.3, SimGate.pickHome(listOf(Double.NaN to Double.NaN, null, 0.0 to 0.0, 32.4 to -86.3, 1.0 to 1.0)))
+        org.junit.Assert.assertNull(SimGate.pickHome(listOf(Double.NaN to 1.0, null)))
+    }
 }
