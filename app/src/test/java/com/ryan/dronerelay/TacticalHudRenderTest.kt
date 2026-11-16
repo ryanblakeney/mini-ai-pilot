@@ -1,5 +1,7 @@
 package com.ryan.dronerelay
 
+import com.ryan.dronerelay.pilot.core.Telemetry
+
 import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory

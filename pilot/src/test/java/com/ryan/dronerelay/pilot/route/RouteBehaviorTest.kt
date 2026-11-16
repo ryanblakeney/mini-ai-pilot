@@ -1,4 +1,9 @@
-package com.ryan.dronerelay
+package com.ryan.dronerelay.pilot.route
+
+import com.ryan.dronerelay.pilot.core.Telemetry
+import com.ryan.dronerelay.pilot.core.VelCmd
+import com.ryan.dronerelay.pilot.core.Geo
+import com.ryan.dronerelay.pilot.core.RouteObservation
 
 import org.junit.Assert.*
 import org.junit.Test
@@ -20,7 +25,7 @@ class RouteBehaviorTest {
         fun ticks(k: Int, heading: Float = 0f) {
             repeat(k) {
                 now += 50L
-                last = b.step(Observation(tele(alt.toDouble()), now, null, null, n, e, heading))
+                last = b.step(RouteObservation(tele(alt.toDouble()), now, n, e, heading))
                 assertTrue("horiz cap ${last.horiz}", last.horiz <= 1.0f + 1e-4f)
                 assertTrue("vert cap ${last.down}", abs(last.down) <= 0.5f + 1e-4f)
                 val (vn, ve) = Geo.bodyToNe(last.fwd, last.right, heading)
@@ -97,7 +102,7 @@ class RouteBehaviorTest {
 
     @Test fun emptyPlanIsImmediatelyFinished() {
         val b = RouteBehavior(emptyList())
-        assertEquals(VelCmd.ZERO, b.step(Observation(tele(5.0), 50L, null, null, 0f, 0f, 0f)))
+        assertEquals(VelCmd.ZERO, b.step(RouteObservation(tele(5.0), 50L, 0f, 0f, 0f)))
         assertTrue(b.finished); assertFalse(b.finishedLand)
     }
 
@@ -115,13 +120,13 @@ class RouteBehaviorTest {
         val east = FlightLeg(0f, 15f, 5f, 1f, 0L, WaypointType.NORMAL)
         val b = RouteBehavior(listOf(east))
         var n = 0f; var e = 0f; var hdg = 0f; var now = 0L; var maxSideways = 0f
-        val first = b.step(Observation(tele(5.0), 50L, null, null, n, e, hdg))
+        val first = b.step(RouteObservation(tele(5.0), 50L, n, e, hdg))
         assertTrue("turns right toward east: ${first.yawRate}", first.yawRate > 0f)
         assertEquals("no translation while 90 deg off", 0f, first.horiz, 1e-4f)
         repeat(1200) {
             if (b.finished) return@repeat
             now += 50L
-            val c = b.step(Observation(tele(5.0), now, null, null, n, e, hdg))
+            val c = b.step(RouteObservation(tele(5.0), now, n, e, hdg))
             hdg = (hdg + c.yawRate.coerceIn(-30f, 30f) * 0.05f + 360f) % 360f
             if (c.horiz > 0.3f) maxSideways = maxOf(maxSideways, abs(c.right) / c.horiz)
             val (vn, ve) = Geo.bodyToNe(c.fwd, c.right, hdg)
@@ -142,7 +147,7 @@ class RouteBehaviorTest {
     @Test fun nearTimeoutCountsAsReached() {
         val b = RouteBehavior(listOf(FlightLeg(1.8f, 0f, 5f, 1f, 0L, WaypointType.NORMAL)))
         var now = 0L
-        repeat((RouteLimits.NEAR_TIMEOUT_MS / 50L + 5).toInt()) { now += 50L; b.step(Observation(tele(5.0), now, null, null, 0f, 0f, 0f)) }   // position frozen 1.8 m away
+        repeat((RouteLimits.NEAR_TIMEOUT_MS / 50L + 5).toInt()) { now += 50L; b.step(RouteObservation(tele(5.0), now, 0f, 0f, 0f)) }   // position frozen 1.8 m away
         assertTrue("moved on after the near timeout", b.finished)
     }
 }

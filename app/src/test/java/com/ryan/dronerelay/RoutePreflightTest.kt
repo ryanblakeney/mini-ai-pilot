@@ -1,5 +1,9 @@
 package com.ryan.dronerelay
 
+import com.ryan.dronerelay.pilot.core.Telemetry
+import com.ryan.dronerelay.pilot.route.Waypoint
+import com.ryan.dronerelay.pilot.route.RoutePlan
+
 import org.junit.Assert.*
 import org.junit.Test
 

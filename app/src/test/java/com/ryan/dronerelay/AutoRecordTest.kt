@@ -1,5 +1,7 @@
 package com.ryan.dronerelay
 
+import com.ryan.dronerelay.pilot.core.Telemetry
+
 import org.junit.Assert.*
 import org.junit.Test
 
