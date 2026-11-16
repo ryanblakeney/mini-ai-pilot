@@ -32,7 +32,7 @@ class TacticalHudRenderTest {
     private fun actions() = HudActions(
         engage = {}, takeoff = {}, land = {}, rth = {}, stop = {}, record = {}, track = {},
         follow = {}, scan = {}, mode = {}, avoid = {}, boxes = {}, followMinus = {}, followPlus = {},
-        calibrate = {}, fenceMinus = {}, fencePlus = {}, connect = {}, map = {}, legacyLayout = {}
+        calibrate = {}, fenceMinus = {}, fencePlus = {}, connect = {}, map = {}, legacyLayout = {}, world = {}
     )
 
     private fun tele(n: Double, e: Double, yaw: Double) = Telemetry(

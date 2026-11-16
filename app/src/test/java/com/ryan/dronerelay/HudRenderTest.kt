@@ -32,7 +32,7 @@ class HudRenderTest {
     private fun stubActions() = HudActions(
         engage = {}, takeoff = {}, land = {}, rth = {}, stop = {}, record = {}, track = {},
         follow = {}, scan = {}, mode = {}, avoid = {}, boxes = {}, followMinus = {}, followPlus = {},
-        calibrate = {}, fenceMinus = {}, fencePlus = {}, connect = {}, map = {}, legacyLayout = {}
+        calibrate = {}, fenceMinus = {}, fencePlus = {}, connect = {}, map = {}, legacyLayout = {}, world = {}
     )
 
     private fun rectOf(v: View): Rect {
@@ -95,9 +95,18 @@ class HudRenderTest {
             assertTrue("control ${r.toShortString()} inside ${w}x$hgt", r.left >= 0 && r.top >= 0 && r.right <= w && r.bottom <= hgt)
             assertTrue("control ${r.toShortString()} is >=48dp (${r.width()}x${r.height()})", r.width() >= 48 && r.height() >= 48)
         }
+        // APP-VIZ V3: the World tile sits INSIDE the dock group and obeys the HudZones grip rules like its siblings.
+        run {
+            val wr = rectOf(hud.worldBtn)
+            val dock = rectOf(hud.dock)
+            assertTrue("World tile sits in the dock bounds ($wr vs dock ${dock.toShortString()})", dock.contains(wr))
+            assertTrue("World tile >=48dp (${wr.width()}x${wr.height()})", wr.width() >= 48 && wr.height() >= 48)
+            assertTrue("World tile clear of the remote grip", HudZones.allowed(wr.left, wr.top, wr.right, wr.bottom, w, hgt))
+            assertFalse("World tile never touches STOP", Rect.intersects(wr, rectOf(hud.stopBtn)))
+        }
         // Ryan 2026-11-13: the Mavic Mini remote grips the phone along its top edge. Nothing touchable may sit in the top
         // strip, the top corners or the upper side edges (HudZones). Covers the dock, the follow chips and the panel's Close.
-        val touchables = core + listOf(hud.mapBtn) +
+        val touchables = core + listOf(hud.mapBtn, hud.worldBtn) +
             (if (popupOpen) (0 until hud.followPopup.childCount).map { hud.followPopup.getChildAt(it) }.filterIsInstance<android.widget.Button>() else emptyList()) +
             (if (panelOpen) listOf(hud.panelCloseBtn) else emptyList())
         for (v in touchables) {
