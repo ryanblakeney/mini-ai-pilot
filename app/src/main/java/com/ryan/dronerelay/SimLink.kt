@@ -37,6 +37,9 @@ class SimLink(private val host: String, private val port: Int = 9930) : FlightLi
                 try {
                     status = "connecting to $host:$port"
                     val s = Socket(host, port); s.tcpNoDelay = true
+                    // cancelled while the connect was still in flight (double-tap / link switch): close, never hold the
+                    // bridge's single client slot with a dead link (2026-11-15: the live link queued behind it -> "not connected")
+                    if (!run) { try { s.close() } catch (_: Exception) { }; break }
                     sock = s; out = DataOutputStream(s.getOutputStream())
                     status = "simulator connected"; onLog?.invoke("sim connected")
                     val inp = DataInputStream(s.getInputStream())
@@ -57,6 +60,7 @@ class SimLink(private val host: String, private val port: Int = 9930) : FlightLi
                     if (run) Thread.sleep(2000)
                 }
             }
+            out = null; try { sock?.close() } catch (_: Exception) { }   // left the loop: always release the socket
         }.apply { isDaemon = true; name = "sim-link" }.start()
     }
 
@@ -92,5 +96,7 @@ class SimLink(private val host: String, private val port: Int = 9930) : FlightLi
     override fun goHome(done: (Boolean, String) -> Unit) = control("home", done)
     override fun cancelGoHome(done: (Boolean, String) -> Unit) = control("cancel_home", done)
 
-    override fun disconnect() { run = false; try { sock?.close() } catch (_: Exception) { } }
+    override fun disconnect() { run = false; out = null; try { sock?.close() } catch (_: Exception) { } }
+    /** True while this link is trying to connect or is connected to [h] (MainActivity ignores a repeat tap). */
+    fun isActiveFor(h: String): Boolean = run && h == host
 }
