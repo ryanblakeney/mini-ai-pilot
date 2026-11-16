@@ -36,6 +36,7 @@ class HudActions(
     val legacyLayout: () -> Unit,
     val devSim: () -> Unit = {},   // S9b: props-off FC-simulator bench dialog (button in Settings + long-press Aircraft)
     val tacHud: () -> Unit = {},   // tactical HUD on/off (Settings > Display)
+    val recFrames: () -> Unit = {},   // REC-1: record camera frames + synced pose (Settings > Display)
 )
 
 /** Line icons drawn in code (no drawable resources in this project). All drawn in a 24-unit box. */
@@ -94,7 +95,7 @@ class HudButton(ctx: Context, private val icon: HudIcon?, private val baseLabel:
         return when {
             raw.startsWith("ENGAGED") -> "ENGAGED" to Color.rgb(11, 130, 88)
             raw.startsWith("ENGAGE") -> "ENGAGE" to null
-            raw.startsWith("Record") -> "RECORD" to (if (on) Color.rgb(200, 30, 30) else null)
+            raw.startsWith("Record") -> ("RECORD" + if (raw.contains("(+f)")) " +f" else "") to (if (on) Color.rgb(200, 30, 30) else null)
             raw.startsWith("Track") -> "TRACK" to (if (on) ACTIVE_BLUE else null)
             raw.startsWith("Add: on") -> "TAP MAP" to ACTIVE_BLUE
             raw.startsWith("Video") -> "VIDEO" to null
@@ -268,6 +269,7 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
     val panelAvoidBtn: Button
     val panelBoxesBtn: Button
     val panelTacBtn: Button
+    val panelRecFramesBtn: Button
     val panelDistTv: TextView
     val panelFenceTv: TextView
     val panelCloseBtn: Button
@@ -434,8 +436,10 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
         panelAvoidBtn = flat("Avoid: off") { actions.avoid() }
         panelBoxesBtn = flat("Boxes") { actions.boxes() }
         panelTacBtn = flat("HUD: ON") { actions.tacHud() }
+        panelRecFramesBtn = flat("Rec frames: off") { actions.recFrames() }
         col.addView(panelRow(panelTacBtn, panelBoxesBtn))
         col.addView(panelRow(panelAvoidBtn))
+        col.addView(panelRow(panelRecFramesBtn))
         col.addView(panelRow(flat("legacy layout") { actions.legacyLayout() }))
         col.addView(header("Diagnostics"))
         visionTv = shade(TextView(ctx), 10f, Color.LTGRAY)

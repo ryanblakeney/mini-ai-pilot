@@ -15,10 +15,14 @@ class H(BaseHTTPRequestHandler):
         b = body.encode(); self.send_response(code); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
     def do_POST(self):
         u = urlparse(self.path)
-        if u.path == "/file":      # flight recordings from the app -> ~/dji-relay-logs/flights/<name>
-            name = os.path.basename(parse_qs(u.query).get("name", ["flight.jsonl"])[0])
+        if u.path == "/file":      # flight recordings from the app -> ~/dji-relay-logs/flights/[<flight>/]<name>
+            q = parse_qs(u.query)
+            name = os.path.basename(q.get("name", ["flight.jsonl"])[0])
             n = min(int(self.headers.get("Content-Length", 0)), 50 * 1024 * 1024)
-            d = os.path.expanduser("~/dji-relay-logs/flights"); os.makedirs(d, exist_ok=True)
+            d = os.path.expanduser("~/dji-relay-logs/flights")
+            if "flight" in q:      # REC-1 frame uploads: name is sanitized above, the flight dir just as much
+                d = os.path.join(d, os.path.basename(q["flight"][0]))
+            os.makedirs(d, exist_ok=True)
             open(os.path.join(d, name), "wb").write(self.rfile.read(n))
             return self._send(200, "ok")
         n = min(int(self.headers.get("Content-Length", 0)), MAX)
