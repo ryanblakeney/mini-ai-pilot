@@ -117,7 +117,7 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
 
     // --- Step C editor chrome (public for tests) ---
     val statsTv: TextView          // live "138 m ~ 5:20"
-    val wpStrip: LinearLayout      // per-waypoint strip (shown on long-press)
+    val wpStrip: LinearLayout      // per-waypoint strip (shown on tap or long-press of a waypoint)
     val wpInfoTv: TextView
     val hDecBtn: Button; val hIncBtn: Button
     val vDecBtn: Button; val vIncBtn: Button
@@ -621,7 +621,8 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
         if (running) return
         addMode = !addMode
         addWpBtn.text = if (addMode) "Add: on" else "+ WP"
-        if (addMode) { selectedWp = -1; refreshWpStrip() }
+        if (addMode) selectedWp = -1
+        refreshWpStrip()                                   // leaving ADD mode shows the strip for the selected wp
         updateHint(); mapView?.postInvalidate()
     }
 
@@ -780,7 +781,7 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
                         gesture = 1; gIdx = i; downX = e.x; downY = e.y; fingerX = e.x; fingerY = e.y
                         grabDX = p[i].x - e.x; grabDY = p[i].y - e.y; dragging = false; undoPushed = false; lift = 0f
                         dragLat = wps[i].lat; dragLon = wps[i].lon   // seed at grab: updatePin may never succeed (null projection)
-                        if (selectedWp != i) { selectedWp = i; refreshWpStrip() }
+                        selectedWp = i; refreshWpStrip()           // always refresh: the last-added wp is pre-selected while the strip was hidden in ADD mode
                         haptic(mv, android.view.HapticFeedbackConstants.VIRTUAL_KEY); mv.postInvalidate()
                         downGrabbed = true
                         return true
