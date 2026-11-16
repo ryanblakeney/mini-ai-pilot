@@ -133,6 +133,17 @@ class WorldView(context: Context, val forceRaster: Boolean = false) : FrameLayou
         return if (forceRaster) buildMs + (raster!!.lastRenderNanos / 1_000_000.0) else buildMs
     }
 
+    // ---- app wiring hooks for the V3 world coordinator (display side only, never control) ----
+
+    /** The GL view's self-measured [WorldBudget], or null on the raster path (the app samples [currentFrameMs] itself there). */
+    fun glBudget(): WorldBudget? = gl?.budgetRef()
+
+    /** Hand the watchdog's freshest battery/thermal/pilot-slip readings to the GL render thread (no-op on raster). */
+    fun noteStatus(batteryPct: Int?, thermal: ThermalLevel?, slipMs: Long?) { gl?.noteStatus(batteryPct, thermal, slipMs) }
+
+    /** Pause the GL render thread when the panel is torn down (no-op on raster). */
+    fun pauseRender() { runCatching { gl?.onPause() } }
+
     // ---- deterministic test hooks (Robolectric drives the raster path through these) ----
 
     /** Draw batches for the latest fed snapshot (polls the feed first). */

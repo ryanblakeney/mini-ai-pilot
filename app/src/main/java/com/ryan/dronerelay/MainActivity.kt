@@ -49,6 +49,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var fenceTv: TextView
     private var hud: FlyHud? = null
     private var tac: TacticalHud? = null      // live tactical HUD over the video (fly layout only)
+    /** APP-VIZ V3: display-only world-view owner (no link access — see WorldCoordinator docs). */
+    private var worldCoord: WorldCoordinator? = null
     private var mapPage: MapPage? = null
     private var showingMap = false
     private var lastMapMs = 0L
@@ -179,12 +181,25 @@ class MainActivity : AppCompatActivity() {
             map = { showMap() },
             legacyLayout = { prefs.edit().putString("layout", "legacy").apply(); recreate() },
             devSim = { devSimDialog() },
-            tacHud = { toggleTacHud() }
+            tacHud = { toggleTacHud() },
+            world = { worldCoord?.toggle() }
         ))
         h.setVideo(video)
         // Wire the shared fields onto HUD widgets so every existing handler keeps working unchanged.
         hud = h
         h.onPanelOpen = { synchronized(logLock) { logTv?.text = logLines.joinToString("\n") } }
+        // APP-VIZ V3: the world coordinator reuses the 0.13.0 alert sources (thermal listener + phone battery read registered
+        // ONCE here); it never sees the link. Settings checkbox picks the bench replay source (prefs-persisted).
+        worldCoord = WorldCoordinator(this, h, prefs,
+            batteryPct = { readPhoneBattery() },
+            thermalStatus = { thermal },
+            pilotSlipMs = { if (link != null && lastTeleWallMs != 0L) System.currentTimeMillis() - lastTeleWallMs else null },
+            onLog = { s -> log(s) })
+        h.panelWorldSrc.isChecked = prefs.getBoolean(WorldCoordinator.PREF_REPLAY, true)
+        h.panelWorldSrc.setOnCheckedChangeListener { _, on ->
+            prefs.edit().putBoolean(WorldCoordinator.PREF_REPLAY, on).apply()
+            worldCoord?.sourceChanged()
+        }
         statusTv = h.statusTv
         telemTv = h.panelTelemTv          // the full monospace dump lives inside the settings panel
         visionTv = h.visionTv
@@ -556,11 +571,17 @@ class MainActivity : AppCompatActivity() {
         val nowB = System.currentTimeMillis()
         if (nowB - lastPhoneBattMs > 30000) {     // phone battery: a sticky broadcast, read twice a minute
             lastPhoneBattMs = nowB
-            runCatching { registerReceiver(null, android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED))?.let { i ->
-                val lv = i.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1); val sc = i.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, 100)
-                phoneBattPct = if (lv >= 0 && sc > 0) lv * 100 / sc else null } }
+            readPhoneBattery()
         }
         h.setAlerts(HudState.alerts(t, if (link != null) age else null, home, pilot.fenceM, RouteLimits.MIN_SATS, phoneBattPct, thermal))
+    }
+
+    /** 0.13.0 phone-battery source (sticky ACTION_BATTERY_CHANGED broadcast) — shared with the world watchdog. */
+    private fun readPhoneBattery(): Int? {
+        runCatching { registerReceiver(null, android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED))?.let { i ->
+            val lv = i.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1); val sc = i.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, 100)
+            phoneBattPct = if (lv >= 0 && sc > 0) lv * 100 / sc else null } }
+        return phoneBattPct
     }
 
     private fun refreshButtons() = runOnUiThread {
@@ -736,5 +757,5 @@ class MainActivity : AppCompatActivity() {
         pcLink?.stopAll("app left the screen")
     }
     override fun onResume() { super.onResume(); mapPage?.resumeMap(); FlightService.end(this) }
-    override fun onDestroy() { takeoffWaitToken++; pilot.stop("app closing"); pcLink?.stop(); recorder.stop(); engine.stop(); mapPage?.cancelTileSave(); tone?.release(); if (android.os.Build.VERSION.SDK_INT >= 29) runCatching { thermalListener?.let { (getSystemService(POWER_SERVICE) as android.os.PowerManager).removeThermalStatusListener(it) } }; thermalListener = null; super.onDestroy(); link?.disconnect(); server.stop() }
+    override fun onDestroy() { takeoffWaitToken++; worldCoord?.shutdown(); pilot.stop("app closing"); pcLink?.stop(); recorder.stop(); engine.stop(); mapPage?.cancelTileSave(); tone?.release(); if (android.os.Build.VERSION.SDK_INT >= 29) runCatching { thermalListener?.let { (getSystemService(POWER_SERVICE) as android.os.PowerManager).removeThermalStatusListener(it) } }; thermalListener = null; super.onDestroy(); link?.disconnect(); server.stop() }
 }

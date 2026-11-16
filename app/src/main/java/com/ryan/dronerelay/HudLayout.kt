@@ -36,10 +36,11 @@ class HudActions(
     val legacyLayout: () -> Unit,
     val devSim: () -> Unit = {},   // S9b: props-off FC-simulator bench dialog (button in Settings + long-press Aircraft)
     val tacHud: () -> Unit = {},   // tactical HUD on/off (Settings > Display)
+    val world: () -> Unit = {},    // APP-VIZ V3: "World" dock tile (display-only toggle, never a command)
 )
 
 /** Line icons drawn in code (no drawable resources in this project). All drawn in a 24-unit box. */
-enum class HudIcon { ENGAGE, TAKEOFF, LAND, HOME, FOLLOW, TRACK, SCAN, RECORD, MAP, SETTINGS, VIDEO, DOWNLOAD, CLOUD, CHECK, PAUSE, SKIP }
+enum class HudIcon { ENGAGE, TAKEOFF, LAND, HOME, FOLLOW, TRACK, SCAN, RECORD, MAP, SETTINGS, VIDEO, DOWNLOAD, CLOUD, CHECK, PAUSE, SKIP, WORLD }
 
 /**
  * Controller-safe zones (Ryan 2026-11-13, Mavic Mini remote): the remote's body grips the phone along its TOP edge, so the
@@ -96,6 +97,7 @@ class HudButton(ctx: Context, private val icon: HudIcon?, private val baseLabel:
             raw.startsWith("ENGAGE") -> "ENGAGE" to null
             raw.startsWith("Record") -> "RECORD" to (if (on) Color.rgb(200, 30, 30) else null)
             raw.startsWith("Track") -> "TRACK" to (if (on) ACTIVE_BLUE else null)
+            raw.startsWith("World") -> "WORLD" to (if (on) ACTIVE_BLUE else null)
             raw.startsWith("Add: on") -> "TAP MAP" to ACTIVE_BLUE
             raw.startsWith("Video") -> "VIDEO" to null
             raw.startsWith("Save area") -> "SAVE MAP" to null
@@ -213,6 +215,12 @@ class HudButton(ctx: Context, private val icon: HudIcon?, private val baseLabel:
                 fillPaint.color = Color.rgb(20, 22, 26)
                 for ((x, y) in listOf(15f to 6f, 8f to 12f, 13f to 18f)) { c.drawCircle(x, y, 2.4f, fillPaint); c.drawCircle(x, y, 2.4f, p) }
             }
+            HudIcon.WORLD -> {                                     // a globe: the 3-D world view
+                c.drawCircle(12f, 12f, 9f, p)
+                path.moveTo(3f, 12f); path.lineTo(21f, 12f); c.drawPath(path, p)
+                path.reset(); path.moveTo(12f, 3f); path.lineTo(12f, 21f); c.drawPath(path, p)
+                path.reset(); c.drawOval(RectF(7.5f, 3f, 16.5f, 21f), p)
+            }
         }
     }
 }
@@ -253,6 +261,7 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
     val scanBtn: Button
     val gearBtn: Button
     val mapBtn: Button
+    val worldBtn: Button                 // APP-VIZ V3: the World toggle tile (inside the dock group)
     // --- follow pop-out ---
     val followPopup: LinearLayout
     // --- always-visible STOP ---
@@ -268,6 +277,7 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
     val panelAvoidBtn: Button
     val panelBoxesBtn: Button
     val panelTacBtn: Button
+    val panelWorldSrc: CheckBox          // "World source: replay (bench)" (prefs-persisted by MainActivity)
     val panelDistTv: TextView
     val panelFenceTv: TextView
     val panelCloseBtn: Button
@@ -278,6 +288,11 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
     val panelTelemTv: TextView
     var followPopupOpen = false; private set
     val isPanelOpen: Boolean get() = panel.visibility == VISIBLE
+    /** APP-VIZ V3: the World toggle state lives HERE (default OFF, never persisted). Coordinator mirrors it. */
+    var worldOn = false; private set
+    private var worldHost: FrameLayout
+    private var worldPanel: View? = null
+    private var videoHolder: View? = null   // the view setVideo() put at index 0; the split layout resizes it in place
 
     private val tile = 56
     private val panelW = 340
@@ -296,7 +311,7 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
         fun tileBtn(icon: HudIcon?, label: String, onClick: () -> Unit) = HudButton(ctx, icon, label).apply { setOnClickListener { onClick() } }
         fun group(vararg b: View) = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            b.forEach { v -> addView(v, LinearLayout.LayoutParams(dp(tile), dp(tile)).apply { setMargins(dp(3), 0, dp(3), 0) }) }
+            b.forEach { v -> addView(v, LinearLayout.LayoutParams(dp(tile), dp(tile)).apply { setMargins(dp(2), 0, dp(2), 0) }) }
         }
         fun divider() = View(ctx).apply { setBackgroundColor(Color.argb(60, 255, 255, 255)) }
         fun panelRow(vararg v: View): LinearLayout = LinearLayout(ctx).apply {
@@ -313,6 +328,11 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
             text = t.uppercase(); textSize = 10f; letterSpacing = 0.12f; setTextColor(Color.argb(150, 255, 255, 255))
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD); setPadding(dp(4), dp(12), 0, dp(2))
         }
+
+        // ---------- world host: one layout slot between the video and the chrome; GONE until World is ON,
+        // so the no-world path draws exactly what it drew before V3. ----------
+        worldHost = FrameLayout(ctx).apply { visibility = GONE }
+        addView(worldHost, LayoutParams(0, 0))
 
         // ---------- top strip: information only, nothing touchable ----------
         topBar = object : LinearLayout(ctx) {
@@ -360,6 +380,7 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
 
         // ---------- bottom dock: every control lives here ----------
         mapBtn = tileBtn(HudIcon.MAP, "Map") { actions.map() }
+        worldBtn = tileBtn(HudIcon.WORLD, "World") { actions.world() }
         gearBtn = tileBtn(HudIcon.SETTINGS, "Settings") { togglePanel() }
         engageBtn = tileBtn(HudIcon.ENGAGE, "ENGAGE") { actions.engage() }
         takeoffBtn = tileBtn(HudIcon.TAKEOFF, "Take off") { }.also { holdToConfirm(it, "Hold to take off") { actions.takeoff() } }
@@ -385,11 +406,12 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
             setPadding(dp(6), dp(6), dp(6), dp(6))
             background = GradientDrawable().apply { cornerRadius = dcpf(20); setColor(Color.argb(110, 8, 10, 14)); setStroke(dp(1), Color.argb(40, 255, 255, 255)) }
             fun sep(gap: Int) { addView(divider(), LinearLayout.LayoutParams(dp(1), dp(36)).apply { setMargins(dp(gap), 0, dp(gap), 0) }) }
-            addView(mapBtn, LinearLayout.LayoutParams(dp(tile), dp(tile)).apply { setMargins(dp(3), 0, dp(3), 0) })
-            sep(5); addView(leftCol)
-            addView(stopBtn, LinearLayout.LayoutParams(dp(112), dp(tile)).apply { setMargins(dp(14), 0, dp(14), 0) })
-            addView(rightCol); sep(5)
-            addView(gearBtn, LinearLayout.LayoutParams(dp(tile), dp(tile)).apply { setMargins(dp(3), 0, dp(3), 0) })
+            addView(mapBtn, LinearLayout.LayoutParams(dp(tile), dp(tile)).apply { setMargins(dp(2), 0, dp(2), 0) })
+            addView(worldBtn, LinearLayout.LayoutParams(dp(tile), dp(tile)).apply { setMargins(dp(2), 0, dp(2), 0) })
+            sep(3); addView(leftCol)
+            addView(stopBtn, LinearLayout.LayoutParams(dp(112), dp(tile)).apply { setMargins(dp(10), 0, dp(10), 0) })
+            addView(rightCol); sep(3)
+            addView(gearBtn, LinearLayout.LayoutParams(dp(tile), dp(tile)).apply { setMargins(dp(2), 0, dp(2), 0) })
         }
         run { val lp = LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL); lp.bottomMargin = dp(10); addView(dock, lp) }
 
@@ -434,8 +456,14 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
         panelAvoidBtn = flat("Avoid: off") { actions.avoid() }
         panelBoxesBtn = flat("Boxes") { actions.boxes() }
         panelTacBtn = flat("HUD: ON") { actions.tacHud() }
+        panelWorldSrc = CheckBox(ctx).apply {
+            text = "World source: replay (bench)"; textSize = 12f; setTextColor(Color.WHITE)
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD); minHeight = dp(48); minimumHeight = dp(48)
+        }
         col.addView(panelRow(panelTacBtn, panelBoxesBtn))
         col.addView(panelRow(panelAvoidBtn))
+        col.addView(LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            addView(panelWorldSrc, LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(dp(3), dp(3), dp(3), dp(3)) }) })
         col.addView(panelRow(flat("legacy layout") { actions.legacyLayout() }))
         col.addView(header("Diagnostics"))
         visionTv = shade(TextView(ctx), 10f, Color.LTGRAY)
@@ -516,10 +544,78 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
         alertTv.visibility = VISIBLE
     }
 
-    companion object { const val HOLD_MS = 900L }
+    companion object {
+        const val HOLD_MS = 900L
+        const val WORLD_PANEL_W = 0.38f    // decision 6: cover-screen overlay panel width as a fraction of the screen
+    }
 
     /** The video goes underneath everything. */
-    fun setVideo(v: View) { addView(v, 0, LayoutParams(-1, -1)) }
+    fun setVideo(v: View) { videoHolder = v; addView(v, 0, LayoutParams(-1, -1)) }
+
+    // ---------------------------------------------------------------- APP-VIZ V3: World toggle
+    /**
+     * Mirror the coordinator's state. The tile keeps its 'World' label and turns active-blue when ON
+     * (the same `": ON"` convention Track uses). Layout effect is applied immediately when measured.
+     */
+    fun setWorldOn(on: Boolean) {
+        if (worldOn == on) return
+        worldOn = on
+        worldBtn.text = if (on) "World: ON" else "World"
+        applyWorldLayout()
+    }
+
+    /** Slot the world panel into (or out of) the host. The owner (WorldCoordinator) creates/releases the view. */
+    fun attachWorldPanel(v: View?) {
+        worldPanel = v
+        worldHost.removeAllViews()
+        if (v != null) worldHost.addView(v, LayoutParams(-1, -1))
+        applyWorldLayout()
+    }
+
+    /**
+     * Decision 6 geometry, recomputed on every toggle and on fold/unfold:
+     *  - inner/open Fold (near-square, h >= 0.7w): horizontal split — video left half, world right half,
+     *    each half gets the same AspectFit treatment as before (the video just lays out in a narrower box);
+     *  - cover (wide): world becomes a ~38 % width overlay panel anchored bottom-left, entirely between
+     *    the remote-grip strip and the dock top — it never overlaps either;
+     *  - OFF: video returns to full-bleed and the host goes GONE -> the no-world pixel path is untouched.
+     */
+    private fun applyWorldLayout() {
+        val w = width; val h = height
+        if (w == 0 || h == 0) return
+        if (!worldOn || worldPanel == null) {
+            setVideoWidth(-1)
+            worldHost.visibility = GONE
+            return
+        }
+        if (h >= w * 0.7f) {                                  // inner / open Fold: 50/50 split
+            setVideoWidth(w / 2)
+            worldHost.layoutParams = LayoutParams(w - w / 2, h, Gravity.END)
+        } else {                                              // cover: small overlay above the dock
+            setVideoWidth(-1)
+            val pw = Math.round(w * WORLD_PANEL_W)
+            val bottom = dp(10 + tile + 12 + 6)               // clear of the dock (margin + tile + padding) + a gap
+            val ph = minOf(Math.round(pw * 0.72f), h - dp(HudZones.TOP_BLOCK_DP + 6) - bottom)
+            worldHost.layoutParams = LayoutParams(pw, ph, Gravity.BOTTOM or Gravity.START).apply {
+                leftMargin = dp(6); bottomMargin = bottom
+            }
+        }
+        worldHost.visibility = VISIBLE
+        worldHost.requestLayout()
+    }
+
+    private fun setVideoWidth(px: Int) {
+        val v = videoHolder ?: return
+        val lp = v.layoutParams as? LayoutParams ?: return
+        if (lp.width == px) return
+        lp.width = px
+        v.layoutParams = lp
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) {
+        super.onSizeChanged(w, h, ow, oh)
+        if (worldOn) applyWorldLayout()                       // fold/unfold keeps the split/overlay decision honest
+    }
 
     fun toggleFollowPopup() {
         followPopupOpen = !followPopupOpen
