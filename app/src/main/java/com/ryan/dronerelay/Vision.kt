@@ -1,5 +1,7 @@
 package com.ryan.dronerelay
 
+import com.ryan.dronerelay.pilot.safety.ObstacleInfo
+
 import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.min

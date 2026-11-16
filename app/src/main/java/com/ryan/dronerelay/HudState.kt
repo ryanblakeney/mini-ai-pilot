@@ -1,5 +1,7 @@
 package com.ryan.dronerelay
 
+import com.ryan.dronerelay.pilot.core.Telemetry
+
 /**
  * What the HUD must make impossible to miss (UI research 2026-11-12):
  *  1. WHO IS FLYING right now (mode annunciation). Aviation human-factors work finds 30-40 % of mode changes go

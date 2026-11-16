@@ -1,5 +1,7 @@
 package com.ryan.dronerelay
 
+import com.ryan.dronerelay.pilot.core.Telemetry
+
 /**
  * Auto-record ownership state machine. auto = per-flight recording owned by this class
  * (started on the first flying sample, stopped [landingDelayMs] after the first ground sample);

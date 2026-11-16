@@ -1,5 +1,7 @@
 package com.ryan.dronerelay
 
+import com.ryan.dronerelay.pilot.core.Telemetry
+
 import java.io.OutputStream
 import java.net.ServerSocket
 import java.net.Socket

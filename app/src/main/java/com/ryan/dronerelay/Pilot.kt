@@ -1,5 +1,17 @@
 package com.ryan.dronerelay
 
+import com.ryan.dronerelay.pilot.core.Telemetry
+import com.ryan.dronerelay.pilot.core.VelCmd
+import com.ryan.dronerelay.pilot.core.Geo
+import com.ryan.dronerelay.pilot.core.RouteObservation
+import com.ryan.dronerelay.pilot.safety.ObstacleInfo
+import com.ryan.dronerelay.pilot.safety.SafetyConfig
+import com.ryan.dronerelay.pilot.safety.SafetyAction
+import com.ryan.dronerelay.pilot.safety.SafetyInput
+import com.ryan.dronerelay.pilot.safety.SafetyLayer
+import com.ryan.dronerelay.pilot.route.RoutePlan
+import com.ryan.dronerelay.pilot.route.RouteBehavior
+
 import android.os.Handler
 import android.os.Looper
 import java.util.Locale
@@ -158,8 +170,9 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
         val ob = obstacle
         if (mode == Mode.SCAN) updateRoster(heading, now)
         val obs = Observation(t, now, target, ob, n, e, heading, tracks)
-        val beh: Behavior = when (mode) { Mode.FOLLOW -> follow; Mode.SCAN -> ScanBehavior; Mode.POLICY -> policy ?: HoldBehavior; Mode.ROUTE -> route ?: HoldBehavior; else -> HoldBehavior }
-        var cmd = beh.step(obs)
+        val beh: Behavior = when (mode) { Mode.FOLLOW -> follow; Mode.SCAN -> ScanBehavior; Mode.POLICY -> policy ?: HoldBehavior; else -> HoldBehavior }
+        // ROUTE runs the pure-Kotlin pilot.route behavior on a RouteObservation (pilot module); everything else uses the app Behavior lanes.
+        var cmd = if (mode == Mode.ROUTE) route?.step(RouteObservation(t, now, n, e, heading)) ?: VelCmd.ZERO else beh.step(obs)
         val rl = (beh as? FollowBehavior)?.consumeReLock()
         if (rl != null) { targetId = rl; recorder?.event("relock", "track $rl ${follow.identity.lastReport}"); onLog("re-locked onto the same person: ${follow.identity.lastReport}") }
         // live trace of the identity decision while searching (1 line/s, only when it changes) so a field test shows real scores

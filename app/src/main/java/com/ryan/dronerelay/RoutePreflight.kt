@@ -1,5 +1,10 @@
 package com.ryan.dronerelay
 
+import com.ryan.dronerelay.pilot.core.Telemetry
+import com.ryan.dronerelay.pilot.core.Geo
+import com.ryan.dronerelay.pilot.route.RouteLimits
+import com.ryan.dronerelay.pilot.route.RoutePlan
+
 import kotlin.math.hypot
 
 /** One line on the pre-flight checklist. manual items start red and only Ryan's tick can green them (NAV1 §5). */

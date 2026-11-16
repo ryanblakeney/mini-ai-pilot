@@ -1,5 +1,8 @@
 package com.ryan.dronerelay
 
+import com.ryan.dronerelay.pilot.core.Telemetry
+import com.ryan.dronerelay.pilot.core.VelCmd
+
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.SurfaceTexture

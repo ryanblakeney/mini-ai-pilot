@@ -1,5 +1,8 @@
 package com.ryan.dronerelay
 
+import com.ryan.dronerelay.pilot.core.Telemetry
+import com.ryan.dronerelay.pilot.core.VelCmd
+
 import android.content.Context
 import java.io.File
 import java.net.HttpURLConnection

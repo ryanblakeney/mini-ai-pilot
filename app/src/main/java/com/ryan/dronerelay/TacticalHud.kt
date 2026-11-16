@@ -1,5 +1,8 @@
 package com.ryan.dronerelay
 
+import com.ryan.dronerelay.pilot.core.Telemetry
+import com.ryan.dronerelay.pilot.core.Geo
+
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
