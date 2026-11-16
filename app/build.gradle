@@ -29,6 +29,7 @@ android {
         unitTests.includeAndroidResources = true
         unitTests.all {
             systemProperty 'screenshots.dir', new File(rootDir, 'docs/screenshots').absolutePath
+            systemProperty 'map1.dumpPly', System.getProperty('map1.dumpPly') ?: ''
         }
     }
     packagingOptions {

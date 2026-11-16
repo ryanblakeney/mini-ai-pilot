@@ -36,7 +36,7 @@ class Map1Step7bM2ReplayTest {
         }
         assertEquals("the scan must see every OCCUPIED voxel in the grid", occ, seen)
 
-        val dump = System.getProperty("map1.dumpPly")
+        val dump = System.getProperty("map1.dumpPly")?.takeIf { it.isNotBlank() }
         if (dump != null) g.toPly(dump, last)
         println("m2 replay: ${fx.frames.size} frames in ${"%.1f".format(secs)} s, occupied=$occ")
     }
