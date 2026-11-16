@@ -10,7 +10,11 @@ data class FlightLeg(val n: Float, val e: Float, val up: Float, val speedMps: Fl
  * Fly a plan (NAV1 §4): plain proportional per leg, run inside the 20 Hz Pilot loop so SafetyLayer filters every command.
  * CRUISE -> DWELL (hover hoverSec) -> next leg -> ... FINISHED. finished + finishedLand -> the Pilot lands; finished
  * otherwise -> hover. pause/resume/skip are volatile flags read on the pilot thread; pause = propose ZERO, no timers move.
- * Yaw untouched (0 deg/s) — no fancy turning until it's needed. Honest: "reached" means within REACH_M (metres-accurate GPS at best).
+ * Heading (Ryan 2026-11-15: "it never turned, it flew sideways"): the nose turns to face the next waypoint (yaw rate
+ * P on the bearing error, SafetyLayer clamps to 30 deg/s) and the drone only moves while roughly facing it - more than
+ * TURN_IN_PLACE_DEG off -> turn on the spot first; in between, speed scales with cos(error). The camera (and later the
+ * avoidance) therefore always looks where the drone is going. Within FACE_MIN_DIST_M of the waypoint the heading is
+ * held (no spinning on arrival). Honest: "reached" means within REACH_M (metres-accurate GPS at best).
  */
 class RouteBehavior(private val legs: List<FlightLeg>, private val onLog: (String) -> Unit = {}) : Behavior {
     override val name = "route"
@@ -26,10 +30,16 @@ class RouteBehavior(private val legs: List<FlightLeg>, private val onLog: (Strin
     private var prevMs = 0L
     private var dwellMs = 0L
     private val kP = 0.3f   // m/s per metre of horizontal error
+    private val kYaw = 1.5f // deg/s per degree of heading error (SafetyLayer caps at 30 deg/s)
 
     init { if (legs.isEmpty()) phase = Phase.FINISHED }
 
     companion object {
+        const val TURN_IN_PLACE_DEG = 60f
+        const val FACE_MIN_DIST_M = 2f
+        /** Signed smallest angle a->b in degrees, -180..180 (0 = north, clockwise +). */
+        fun angleDiff(target: Float, current: Float): Float { var d = (target - current) % 360f; if (d > 180f) d -= 360f; if (d < -180f) d += 360f; return d }
+
         /** Convert a plan to home-relative legs once at activation (same home point the geofence uses). */
         fun forPlan(plan: RoutePlan, homeLat: Double, homeLon: Double, onLog: (String) -> Unit = {}): RouteBehavior =
             RouteBehavior(plan.waypoints.map {
@@ -65,12 +75,21 @@ class RouteBehavior(private val legs: List<FlightLeg>, private val onLog: (Strin
             if (leg.hoverSec <= 0L) advance() else { phase = Phase.DWELL; dwellMs = 0L }
             return VelCmd.ZERO
         }
-        val speed = minOf(kP * distH, minOf(leg.speedMps, 1f))
+        var speed = minOf(kP * distH, minOf(leg.speedMps, 1f))
+        var yawRate = 0f
+        if (distH > FACE_MIN_DIST_M) {
+            val bearing = Math.toDegrees(kotlin.math.atan2(errE.toDouble(), errN.toDouble())).toFloat()
+            val err = angleDiff(bearing, o.headingDeg)
+            yawRate = (kYaw * err).coerceIn(-30f, 30f)
+            speed *= if (abs(err) > TURN_IN_PLACE_DEG) 0f else kotlin.math.cos(Math.toRadians(err.toDouble())).toFloat()
+        }
+        val vUp = (0.25f * dUp).coerceIn(-0.5f, 0.5f)
+        // far: nose-first only (pure pursuit - the yaw steers it onto the line, no crabbing); near: plain NE P (fine positioning)
+        if (distH > FACE_MIN_DIST_M) return VelCmd(speed, 0f, -vUp, yawRate)
         val vN = if (distH < 0.01f) 0f else speed * errN / distH
         val vE = if (distH < 0.01f) 0f else speed * errE / distH
-        val vUp = (0.25f * dUp).coerceIn(-0.5f, 0.5f)
         val (fwd, right, down) = Geo.nedToBody(vN, vE, -vUp, o.headingDeg)   // VelCmd.down is +down
-        return VelCmd(fwd, right, down, 0f)
+        return VelCmd(fwd, right, down, yawRate)
     }
 
     private fun advance() {
