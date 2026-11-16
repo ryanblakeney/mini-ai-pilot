@@ -223,6 +223,7 @@ class MainActivity : AppCompatActivity() {
         mp.visibility = View.VISIBLE
         mp.bringToFront()
         showingMap = true
+        mp.post { mp.recenter(animate = false) }   // rule: the map opens centred on the aircraft (else the phone)
     }
 
     private fun showHud() {
