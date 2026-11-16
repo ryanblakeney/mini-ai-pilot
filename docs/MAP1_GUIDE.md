@@ -138,8 +138,9 @@ current origin (torus aliasing guard — step 4b).
 **Test:** `Map1Step4RollingTest` — fake clock: one hit OCCUPIED at t0 and at tau/2, UNKNOWN at
 tau (0.847/e=0.31 < 0.35); a fading OCCUPIED cell is never observed FREE at any sampled time
 up to 4 tau (decay never crosses zero); a fading FREE cell is never observed OCCUPIED;
-`prune` removes fully-faded cells and counts them; `query` agrees with `queryCell` at cell
-centres and UNKNOWN beyond the window; `occupiedCount` tracks decay.
+`prune` removes fully-faded cells and counts them (one faded + one live cell -> prune returns
+1); `occupiedCount` tracks decay. The `query` view (origin + window guard) needs `update()`
+to exist, so it is tested in Step 6 instead.
 
 **Done when:** Step4 green.
 
@@ -157,9 +158,11 @@ fun ringSlot(cfg: GridConfig, cellIdx: IntArray, originIdx: IntArray): Long
 ```
 
 `originIdx` is the cell of the current pose; `RollingGrid` keeps it updated on every
-`update()` and before `query`. Aliasing is the accepted trade-off: a world cell exactly
-`ringX` away from its witness maps to the same slot — harmless while decay (25 s) is much
-faster than the drone crossing 30 m, and `query` refuses out-of-window points.
+`update()`. Before the first `update()` there is no origin, so `query` answers UNKNOWN
+everywhere (`queryCell` still works — it bypasses the origin). Aliasing is the accepted
+trade-off: a world cell exactly `ringX` away from its witness maps to the same slot —
+harmless while decay (25 s) is much faster than the drone crossing 30 m, and `query` refuses
+out-of-window points.
 
 **Test:** `Map1Step4bRingTest` — slots in `0 until ringX*ringY*ringZ`; negatives handled;
 the 120 cells of a full window row map 1:1 to slots; two cells a full `ringX` apart share a
@@ -228,7 +231,10 @@ of cells (no corner skips); sky frame marks FREE to the 15 m cap only and UNKNOW
 (n free at 14.5, none at 15.5+); all-near-zero frame marks nothing; NaN pose leaves the grid
 untouched; a person-shaped nearer patch (`d=5` blob in a `6.5` wall frame) becomes an
 OCCUPIED ghost when unmasked and — after `maskBox` over it — inserts nothing at the 5 m band
-while the wall behind still maps.
+while the wall behind still maps; a `conf` array with 0.05 over the patch behaves identically
+(the gate is on confidence, masking is just how the app sets confidence to zero); and the
+`query` view: UNKNOWN on a fresh grid before any `update()`, matching `queryCell` at cell
+centres after one, UNKNOWN for points outside the ±15 m ring window (alias guard).
 
 **Done when:** Step6 green.
 
@@ -251,8 +257,9 @@ north-wall cells the flight actually saw read OCCUPIED; >= 60 % of the floor cel
 flight line read OCCUPIED; the corridor band between drone start and the wall (down band
 -1.75..-1.25 — camera height, east within +-0.5 m, n 1..5.25) has >= 80 % FREE and **zero**
 OCCUPIED;
-no OCCUPIED voxel more than 2 cells off a real surface; everything within the 15 m ray cap
-of some pose.
+no OCCUPIED voxel more than 0.75 m off a real surface; everything within the 15 m ray cap
+of some pose (the audit scans the whole reachable world and requires the scan to see every
+voxel `occupiedCount` reports — nothing may hide).
 Also: `Map1Step7bM2ReplayTest` replays the recorded M2 sim flight (47 GT-depth frames + poses,
 subsampled to 64x36) — soft bar: no crash, at least 200 occupied voxels within the window
 (rays cap at 15 m), all inside the ring window;
