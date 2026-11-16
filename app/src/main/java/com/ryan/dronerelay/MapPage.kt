@@ -100,6 +100,7 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
     private fun dp(v: Float) = v * dens
     private var lastInvalidateMs = 0L
     private var centered = false
+    private val centerBtn: View
     private var routeLabel = "route --"
 
     // --- chrome (public so tests and MainActivity can drive them) ---
@@ -273,6 +274,7 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
             wpStrip.addView(b, LinearLayout.LayoutParams(dp(52), dp(48)).apply { setMargins(dp(2), 0, dp(2), 0) })
 
         // ---------- the dock: EVERY control at the bottom, STOP in the middle (same idea as the Fly screen) ----------
+        centerBtn = tile(null, "Center") { recenter() }
         videoBtn = tile(HudIcon.VIDEO, "Video") { actions.video() }
         saveAreaBtn = tile(HudIcon.DOWNLOAD, "Save area") { saveVisibleArea() }
         offlineBtn = tile(HudIcon.CLOUD, "Offline: off") { toggleOffline() }
@@ -298,7 +300,7 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
         dock = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(dp(6), dp(6), dp(6), dp(6)); background = glass(20)
             fun add(v: View, w: Int, mL: Int = 3, mR: Int = 3) = addView(v, LinearLayout.LayoutParams(dp(w), dp(56)).apply { setMargins(dp(mL), 0, dp(mR), 0) })
-            add(videoBtn, 56); add(saveAreaBtn, 56); add(offlineBtn, 56)
+            add(centerBtn, 64); add(videoBtn, 56); add(saveAreaBtn, 56); add(offlineBtn, 56)
             addView(divider(), LinearLayout.LayoutParams(dp(1), dp(36)).apply { setMargins(dp(5), 0, dp(5), 0) })
             add(stopBtn, 112, 10, 10)
             addView(divider(), LinearLayout.LayoutParams(dp(1), dp(36)).apply { setMargins(dp(5), 0, dp(5), 0) })
@@ -311,15 +313,10 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
         run { val lp = LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL); lp.bottomMargin = dp(10 + 68 + 8); addView(editCol, lp) }
         run { val lp = LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL); lp.bottomMargin = dp(10); addView(dock, lp) }
 
-        // start where the aircraft was last seen, else where the phone is; only then fall back to the notice
+        // start where the phone is (the aircraft is normally beside it), else the last VALID aircraft spot; never NaN/0,0
+        // (2026-11-15: a NaN "no fix" fix was saved and the map opened in Antarctica)
         runCatching {
-            val sp = ctx.applicationContext.getSharedPreferences("mappage", Context.MODE_PRIVATE)
-            var c: GeoPoint? = if (sp.contains("lat")) GeoPoint(sp.getFloat("lat", 0f).toDouble(), sp.getFloat("lon", 0f).toDouble()) else null
-            if (c == null && androidx.core.content.ContextCompat.checkSelfPermission(ctx, android.Manifest.permission.ACCESS_COARSE_LOCATION) == android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                val lm = ctx.getSystemService(Context.LOCATION_SERVICE) as android.location.LocationManager
-                val loc = lm.getProviders(true).mapNotNull { runCatching { lm.getLastKnownLocation(it) }.getOrNull() }.maxByOrNull { it.time }
-                if (loc != null) c = GeoPoint(loc.latitude, loc.longitude)
-            }
+            val c = phoneLoc() ?: savedLoc()
             if (c != null) { mapView?.controller?.setCenter(c); startCentred = true; noFixTv.visibility = GONE }
         }
     }
@@ -355,7 +352,7 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
         batteryTv.text = "${t.batteryPct}%"
         satsTv.text = "GPS ${t.sats}"
         infoTv.text = "trail ${l.trailSize()} pts  $routeLabel"
-        if (!centered && (t.lat != 0.0 || t.lon != 0.0)) {
+        if (!centered && SimGate.validHome(t.lat, t.lon)) {
             val mv = mapView
             if (mv != null) {
                 centered = true
@@ -366,6 +363,30 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
         }
         val now = System.currentTimeMillis()
         if (now - lastInvalidateMs > 200) { lastInvalidateMs = now; mapView?.postInvalidate() }
+    }
+
+    private fun prefs() = ctx0.applicationContext.getSharedPreferences("mappage", Context.MODE_PRIVATE)
+    private fun savedLoc(): GeoPoint? = runCatching {
+        val sp = prefs(); if (!sp.contains("lat")) return null
+        val la = sp.getFloat("lat", 0f).toDouble(); val lo = sp.getFloat("lon", 0f).toDouble()
+        if (SimGate.validHome(la, lo)) GeoPoint(la, lo) else { sp.edit().remove("lat").remove("lon").apply(); null }   // drop a saved NaN
+    }.getOrNull()
+    private fun phoneLoc(): GeoPoint? = runCatching {
+        if (androidx.core.content.ContextCompat.checkSelfPermission(ctx0, android.Manifest.permission.ACCESS_COARSE_LOCATION) != android.content.pm.PackageManager.PERMISSION_GRANTED) return null
+        val lm = ctx0.getSystemService(Context.LOCATION_SERVICE) as android.location.LocationManager
+        lm.getProviders(true).mapNotNull { runCatching { lm.getLastKnownLocation(it) }.getOrNull() }.maxByOrNull { it.time }
+            ?.takeIf { SimGate.validHome(it.latitude, it.longitude) }?.let { GeoPoint(it.latitude, it.longitude) }
+    }.getOrNull()
+
+    /** Centre on the AIRCRAFT; without a valid aircraft fix, on the phone; else the last valid spot. The map-open rule and the Center button. */
+    fun recenter(animate: Boolean = true): Boolean {
+        val l = layer
+        val g = (if (SimGate.validHome(l.droneLat, l.droneLon)) GeoPoint(l.droneLat, l.droneLon) else null) ?: phoneLoc() ?: savedLoc()
+        if (g == null) { actions.log("map: no aircraft or phone position yet"); return false }
+        val c = mapView?.controller ?: return false
+        if (animate) c.animateTo(g) else c.setCenter(g)
+        noFixTv.visibility = GONE
+        return true
     }
 
     /** Forward the activity lifecycle so osmdroid can pause its tile loading (no leaks, no warnings). */
