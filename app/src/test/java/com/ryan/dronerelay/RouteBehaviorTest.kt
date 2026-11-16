@@ -109,4 +109,32 @@ class RouteBehaviorTest {
         s.ticks(1)                                  // far to the north -> forward
         assertTrue(s.last.fwd > 0f)
     }
+
+    /** Ryan 2026-11-15: the drone must turn to face the waypoint, not fly sideways. Plant integrates the yaw rate. */
+    @Test fun turnsToFaceWaypointThenFliesForward() {
+        val east = FlightLeg(0f, 15f, 5f, 1f, 0L, WaypointType.NORMAL)
+        val b = RouteBehavior(listOf(east))
+        var n = 0f; var e = 0f; var hdg = 0f; var now = 0L; var maxSideways = 0f
+        val first = b.step(Observation(tele(5.0), 50L, null, null, n, e, hdg))
+        assertTrue("turns right toward east: ${first.yawRate}", first.yawRate > 0f)
+        assertEquals("no translation while 90 deg off", 0f, first.horiz, 1e-4f)
+        repeat(1200) {
+            if (b.finished) return@repeat
+            now += 50L
+            val c = b.step(Observation(tele(5.0), now, null, null, n, e, hdg))
+            hdg = (hdg + c.yawRate.coerceIn(-30f, 30f) * 0.05f + 360f) % 360f
+            if (c.horiz > 0.3f) maxSideways = maxOf(maxSideways, abs(c.right) / c.horiz)
+            val (vn, ve) = Geo.bodyToNe(c.fwd, c.right, hdg)
+            n += vn * 0.05f; e += ve * 0.05f
+        }
+        assertTrue("reached", b.finished)
+        assertEquals("ends facing east", 90f, hdg, 8f)
+        assertTrue("mostly forward flight, sideways share $maxSideways", maxSideways < 0.5f)
+    }
+
+    @Test fun angleDiffWraps() {
+        assertEquals(20f, RouteBehavior.angleDiff(10f, 350f), 1e-4f)
+        assertEquals(-20f, RouteBehavior.angleDiff(350f, 10f), 1e-4f)
+        assertEquals(180f, kotlin.math.abs(RouteBehavior.angleDiff(180f, 0f)), 1e-4f)
+    }
 }
