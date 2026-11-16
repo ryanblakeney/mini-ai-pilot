@@ -26,6 +26,8 @@ import kotlin.math.sqrt
  * app also stops if it leaves the screen, loses telemetry, or sees the remote's sticks move. Nothing flies until ENGAGE is confirmed.
  * Two layouts: the DJI Fly-style full-screen HUD (default) and the legacy scrollable screen (pref layout=legacy).
  */
+private const val DEFAULT_SIM_HOST = "100.121.140.22"   // Yoga laptop on Tailscale (phone-only firewall rule for :9930)
+
 class MainActivity : AppCompatActivity() {
     private lateinit var statusTv: TextView
     private var telemTv: TextView? = null
@@ -33,6 +35,8 @@ class MainActivity : AppCompatActivity() {
     private var logTv: TextView? = null
     private lateinit var tex: TextureView
     private var simHost: EditText? = null
+    /** Laptop simulator address: whatever was typed last (remembered), default = the Yoga's Tailscale IP. */
+    private fun simHostNow(): String = simHost?.text?.toString()?.trim()?.ifEmpty { null } ?: prefs.getString("simHost", DEFAULT_SIM_HOST) ?: DEFAULT_SIM_HOST
     private lateinit var simImg: ImageView
     private lateinit var overlay: Overlay
     private lateinit var rthBtn: Button
@@ -185,7 +189,7 @@ class MainActivity : AppCompatActivity() {
         telemTv = h.panelTelemTv          // the full monospace dump lives inside the settings panel
         visionTv = h.visionTv
         logTv = h.logTv
-        simHost = h.simHost
+        simHost = h.simHost.also { it.setText(prefs.getString("simHost", DEFAULT_SIM_HOST)) }
         engageBtn = h.engageBtn; rthBtn = h.rthBtn; recBtn = h.recBtn; trackBtn = h.trackBtn
         avoidBtn = h.panelAvoidBtn; boxesBtn = h.panelBoxesBtn; distTv = h.panelDistTv; fenceTv = h.panelFenceTv
         // NAV1 §1: root stacks [FlyHud, MapPage]. No setContentView swap — video surface and links stay alive under the map.
@@ -397,7 +401,7 @@ class MainActivity : AppCompatActivity() {
         fun row(vararg v: View) = LinearLayout(this).apply { v.forEach { addView(it, LinearLayout.LayoutParams(0, -2, 1f)) } }
         fun btn(t: String, f: () -> Unit) = Button(this).apply { text = t; textSize = 12f; isAllCaps = false; setOnClickListener { f() } }
         val host = EditText(this).apply { hint = "laptop IP (sim)"; textSize = 12f }
-        simHost = host
+        simHost = host.also { it.setText(prefs.getString("simHost", DEFAULT_SIM_HOST)) }
         val aircraftBtn = btn("Aircraft") { start(false) }
         aircraftBtn.setOnLongClickListener { devSimDialog(); true }   // DEV: FC-simulator bench dialog (props-off only)
         root.addView(row(aircraftBtn, btn("Simulator") { start(true) }, host))
@@ -584,7 +588,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun startInner(sim: Boolean) {
         if (sim) {   // repeat tap on Simulator while already connecting/connected to the same laptop: keep that link
-            val h = simHost?.text?.toString()?.trim()?.ifEmpty { "192.168.0.2" } ?: "192.168.0.2"
+            val h = simHostNow()
             if ((link as? SimLink)?.isActiveFor(h) == true) { log("simulator already connecting/connected to $h"); return }
         }
         takeoffWaitToken++; pilot.stop("switching link")
@@ -594,7 +598,7 @@ class MainActivity : AppCompatActivity() {
         pcLink?.notifyLinkGone()
         val l: FlightLink = if (sim) {
             tex.visibility = View.GONE; simImg.visibility = View.VISIBLE
-            SimLink(simHost?.text?.toString()?.trim()?.ifEmpty { "192.168.0.2" } ?: "192.168.0.2")
+            SimLink(simHostNow().also { prefs.edit().putString("simHost", it).apply() })   // remembered across launches
         } else {
             tex.visibility = View.VISIBLE; simImg.visibility = View.GONE
             DjiLink(applicationContext).also { d ->
