@@ -52,6 +52,7 @@ data class PlanConfig(
     // --- behaviour timeouts / gates ---
     val lookTimeoutS: Float = 3.0f,              // LOOK after 3 s stalled
     val stuckTimeoutS: Float = 3.0f,             // STUCK after 3 s with no valid candidate
+    val lookYawRateDps: Float = 15.0f,           // in-place yaw-scan rate during LOOK, deg/s (runner may raise so a full 360 deg sweep fits one LOOK window)
     val arriveGateM: Float = 1.0f,               // ARRIVE gate (RouteLimits.REACH_M)
     // --- scoring weights ---
     val wProgress: Float = 1.0f,

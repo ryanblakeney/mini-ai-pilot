@@ -162,8 +162,8 @@ class PilotPlanner(
         advanceStall(nowMs)
         val noSafe = "no-committable-candidate: brake to hover"
         return when (behavior) {
-            Behavior.LOOK -> PlanOutput(VelCmd(0f, 0f, 0f, 15f), Behavior.LOOK, null, null,
-                loggedCandidates, "look: yaw-scan +15 deg/s, $noSafe")
+            Behavior.LOOK -> PlanOutput(VelCmd(0f, 0f, 0f, cfg.lookYawRateDps), Behavior.LOOK, null, null,
+                loggedCandidates, "look: yaw-scan +${cfg.lookYawRateDps} deg/s, $noSafe")
             Behavior.STUCK -> PlanOutput(VelCmd.ZERO, Behavior.STUCK, null, null,
                 loggedCandidates, "stuck: $noSafe for > look+stuck timeouts")
             else -> PlanOutput(VelCmd.ZERO, Behavior.CRUISE, null, null,

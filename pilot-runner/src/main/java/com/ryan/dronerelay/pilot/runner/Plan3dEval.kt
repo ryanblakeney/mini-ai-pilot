@@ -305,13 +305,23 @@ private fun runSeed(
     val writer = FpvlogWriter(File(outDir, "seed$seed.fpvlog.jsonl").path, "plan3d seed $seed", flightStart / 1000.0)
     val grid = RollingGrid(GridConfig())
     val predictor = LatencyPredictor(0.3f)
-    val planner = PilotPlanner(grid, PlanConfig(), RyanAstar(), RyanSafeCheck()) { System.currentTimeMillis() }
+    // Full-sweep LOOK config (cold-start deadlock experiment): 360 deg / 25 deg/s = 14.4 s sweep
+    // fits the 16 s LOOK window (= stuckTimeoutS, so STUCK never interrupts a scan); the initial
+    // CRUISE stall before LOOK is lookTimeoutS = 4 s. Defaults stay frozen in PlanConfig; only
+    // this eval runner overrides them. SafetyLayer maxYaw = 30 deg/s, so 25 passes unclipped.
+    val planner = PilotPlanner(grid, PlanConfig(lookTimeoutS = 4.0f, stuckTimeoutS = 16.0f, lookYawRateDps = 25.0f),
+        RyanAstar(), RyanSafeCheck()) { System.currentTimeMillis() }
     // ---- diag instrumentation: own A* instance (scratch state independent of the planner's) ----
     val diagAstar = RyanAstar()
     var planTicks = 0
     var lastAstarMs = -10_000L
     val safety = SafetyLayer(SafetyConfig())
-    val monitor = VerdictMonitor(VerdictConfig(timeoutMs = maxMs)).apply { start(flightStart, p0.north, p0.east, goalN, goalE) }
+    // Eval knob: widen the no-progress window 25 s -> 40 s. The LOOK sweep completes ~18.4 s
+    // (4 s stall + 14.4 s sweep); with the 25 s window the rule's first lookback fires at t=25 s,
+    // i.e. <7 s after the sweep, before slow post-unlock progress (0.4-1 m/s) can show the
+    // required 0.5 m. With 40 s the first full lookback lands at t=40 s; if nothing commits the
+    // stuck_12s verdict (STUCK from 20 s -> fires at 32 s) still closes the run out honestly first.
+    val monitor = VerdictMonitor(VerdictConfig(timeoutMs = maxMs, progressWindowMs = 40_000L)).apply { start(flightStart, p0.north, p0.east, goalN, goalE) }
 
     var lastPoseRef: PoseTrue? = null
     var lastDepthRef: Pair<com.ryan.dronerelay.pilot.map.DepthFrame, Long>? = null
