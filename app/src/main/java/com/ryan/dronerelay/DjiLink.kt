@@ -160,7 +160,8 @@ class DjiLink(private val ctx: Context) : FlightLink {
     /** Freshest aircraft facts for the real-flight gate (fail closed: anything unknown reads as unsafe). */
     fun realInputs(now: Long = System.currentTimeMillis()): RealInputs = RealInputs(
         nowMs = now, telemMs = lastTelemMs, linkUp = fc() != null && lastState != null, sats = sats, homeSet = homeSet, batteryPct = batt,
-        altM = alt, lat = lat, lon = lon, flying = flying, simConfirmed = simGate.simConfirmed, controlOn = controlOn)
+        altM = alt, lat = lat, lon = lon, flying = flying, simConfirmed = simGate.simConfirmed, controlOn = controlOn,
+        homeLat = homeLat, homeLon = homeLon)
 
     /** Run the gate's disarm checks now; on a violation the gate is already closed, the reason is logged once and handed to the app. */
     fun realGuard(): Boolean {

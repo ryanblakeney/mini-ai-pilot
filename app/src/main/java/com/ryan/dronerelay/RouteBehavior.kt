@@ -25,6 +25,8 @@ class RouteBehavior(private val legs: List<FlightLeg>, private val onLog: (Strin
     @Volatile var waypointIndex = 0; private set
     @Volatile var finishedLand = false; private set
     @Volatile var paused = false
+    /** 0.13.18-field real autopilot speed profile; null = the legacy sim/bench behaviour, unchanged (<= 1 m/s, 1 m gate). */
+    @Volatile var profile: FlightProfile? = null
     override val finished get() = phase == Phase.FINISHED
 
     private var prevMs = 0L
@@ -71,23 +73,31 @@ class RouteBehavior(private val legs: List<FlightLeg>, private val onLog: (Strin
         val errE = leg.e - o.eastM
         val distH = hypot(errN, errE)
         val dUp = leg.up - t.altM.toFloat()
-        if (distH <= RouteLimits.NEAR_M) nearMs += dtMs else nearMs = 0L
+        val p = profile
+        val cruise = if (p == null) minOf(leg.speedMps, 1f) else FlightProfile.cruise(p, leg.speedMps)
+        val reach = if (p == null) RouteLimits.REACH_M else FlightProfile.reachM(cruise)
+        val near = if (p == null) RouteLimits.NEAR_M else FlightProfile.nearM(cruise)
+        if (distH <= near) nearMs += dtMs else nearMs = 0L
         val gpsLimit = nearMs >= RouteLimits.NEAR_TIMEOUT_MS
-        if ((distH <= RouteLimits.REACH_M || gpsLimit) && abs(dUp) <= RouteLimits.ALT_BAND_M) {
-            onLog("wp $waypointIndex reached" + if (distH > RouteLimits.REACH_M) " (GPS limit: %.1f m after %d s close by)".format(distH, nearMs / 1000) else " (%.1f m)".format(distH))
+        if ((distH <= reach || gpsLimit) && abs(dUp) <= RouteLimits.ALT_BAND_M) {
+            onLog("wp $waypointIndex reached" + if (distH > reach) " (GPS limit: %.1f m after %d s close by)".format(distH, nearMs / 1000) else " (%.1f m)".format(distH))
             nearMs = 0L
             if (leg.hoverSec <= 0L) advance() else { phase = Phase.DWELL; dwellMs = 0L }
             return VelCmd.ZERO
         }
-        var speed = minOf(kP * distH, minOf(leg.speedMps, 1f))
+        var speed = minOf(kP * distH, cruise)
+        // profile: brake v^2/2a before the point (aims at half the arrival radius so it still arrives, never stalls outside)
+        if (p != null) speed = minOf(speed, FlightProfile.brakeSpeed(distH, reach * 0.5f))
+        val yawCap = p?.maxYaw ?: 30f
         var yawRate = 0f
         if (distH > FACE_MIN_DIST_M) {
             val bearing = Math.toDegrees(kotlin.math.atan2(errE.toDouble(), errN.toDouble())).toFloat()
             val err = angleDiff(bearing, o.headingDeg)
-            yawRate = (kYaw * err).coerceIn(-30f, 30f)
+            yawRate = (kYaw * err).coerceIn(-yawCap, yawCap)
             speed *= if (abs(err) > TURN_IN_PLACE_DEG) 0f else kotlin.math.cos(Math.toRadians(err.toDouble())).toFloat()
         }
-        val vUp = (0.25f * dUp).coerceIn(-0.5f, 0.5f)
+        val vCap = p?.maxV ?: 0.5f
+        val vUp = (0.25f * dUp).coerceIn(-vCap, vCap)
         // far: nose-first only (pure pursuit - the yaw steers it onto the line, no crabbing); near: plain NE P (fine positioning)
         if (distH > FACE_MIN_DIST_M) return VelCmd(speed, 0f, -vUp, yawRate)
         val vN = if (distH < 0.01f) 0f else speed * errN / distH

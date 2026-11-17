@@ -37,7 +37,7 @@ class HudActions(
     val devSim: () -> Unit = {},   // S9b: props-off FC-simulator bench dialog (button in Settings + long-press Aircraft)
     val tacHud: () -> Unit = {},   // tactical HUD on/off (Settings > Display)
     val recFrames: () -> Unit = {},   // REC-1: record camera frames + synced pose (Settings > Display)
-    val realFlight: () -> Unit = {},  // NS-N0 field build: arm / disarm REAL FLIGHT (two-step: this button + a confirm dialog)
+    val autopilot: () -> Unit = {},   // 0.13.18-field: ONE big AUTOPILOT button (real aircraft, airborne) -> chooser -> arm + engage + mode
 )
 
 /** Line icons drawn in code (no drawable resources in this project). All drawn in a 24-unit box. */
@@ -243,7 +243,8 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
     val telemTv: TextView
     /** NS-N0 field build: big red banner while REAL FLIGHT is armed (display only); also shows why it last disarmed. */
     val realBannerTv: TextView
-    val panelRealBtn: Button
+    /** 0.13.18-field: big AUTOPILOT button (lower right, above the dock; controller-safe zone). GONE unless the real aircraft is linked + airborne. */
+    val autopilotBtn: Button
     // --- bottom dock ---
     val dock: LinearLayout
     val leftCol: LinearLayout            // flight group (kept under the old name for the tests)
@@ -371,6 +372,12 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
             background = GradientDrawable().apply { cornerRadius = dcpf(10); setColor(Color.rgb(200, 0, 0)); setStroke(dp(2), Color.WHITE) }
         }
         run { val lp = LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL); lp.topMargin = dp(108); addView(realBannerTv, lp) }
+        autopilotBtn = Button(ctx).apply {
+            text = "AUTOPILOT"; textSize = 18f; typeface = Typeface.DEFAULT_BOLD; letterSpacing = 0.06f; isAllCaps = false
+            setTextColor(Color.WHITE); visibility = GONE
+            background = GradientDrawable().apply { cornerRadius = dcpf(14); setColor(Color.rgb(0, 120, 215)); setStroke(dp(2), Color.WHITE) }
+            setOnClickListener { actions.autopilot() }
+        }
 
         // ---------- bottom dock: every control lives here ----------
         mapBtn = tileBtn(HudIcon.MAP, "Map") { actions.map() }
@@ -406,6 +413,7 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
             addView(gearBtn, LinearLayout.LayoutParams(dp(tile), dp(tile)).apply { setMargins(dp(3), 0, dp(3), 0) })
         }
         run { val lp = LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL); lp.bottomMargin = dp(10); addView(dock, lp) }
+        run { val lp = LayoutParams(dp(176), dp(64), Gravity.BOTTOM or Gravity.END); lp.bottomMargin = dp(10 + tile + 18); lp.rightMargin = dp(16); addView(autopilotBtn, lp) }
 
         // ---------- follow pop-out: chips just above the dock ----------
         followPopup = LinearLayout(ctx).apply {
@@ -435,9 +443,6 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
         col.addView(panelRow(flat("FC simulator (props-off bench)") { actions.devSim() }))
         simHost = EditText(ctx).apply { hint = "laptop IP (sim)"; textSize = 12f; setTextColor(Color.WHITE); setHintTextColor(Color.GRAY) }
         col.addView(simHost)
-        col.addView(header("REAL FLIGHT (field build, props ON)"))
-        panelRealBtn = flat("REAL FLIGHT: off (tap to arm)") { actions.realFlight() }
-        col.addView(panelRow(panelRealBtn))
         col.addView(header("Flight mode"))
         col.addView(panelRow(flat("ENGAGE") { actions.engage() }, flat("Hold") { actions.mode(Mode.HOLD) }, flat("Policy") { actions.mode(Mode.POLICY) }))
         col.addView(header("Follow distance"))

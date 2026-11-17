@@ -13,7 +13,7 @@ class RealFlightGateTest {
 
     private fun good(now: Long = T0, controlOn: Boolean = false) = RealInputs(
         nowMs = now, telemMs = now - 100, linkUp = true, sats = 12, homeSet = true, batteryPct = 80, altM = 5.0,
-        lat = LAT, lon = LON, flying = true, simConfirmed = false, controlOn = controlOn)
+        lat = LAT, lon = LON, flying = true, simConfirmed = false, controlOn = controlOn, homeLat = LAT - 0.0001, homeLon = LON)
 
     private fun armed(): RealFlightGate = RealFlightGate().also { assertTrue(it.arm(good()).ok) }
 
@@ -68,10 +68,11 @@ class RealFlightGateTest {
     @Test fun armAllowed_exactly40Battery() { assertTrue(RealFlightGate().arm(good().copy(batteryPct = 40)).ok) }
     @Test fun armRefused_unknownBattery() { refusedWith(good().copy(batteryPct = -1), "battery") }
     @Test fun armRefused_notFlying() { refusedWith(good().copy(flying = false), "not flying") }
-    @Test fun armRefused_tooLow() { refusedWith(good().copy(altM = 1.9), "altitude") }
+    @Test fun armRefused_tooLow() { refusedWith(good().copy(altM = 1.9), "below 2 m") }
     @Test fun armAllowed_exactly2m() { assertTrue(RealFlightGate().arm(good().copy(altM = 2.0)).ok) }
-    @Test fun armRefused_tooHigh() { refusedWith(good().copy(altM = 10.5), "altitude") }
-    @Test fun armRefused_nanAltitude() { refusedWith(good().copy(altM = Double.NaN), "altitude") }
+    @Test fun armAllowed_high_noCeiling() { assertTrue(RealFlightGate().arm(good().copy(altM = 45.0)).ok) }   // 0.13.18: DJI max height is the backstop
+    @Test fun armRefused_homeNotAPosition() { refusedWith(good().copy(homeLat = 0.0, homeLon = 0.0), "home") }
+    @Test fun armRefused_nanAltitude() { refusedWith(good().copy(altM = Double.NaN), "below 2 m") }
     @Test fun armRefused_simulatorRunning() { refusedWith(good().copy(simConfirmed = true), "simulator") }
     @Test fun armRefused_linkDown() { refusedWith(good().copy(linkUp = false), "link") }
     @Test fun armRefused_staleTelemetry() { refusedWith(good().copy(telemMs = T0 - 1500), "telemetry") }
@@ -105,24 +106,17 @@ class RealFlightGateTest {
     @Test fun disarm_satsBelow8() { disarmsOn(good().copy(sats = 7), "satellites") }
     @Test fun noDisarm_satsExactly8() { val g = armed(); assertNull(g.check(good().copy(sats = 8))); assertTrue(g.armed) }
     @Test fun disarm_altitudeBelow2() { disarmsOn(good().copy(altM = 1.99), "altitude") }
-    @Test fun disarm_altitudeAbove10() { disarmsOn(good().copy(altM = 10.01), "altitude") }
+    @Test fun noDisarm_highAltitude_noCeiling() { val g = armed(); assertNull(g.check(good().copy(altM = 60.0))); assertTrue(g.armed) }
     @Test fun disarm_altitudeNaN() { disarmsOn(good().copy(altM = Double.NaN), "altitude") }
-    @Test fun noDisarm_altitudeAtBandEdges() { val g = armed(); assertNull(g.check(good().copy(altM = 2.0))); assertNull(g.check(good().copy(altM = 10.0))); assertTrue(g.armed) }
+    @Test fun noDisarm_altitudeExactlyAtFloor() { val g = armed(); assertNull(g.check(good().copy(altM = 2.0))); assertTrue(g.armed) }
     @Test fun disarm_notFlying() { disarmsOn(good().copy(flying = false), "flying") }
     @Test fun disarm_simulatorStarted() { disarmsOn(good().copy(simConfirmed = true), "simulator") }
     @Test fun disarm_gpsPositionLost() { disarmsOn(good().copy(lat = 0.0, lon = 0.0), "GPS") }
-    @Test fun disarm_leftTheRadius() {
-        // ~0.00028 deg latitude = ~31 m north of the arm point
-        disarmsOn(good().copy(lat = LAT + 0.00028), "radius")
-    }
-    @Test fun noDisarm_insideTheRadius() {
-        val g = armed()   // ~0.00018 deg = ~20 m
-        assertNull(g.check(good().copy(lat = LAT + 0.00018))); assertTrue(g.armed)
-    }
-    @Test fun disarm_radiusIsMeasuredFromTheArmPointNotHome() {
-        val g = RealFlightGate(); assertTrue(g.arm(good().copy(lat = LAT + 0.01)).ok)   // arm far from "home"
-        assertNull(g.check(good().copy(lat = LAT + 0.01 + 0.0001)))                     // ~11 m from the arm point: fine
-        assertNotNull(g.check(good().copy(lat = LAT + 0.01 + 0.0004)))                  // ~44 m: out
+    @Test fun noFence_farFromHomeAndArmPointNeverDisarms() {
+        val g = armed()                                                         // 0.13.18-field: no horizontal fence at all
+        assertNull(g.check(good().copy(lat = LAT + 0.01)))                      // ~1.1 km away
+        assertNull(g.check(good().copy(lat = LAT + 0.05, lon = LON + 0.05)))    // ~7 km away
+        assertTrue(g.armed)
     }
     @Test fun disarm_armedButNeverTookControl_expires() {
         val g = armed()
@@ -146,7 +140,7 @@ class RealFlightGateTest {
         val g = armed(); g.disarm("STOP: remote stick moved"); assertFalse(g.armed); assertTrue(g.lastDisarmReason.contains("stick"))
     }
     @Test fun failClosed_onAnyException() {
-        // a null-like failure inside check(): force one with an input whose arithmetic throws -> NaN radius is caught, and a real throw via subclass-free path:
+        // a non-finite position must close the gate (fail closed), never pass as "fine"
         val g = armed()
         val why = g.check(good().copy(lat = Double.POSITIVE_INFINITY))
         assertNotNull(why); assertFalse(g.armed)
@@ -171,16 +165,22 @@ class RealFlightGateTest {
         var told: String? = null; assertFalse(g.allowsEnable(good().copy(batteryPct = 10)) { told = it }); assertNotNull(told)
     }
 
-    // ---------------------------------------------------------------- caps
-    @Test fun capClipsHorizontalTo1mps_keepingDirection() {
-        val g = RealFlightGate(); val c = g.cap(VelCmd(3f, 4f, 0f, 0f))
-        assertEquals(1.0f, c.horiz, 1e-4f); assertEquals(0.6f, c.fwd, 1e-4f); assertEquals(0.8f, c.right, 1e-4f)
+    // ---------------------------------------------------------------- caps (profile-based since 0.13.18-field)
+    @Test fun defaultProfileIsNormal() { assertEquals(FlightProfile.NORMAL, RealFlightGate().profile) }
+    @Test fun capNormal_3_1_30_keepingDirection() {
+        val g = RealFlightGate(); val c = g.cap(VelCmd(6f, 8f, 5f, 90f))
+        assertEquals(3.0f, c.horiz, 1e-4f); assertEquals(1.8f, c.fwd, 1e-4f); assertEquals(2.4f, c.right, 1e-4f)
+        assertEquals(1.0f, c.down, 0f); assertEquals(30f, c.yawRate, 0f)
+        assertEquals(-1.0f, g.cap(VelCmd(0f, 0f, -5f, -90f)).down, 0f); assertEquals(-30f, g.cap(VelCmd(0f, 0f, 0f, -90f)).yawRate, 0f)
     }
-    @Test fun capClipsVerticalTo0p5() {
-        val g = RealFlightGate(); assertEquals(0.5f, g.cap(VelCmd(0f, 0f, 2f, 0f)).down, 0f); assertEquals(-0.5f, g.cap(VelCmd(0f, 0f, -2f, 0f)).down, 0f)
+    @Test fun capCinematic_1_05_15() {
+        val g = RealFlightGate().apply { profile = FlightProfile.CINEMATIC }; val c = g.cap(VelCmd(3f, 4f, -3f, 90f))
+        assertEquals(1.0f, c.horiz, 1e-4f); assertEquals(-0.5f, c.down, 0f); assertEquals(15f, c.yawRate, 0f)
     }
-    @Test fun capClipsYawTo20() {
-        val g = RealFlightGate(); assertEquals(20f, g.cap(VelCmd(0f, 0f, 0f, 90f)).yawRate, 0f); assertEquals(-20f, g.cap(VelCmd(0f, 0f, 0f, -90f)).yawRate, 0f)
+    @Test fun capSport_8_2_60() {
+        val g = RealFlightGate().apply { profile = FlightProfile.SPORT }; val c = g.cap(VelCmd(30f, 40f, 9f, 200f))
+        assertEquals(8.0f, c.horiz, 1e-3f); assertEquals(2.0f, c.down, 0f); assertEquals(60f, c.yawRate, 0f)
+        assertEquals(VelCmd(5f, 0f, 1f, 40f), g.cap(VelCmd(5f, 0f, 1f, 40f)))   // inside the caps: untouched
     }
     @Test fun capNeverAddsMotion() {
         val g = RealFlightGate(); val c = g.cap(VelCmd(0.3f, -0.2f, 0.1f, 5f))
@@ -192,16 +192,13 @@ class RealFlightGateTest {
         assertEquals(VelCmd.ZERO, g.cap(VelCmd(0f, 0f, Float.POSITIVE_INFINITY, 0f)))
     }
 
-    // ---------------------------------------------------------------- plans
+    // ---------------------------------------------------------------- plans (0.13.18-field: only landing / empty / broken positions refuse)
     private fun wp(dNorthDeg: Double = 0.0, h: Float = 5f, landing: Boolean = false) = WpCheck(LAT + dNorthDeg, LON, h, landing)
     @Test fun planRefused_whenNotArmed() { assertTrue(RealFlightGate().planProblems(listOf(wp())).isNotEmpty()) }
-    @Test fun planOk_insideRadiusAndBand() { assertTrue(armed().planProblems(listOf(wp(0.00005), wp(0.00015, 8f))).isEmpty()) }
-    @Test fun planRefused_waypointTooFar() { assertTrue(armed().planProblems(listOf(wp(0.00022))).any { it.contains("max") }) }   // ~24 m > 22
-    @Test fun planRefused_tooLowOrTooHigh() {
-        val g = armed(); assertTrue(g.planProblems(listOf(wp(h = 2f))).isNotEmpty()); assertTrue(g.planProblems(listOf(wp(h = 12f))).isNotEmpty())
-        assertTrue(g.planProblems(listOf(wp(h = 3f), wp(h = 9f))).isEmpty())
-    }
-    @Test fun planRefused_landingWaypoint() { assertTrue(armed().planProblems(listOf(wp(), wp(landing = true))).any { it.contains("LANDING") }) }
+    @Test fun planOk_farAwayAndHigh_noDistanceOrHeightCheck() { assertTrue(armed().planProblems(listOf(wp(0.002, 30f), wp(0.01, 1f))).isEmpty()) }
+    @Test fun planRefused_landingWaypoint() { assertTrue(armed().planProblems(listOf(wp(), wp(landing = true))).any { it.contains("landing") }) }
+    @Test fun planRefused_empty() { assertTrue(RealFlightGate.routeProblems(emptyList()).isNotEmpty()) }
+    @Test fun planRefused_brokenPosition() { assertTrue(RealFlightGate.routeProblems(listOf(WpCheck(0.0, 0.0, 5f, false))).isNotEmpty()) }
 
     // ---------------------------------------------------------------- the invariants the field build promises
     @Test fun takeoffIsNotPartOfTheGate() {
@@ -211,8 +208,6 @@ class RealFlightGateTest {
     @Test fun constantsMatchTheDirective() {
         assertEquals(10, RealFlightGate.MIN_SATS_ARM); assertEquals(8, RealFlightGate.MIN_SATS_FLY)
         assertEquals(40, RealFlightGate.MIN_BATT_ARM); assertEquals(25, RealFlightGate.MIN_BATT_FLY)
-        assertEquals(2.0, RealFlightGate.ALT_MIN_M, 0.0); assertEquals(10.0, RealFlightGate.ALT_MAX_M, 0.0)
-        assertEquals(25.0, RealFlightGate.RADIUS_M, 0.0); assertEquals(1000L, RealFlightGate.LINK_LOSS_MS)
-        assertEquals(1.0f, RealFlightGate.MAX_HORIZ, 0f); assertEquals(0.5f, RealFlightGate.MAX_VERT, 0f); assertEquals(20f, RealFlightGate.MAX_YAW, 0f)
+        assertEquals(2.0, RealFlightGate.ALT_MIN_M, 0.0); assertEquals(1000L, RealFlightGate.LINK_LOSS_MS)
     }
 }

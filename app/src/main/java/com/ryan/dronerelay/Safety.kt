@@ -45,7 +45,9 @@ class SafetyResult(val cmd: VelCmd, val action: SafetyAction, val reasons: List<
  * It can only REDUCE or REFUSE motion, never add it (except asking for hover / return-to-home).
  * Pure Kotlin, no Android types, unit-tested on the JVM.
  */
-class SafetyLayer(val cfg: SafetyConfig = SafetyConfig()) {
+class SafetyLayer(cfg: SafetyConfig = SafetyConfig()) {
+    /** Swappable at runtime (0.13.18-field profile change mid-flight) without resetting the slew state. */
+    @Volatile var cfg: SafetyConfig = cfg
     private var prev = VelCmd.ZERO
     private var prevMs = 0L
 

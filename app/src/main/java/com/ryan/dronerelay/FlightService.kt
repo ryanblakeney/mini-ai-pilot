@@ -21,7 +21,7 @@ import android.os.PowerManager
  */
 class FlightService : Service() {
     companion object {
-        const val CH = "flight"; const val ID = 4711; const val ACTION_STOP = "com.ryan.dronerelay.STOP"
+        const val CH = "flight"; const val ID = 4711; const val INFO_ID = 4712; const val ACTION_STOP = "com.ryan.dronerelay.STOP"
         /** Set by MainActivity: is anything in progress that must keep running? */
         @Volatile var active: () -> Boolean = { false }
         /** Set by MainActivity: one-line status for the notification. */
@@ -33,6 +33,17 @@ class FlightService : Service() {
             if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i) else ctx.startService(i)
         }.onFailure { Diag.d("bg", "flight service start failed: $it") }
         fun end(ctx: Context) { runCatching { ctx.stopService(Intent(ctx, FlightService::class.java)) } }
+        /** 0.13.18-field: a one-off heads-up notification (route done, autopilot holding). Never throws. */
+        fun notifyInfo(ctx: Context, title: String, text: String) { runCatching {
+            val nm = ctx.getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+            if (Build.VERSION.SDK_INT >= 26 && nm.getNotificationChannel(CH) == null)
+                nm.createNotificationChannel(NotificationChannel(CH, "Flight in progress", NotificationManager.IMPORTANCE_HIGH))
+            val open = PendingIntent.getActivity(ctx, 2, Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+            val b = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(ctx, CH) else @Suppress("DEPRECATION") Notification.Builder(ctx)
+            nm.notify(INFO_ID, b.setSmallIcon(android.R.drawable.ic_dialog_alert).setContentTitle(title).setContentText(text)
+                .setAutoCancel(true).setContentIntent(open).build())
+        }.onFailure { Diag.d("bg", "info notification failed: $it") } }
     }
 
     private val h = Handler(Looper.getMainLooper())

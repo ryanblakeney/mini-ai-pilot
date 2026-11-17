@@ -39,11 +39,25 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
     var recorder: Recorder? = null
     /** NS-N0 field build: the REAL-flight gate (null in sim/unit tests). STOP always closes it; route end closes it; no app landing / RTH while it is armed. */
     @Volatile var realGate: RealFlightGate? = null
+    /** 0.13.18-field: fired (pilot thread) when a REAL route finished and control was released -> MainActivity posts a notification. */
+    @Volatile var onRealRouteDone: (() -> Unit)? = null
+    /** 0.13.18-field real autopilot speed profile (null = legacy sim/bench caps from [fenceM] SafetyConfig). */
+    @Volatile var profile: FlightProfile? = null; private set
+
+    /** Real autopilot: apply a speed profile NOW (SafetyLayer config swapped without a jolt, route speeds, real caps). No horizontal fence. */
+    fun applyProfile(p: FlightProfile) {
+        profile = p
+        safety.cfg = p.safetyConfig(maxRadiusM = NO_FENCE_M)
+        route?.profile = p
+        realGate?.profile = p
+        onLog("autopilot profile -> ${p.label}")
+    }
+    companion object { const val NO_FENCE_M = 1.0e9f }
 
     val engaged get() = mode != Mode.MANUAL
 
     /** Runtime geofence change (7b uses this): rebuilds the safety layer with a new max radius. */
-    fun setFenceM(m: Float) { val v = m.coerceIn(5f, 200f); fenceM = v; safety = SafetyLayer(SafetyConfig(maxRadiusM = v)) }
+    fun setFenceM(m: Float) { val v = m.coerceIn(5f, 200f); fenceM = v; safety = SafetyLayer(profile?.safetyConfig(NO_FENCE_M) ?: SafetyConfig(maxRadiusM = v)) }   // real autopilot: profile caps, no fence
 
     /** A tap-pick counts as a lock: the class auto-pick must never overwrite it. */
     fun noteTargetPicked() { everLocked = true; follow.resetIdentity() }
@@ -78,7 +92,7 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
             val bad = rg.planProblems(plan.waypoints.map { WpCheck(it.lat, it.lon, it.heightM, it.type == WaypointType.LANDING) })
             if (bad.isNotEmpty()) { onLog("REAL FLIGHT: route refused - " + bad.joinToString("; ")); return onDone(false, "real flight: " + bad.first()) }
         }
-        route = RouteBehavior.forPlan(plan, homeLat, homeLon, onLog)
+        route = RouteBehavior.forPlan(plan, homeLat, homeLon, onLog).also { it.profile = profile }
         setMode(Mode.ROUTE)
         routeIndex = 0
         onDone(true, "route active")
@@ -118,6 +132,7 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
         try { l?.sendVel(VelCmd.ZERO) } catch (_: Throwable) {}
         try { l?.disableControl() } catch (_: Throwable) {}
         safety.reset(); lastCmd = VelCmd.ZERO
+        if (profile != null) { profile = null; safety = SafetyLayer(SafetyConfig(maxRadiusM = fenceM)) }   // back to the sim/bench caps + fence
         if (was != Mode.MANUAL || wasReal) onLog("STOP: $reason -> remote sticks have the aircraft" + if (wasReal) " (REAL FLIGHT disarmed)" else "")
         recorder?.event("stop", reason); post()
     }
@@ -186,6 +201,7 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
                 if (realGate?.armed == true) {
                     // REAL aircraft: never land from the app. Release the stick (the aircraft hovers on its own GPS hold); Ryan lands by remote.
                     onLog("route complete -> REAL FLIGHT released: aircraft hovers, fly it down by remote"); stop("route complete (real flight)")
+                    try { onRealRouteDone?.invoke() } catch (_: Throwable) {}
                 } else if (r.finishedLand) {
                     onLog("route complete -> landing"); stop("route complete")
                     link?.land { ok, msg -> onLog(if (ok) "landing started" else "land FAILED: $msg") }

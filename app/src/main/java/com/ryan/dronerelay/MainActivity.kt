@@ -183,7 +183,7 @@ class MainActivity : AppCompatActivity() {
             devSim = { devSimDialog() },
             tacHud = { toggleTacHud() },
             recFrames = { toggleRecFrames() },
-            realFlight = { realFlightTap() }
+            autopilot = { autopilotTap() }
         ))
         h.setVideo(video)
         // Wire the shared fields onto HUD widgets so every existing handler keeps working unchanged.
@@ -353,6 +353,7 @@ class MainActivity : AppCompatActivity() {
 
     /** Top-strip flight numbers: H, D (haversine to home), H.S., V.S. (DJI convention: +up = -velD). */
     private fun updateFlyChrome(t: Telemetry) {
+        updateRealBanner()
         lastTeleWallMs = System.currentTimeMillis()
         val h = hud ?: return
         updateAnnunciator()
@@ -606,14 +607,17 @@ class MainActivity : AppCompatActivity() {
     private fun updateRealBanner() {
         val h = hud ?: return
         val g = dji?.realGate
+        val t = pilot.tele
+        h.autopilotBtn.visibility = if (Autopilot.buttonVisible(dji != null && link === dji, t?.flying == true, dji?.simGate?.simConfirmed == true)) View.VISIBLE else View.GONE
         if (g != null && g.armed) {
-            h.realBannerTv.text = "REAL FLIGHT ARMED - PROPS ON\n25 m circle  2-10 m up  1 m/s max  STOP / any stick = release"
-            h.realBannerTv.visibility = View.VISIBLE; h.panelRealBtn.text = "REAL FLIGHT: ARMED (tap to disarm)"
+            h.autopilotBtn.text = (if (pilot.mode == Mode.ROUTE) "ROUTE" else "HOVER") + " - " + (pilot.profile ?: apProfile).label
+            h.realBannerTv.text = "AUTOPILOT ON - ${(pilot.profile ?: apProfile).label.uppercase()}\nSTOP / volume key / any stick = give control back"
+            h.realBannerTv.visibility = View.VISIBLE
         } else {
-            h.panelRealBtn.text = "REAL FLIGHT: off (tap to arm)"
+            h.autopilotBtn.text = "AUTOPILOT"
             val why = g?.lastDisarmReason ?: ""
             if (why.isNotEmpty() && System.currentTimeMillis() - realDisarmShownMs < 20_000L) {
-                h.realBannerTv.text = "REAL FLIGHT DISARMED\n$why"; h.realBannerTv.visibility = View.VISIBLE
+                h.realBannerTv.text = "AUTOPILOT OFF - remote has the aircraft\n$why"; h.realBannerTv.visibility = View.VISIBLE
             } else h.realBannerTv.visibility = View.GONE
         }
     }
@@ -623,36 +627,85 @@ class MainActivity : AppCompatActivity() {
         realDisarmShownMs = System.currentTimeMillis()
         takeoffWaitToken++; pilot.stop("REAL FLIGHT disarmed: $why"); pcLink?.stopAll("REAL FLIGHT disarmed")
         recorder.event("real-flight", "disarmed: $why")
-        log("REAL FLIGHT DISARMED: $why -> remote sticks have the aircraft")
+        log("AUTOPILOT OFF: $why -> remote sticks have the aircraft")
         hud?.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
         updateRealBanner()
     }
 
-    /** Settings button. Armed -> disarm (STOP). Disarmed -> list what blocks arming, or ask the second confirmation. */
-    private fun realFlightTap() {
-        val d = dji ?: return log("connect the Aircraft link first (real flight needs the real aircraft)")
-        if (d.realGate.armed) { realDisarmShownMs = System.currentTimeMillis(); pilot.stop("REAL FLIGHT disarmed by you"); d.realGate.disarm("disarmed by you"); recorder.event("real-flight", "disarmed by you"); updateRealBanner(); return }
-        val blockers = d.realGate.blockers(d.realInputs())
-        if (blockers.isNotEmpty()) {
-            AlertDialog.Builder(this).setTitle("Cannot arm REAL FLIGHT").setMessage(blockers.joinToString("\n") { "- $it" }).setPositiveButton("OK", null).show()
-            return
+    private fun blockedDialog(title: String, lines: List<String>) {
+        log("$title: " + lines.joinToString("; "))
+        AlertDialog.Builder(this).setTitle(title).setMessage(lines.joinToString("\n\n")).setPositiveButton("OK", null).show()
+    }
+
+    /** 0.13.18-field autopilot speed profile, remembered (default Normal). */
+    private var apProfile: FlightProfile
+        get() = FlightProfile.fromName(prefs.getString("apProfile", null))
+        set(v) { prefs.edit().putString("apProfile", v.name).apply() }
+
+    /** 0.13.18-field: the ONE big AUTOPILOT button -> chooser: profile toggles (one tap) + [Hover here] [Fly a saved route] [Cancel]. */
+    private fun autopilotTap() {
+        val d = dji ?: return blockedDialog("Autopilot can't start", listOf("Connect the aircraft first"))
+        val dp = resources.displayMetrics.density
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding((20 * dp).toInt(), (8 * dp).toInt(), (20 * dp).toInt(), 0) }
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val toggles = FlightProfile.values().map { p -> Button(this).apply { text = p.label; isAllCaps = false } }
+        fun paint() { val cur = apProfile; toggles.forEachIndexed { k, b -> val on = FlightProfile.values()[k] == cur
+            b.setBackgroundColor(if (on) android.graphics.Color.rgb(0, 120, 215) else android.graphics.Color.rgb(70, 70, 70)); b.setTextColor(android.graphics.Color.WHITE) } }
+        toggles.forEachIndexed { k, b ->
+            b.setOnClickListener { val p = FlightProfile.values()[k]; apProfile = p; paint()
+                if (d.realGate.armed) { pilot.applyProfile(p); recorder.event("real-flight", "profile ${p.name}"); refreshButtons() } }
+            row.addView(b, LinearLayout.LayoutParams(0, (52 * dp).toInt(), 1f).apply { setMargins((3 * dp).toInt(), 0, (3 * dp).toInt(), 0) })
         }
-        AlertDialog.Builder(this).setTitle("ARM REAL FLIGHT?")
-            .setMessage("PROPS ARE ON. After you press Engage the app flies the aircraft (Hold or a waypoint route only) inside a 25 m circle around here, 2-10 m up, at most 1 m/s.\n\n" +
-                "You must be holding the remote with a thumb ready: any stick movement, STOP, low battery, weak GPS, link loss or leaving the circle releases it at once. The app never takes off or lands: you take off and land by remote.\n\nRecording with frames starts now.")
-            .setPositiveButton("ARM - I'm at the sticks") { _, _ ->
-                val r = d.realGate.arm(d.realInputs())
-                if (!r.ok) { log("REAL FLIGHT not armed: " + r.blockers.joinToString("; ")); updateRealBanner(); return@setPositiveButton }
-                val restart = recorder.recording && !recorder.framesWanted
-                prefs.edit().putBoolean("recframes", true).apply(); recorder.framesWanted = true
-                if (restart) { recorder.stop(); autoRecState.manualStopped() }
-                if (!recorder.recording) { recorder.start(); autoRecState.manualStarted() }
-                recorder.event("real-flight", "armed")
-                log("REAL FLIGHT ARMED (props on). Press Engage, then Route / Hold. Rec frames forced ON.")
-                realHandler.removeCallbacks(realTick); realHandler.postDelayed(realTick, 500)
-                refreshButtons()
-            }
+        paint(); box.addView(row)
+        var dlg: AlertDialog? = null
+        fun big(label: String, onTap: () -> Unit) = Button(this).apply { text = label; isAllCaps = false; textSize = 17f
+            setOnClickListener { dlg?.dismiss(); onTap() } }
+        box.addView(big(Autopilot.HOVER_LABEL) { autopilotStart(d, Autopilot.Choice.HOVER, null) }, LinearLayout.LayoutParams(-1, (60 * dp).toInt()).apply { topMargin = (10 * dp).toInt() })
+        box.addView(big(Autopilot.ROUTES_LABEL) { pickSavedRoute(d) }, LinearLayout.LayoutParams(-1, (60 * dp).toInt()))
+        box.addView(big(Autopilot.CANCEL_LABEL) { }, LinearLayout.LayoutParams(-1, (52 * dp).toInt()))
+        dlg = AlertDialog.Builder(this).setTitle(if (d.realGate.armed) "Autopilot is ON" else "Autopilot").setView(box).show()
+    }
+
+    /** Loaded map plan first (if it has waypoints), then every saved plan; one tap starts it. */
+    private fun pickSavedRoute(d: DjiLink) {
+        val store = PlanStore(java.io.File(filesDir, "plans"))
+        val saved = runCatching { store.names() }.getOrDefault(emptyList()).mapNotNull { n -> runCatching { store.load(n) }.getOrNull() }
+        val rows = Autopilot.routeRows(navPlan, saved)
+        if (rows.isEmpty()) return blockedDialog("No saved routes", listOf(Autopilot.NO_ROUTES))
+        AlertDialog.Builder(this).setTitle("Fly a saved route (${apProfile.label})")
+            .setItems(rows.map { it.label }.toTypedArray()) { _, which -> rows.getOrNull(which)?.let { autopilotStart(d, Autopilot.Choice.ROUTE, it.plan) } }
             .setNegativeButton("Cancel", null).show()
+    }
+
+    private fun autopilotStart(d: DjiLink, c: Autopilot.Choice, chosen: RoutePlan?) {
+        val plan = chosen?.let { Autopilot.realPlan(it) }
+        val why = Autopilot.startBlockers(c, d.realGate, d.realInputs(), plan, pcLink?.engaged == true)
+        if (why.isNotEmpty()) return blockedDialog(if (c == Autopilot.Choice.ROUTE) "Can't fly this route" else "Can't hover here", why)
+        if (!d.realGate.armed) {
+            val r = d.realGate.arm(d.realInputs())
+            if (!r.ok) return blockedDialog("Autopilot can't start", r.blockers)
+            val restart = recorder.recording && !recorder.framesWanted
+            prefs.edit().putBoolean("recframes", true).apply(); recorder.framesWanted = true
+            if (restart) { recorder.stop(); autoRecState.manualStopped() }
+            if (!recorder.recording) { recorder.start(); autoRecState.manualStarted() }
+            recorder.event("real-flight", "armed (autopilot ${c.name}, ${apProfile.name})")
+            realHandler.removeCallbacks(realTick); realHandler.postDelayed(realTick, 500)
+        }
+        pilot.applyProfile(apProfile)      // profile caps + no horizontal fence for this flight (DJI's limits are the backstop)
+        val go = {
+            if (c == Autopilot.Choice.ROUTE && plan != null) {
+                navPlan = plan; mapPage?.setPlan(plan)          // the map shows what is being flown
+                pilot.startRoute(plan) { ok, msg -> runOnUiThread {
+                    if (ok) log("AUTOPILOT: flying route '${plan.name}' (${apProfile.label})") else blockedDialog("Can't fly this route", listOf(msg))
+                    updateMapRouteUi(); refreshButtons() } }
+            } else { pilot.setMode(Mode.HOLD); log("AUTOPILOT: hovering here") }
+            refreshButtons()
+        }
+        if (pilot.engaged) { go(); return }
+        pilot.engage { ok, m -> runOnUiThread {
+            if (ok) { pilot.applyProfile(apProfile); go() }   // engage() resets the safety slew; re-apply so the profile config is live
+            else { d.realGate.disarm("could not take control: $m"); realDisarmShownMs = System.currentTimeMillis(); blockedDialog("Autopilot can't take control", listOf(m)); refreshButtons() }
+        } }
     }
 
     private fun start(sim: Boolean) {
@@ -678,6 +731,7 @@ class MainActivity : AppCompatActivity() {
             DjiLink(applicationContext).also { d ->
                 dji = d
                 pilot.realGate = d.realGate                       // NS-N0 field build: DISARMED at every start
+                pilot.onRealRouteDone = { runOnUiThread { FlightService.notifyInfo(this, "Route done - hovering, take the sticks", "Autopilot released the aircraft at the end of the route."); refreshButtons() } }
                 d.onRealDisarm = { why -> runOnUiThread { onRealDisarmed(why) } }
                 d.onSimEvent = { kind, latMs, detail ->
                     recorder.simEvent(kind, latMs, detail)
@@ -832,11 +886,15 @@ class MainActivity : AppCompatActivity() {
      *  FlightService keeps the process alive and puts STOP in the notification (volume keys do not work off-screen). */
     override fun onPause() {
         super.onPause(); autoRecState.pause(); mapPage?.pauseMap()
-        if (dji?.realGate?.armed == true) { log("left the app while REAL FLIGHT was armed -> released"); pilot.stop("app left the screen (real flight)") }
         if (pilot.engaged || awaitingTakeoff) {
             if (pilot.engaged && pilot.mode != Mode.ROUTE && pilot.mode != Mode.HOLD) { log("left the app: ${pilot.mode} needs the screen -> HOLD (hover)"); pilot.setMode(Mode.HOLD) }
             Diag.d("bg", "app left the screen while flying (${pilot.mode}) - continuing in background")
-            FlightService.start(this)
+            val svc = FlightService.start(this).isSuccess
+            if (dji?.realGate?.armed == true) when (Autopilot.onLeaveScreen(svc)) {
+                // the pilot thread + FlightService (wake lock) keep flying: real autopilot continues, the gate checks keep running at 20 Hz
+                Autopilot.LeaveAction.CONTINUE -> log("AUTOPILOT continues in the background (notification STOP available)")
+                Autopilot.LeaveAction.HOLD_KEEP_CONTROL -> { pilot.setMode(Mode.HOLD); FlightService.notifyInfo(this, "Autopilot holding - app in background", "Open Drone Relay or move a stick to take over.") }
+            }
         }
         pcLink?.stopAll("app left the screen")
     }
