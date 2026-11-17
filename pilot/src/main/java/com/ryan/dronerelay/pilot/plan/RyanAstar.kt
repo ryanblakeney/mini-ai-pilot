@@ -16,8 +16,8 @@ import kotlin.math.sqrt
  * (down is held fixed; the goal-down only shapes the final point).
  *
  * Classification (precomputed per coarse cell, memoised for the whole search by stamp):
- *  - BLOCKED: some fine-cell centre within Euclidean PlanConfig.pathMargin of the coarse
- *    centre queries OCCUPIED in the fine grid (inflate-by-radius+margin, checked at down);
+ *  - BLOCKED: some fine-cell centre within Euclidean routeMargin of the coarse centre
+ *    queries OCCUPIED in the fine grid (inflate-by-radius+margin, checked at down);
  *  - FREE: all four fine cells of this coarse cell's 2x2 block query FREE;
  *  - UNKNOWN otherwise — fog: passable, but entering costs PlanConfig.unknownCostFactor x.
  *
@@ -28,6 +28,17 @@ import kotlin.math.sqrt
  * UNKNOWN beyond the painted walls — the pad is what makes step 2 reachable); span clamped
  * to 220 m. Start and goal coarse cells are forced passable whatever the inflation says
  * (the deadEnd stub start cell is inflated-blocked and MUST expand).
+ *
+ * ROUTE INFLATION (FIX 1, t_bd5a3add smoke15 deadlock at --plan-contact-m 0.9): the blocked
+ * radius is routeMargin = max(cfg.pathMargin, cfg.crashContactM). The commit gate on the
+ * primitive side (PilotPlanner's CrashEnvelope at cfg.crashContactM) demands at least
+ * crashContactM from OCC space; a route inflated by pathMargin ONLY threaded lanes whose
+ * forward primitives the gate could never commit (0/108 committable at margins 0.9-1.1,
+ * permanent stuck: A* threaded, the envelope vetoed, every cycle). Deriving the effective
+ * inflation HERE (where cfg is read) keeps every route-planning margin in one place: with the
+ * frozen default crashContactM = 0 routeMargin == pathMargin, so all contract behaviour and
+ * the five RyanAstarStep* tests are byte-identical; the eval config's non-zero crashContactM
+ * automatically inflates the search to the distance the gate will actually accept.
  *
  * RyanAstar is reused across replans: all search state is per-instance primitive scratch
  * arrays sized to the largest box seen, revalidated by a generation stamp instead of being
@@ -47,21 +58,27 @@ class RyanAstar(private val cfg: PlanConfig = PlanConfig()) : RoutePlanner {
     private val free = 1.toByte()
     private val unknown = 2.toByte()
 
-    // Fine-cell-centre query offsets (di,dj in -1..2 -> (d-0.5)*cell from the coarse
-    // centre) whose Euclidean distance to the coarse centre is <= pathMargin; the four
-    // corners fall outside the margin at the locked defaults (1.5*cell*sqrt2 > 0.5).
-    // "own" marks the +/-cell/2 offsets = this coarse cell's own 2x2 fine block.
+    // Fine-cell-centre query offsets (di,dj spanning the whole routeMargin radius) whose
+    // Euclidean distance to the coarse centre is <= routeMargin; at the locked defaults
+    // (margin 0.5, cell 0.25) the span is di,dj in -1..2 and the four corners fall outside
+    // the margin (1.5*cell*sqrt2 > 0.5). "own" marks the +/-cell/2 offsets = this coarse
+    // cell's own 2x2 fine block. The span scales with the margin so a crashContactM-sized
+    // inflation (FIX 1) actually queries out to the radius it claims (the old hard-coded
+    // -1..2 saw only 0.53 m — silently under-inflating any margin above that).
     private val qN: FloatArray
     private val qE: FloatArray
     private val qOwn: BooleanArray
 
     init {
         val f = cfg.cell
-        val m2 = cfg.pathMargin * cfg.pathMargin
+        val margin = max(cfg.pathMargin, cfg.crashContactM)
+        val m2 = margin * margin
+        val lo = kotlin.math.ceil(0.5f - margin / f).toInt()
+        val hi = kotlin.math.floor(margin / f + 0.5f).toInt()
         val ns = ArrayList<Float>()
         val es = ArrayList<Float>()
         val own = ArrayList<Boolean>()
-        for (di in -1..2) for (dj in -1..2) {
+        for (di in lo..hi) for (dj in lo..hi) {
             val dn = (di - 0.5f) * f
             val de = (dj - 0.5f) * f
             if (dn * dn + de * de <= m2 + 1e-6f) {
