@@ -16,6 +16,15 @@ application {
     mainClass = 'com.ryan.dronerelay.pilot.runner.MainKt'
 }
 
+// PLAN-3D closed-loop eval: gradle :pilot-runner:plan3dEval -Pplan3dArgs="--seeds 5000 --out-dir /tmp/x"
+tasks.register('plan3dEval', JavaExec) {
+    group = 'application'
+    description = 'PLAN-3D closed-loop eval (bridge -> grid -> pilot -> sim)'
+    mainClass = 'com.ryan.dronerelay.pilot.runner.Plan3dEvalKt'
+    classpath = sourceSets.main.runtimeClasspath
+    args = (project.findProperty('plan3dArgs') ?: '').toString().split(/\s+/).findAll { it }
+}
+
 // ship the runner at the repo-root build/ so tools/run_headless_step0.sh has one stable path
 tasks.named('installDist') {
     destinationDir = new File(rootProject.buildDir, 'install/pilot-runner')

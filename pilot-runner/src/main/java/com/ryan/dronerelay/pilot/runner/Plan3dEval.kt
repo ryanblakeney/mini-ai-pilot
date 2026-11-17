@@ -1,0 +1,424 @@
+package com.ryan.dronerelay.pilot.runner
+
+import com.ryan.dronerelay.pilot.core.VelCmd
+import com.ryan.dronerelay.pilot.log.FpvlogWriter
+import com.ryan.dronerelay.pilot.map.GridPose
+import com.ryan.dronerelay.pilot.plan.Behavior
+import com.ryan.dronerelay.pilot.plan.PilotPlanner
+import com.ryan.dronerelay.pilot.plan.PlanConfig
+import com.ryan.dronerelay.pilot.plan.RyanAstar
+import com.ryan.dronerelay.pilot.plan.RyanSafeCheck
+import com.ryan.dronerelay.pilot.plan.RoutePoint
+import com.ryan.dronerelay.pilot.plan3d.Box
+import com.ryan.dronerelay.pilot.plan3d.EvalVerdict
+import com.ryan.dronerelay.pilot.plan3d.PoseTrue
+import com.ryan.dronerelay.pilot.plan3d.VerdictConfig
+import com.ryan.dronerelay.pilot.plan3d.VerdictMonitor
+import com.ryan.dronerelay.pilot.plan3d.boxesFromJsonArray
+import com.ryan.dronerelay.pilot.plan3d.horizDist
+import com.ryan.dronerelay.pilot.plan3d.minBoxClearance
+import com.ryan.dronerelay.pilot.plan3d.parseDepthJson
+import com.ryan.dronerelay.pilot.plan3d.parsePoseTrue
+import com.ryan.dronerelay.pilot.predict.LatencyPredictor
+import com.ryan.dronerelay.pilot.ports.RobotState
+import com.ryan.dronerelay.pilot.safety.SafetyAction
+import com.ryan.dronerelay.pilot.safety.SafetyConfig
+import com.ryan.dronerelay.pilot.safety.SafetyInput
+import com.ryan.dronerelay.pilot.safety.SafetyLayer
+import com.ryan.dronerelay.pilot.sim.SimCodec
+import com.ryan.dronerelay.pilot.map.RollingGrid
+import com.ryan.dronerelay.pilot.map.GridConfig
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedOutputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.io.File
+import java.net.Socket
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.cos
+import kotlin.math.sin
+import kotlin.system.exitProcess
+
+/**
+ * PLAN-3D CLOSED-LOOP EVAL (PLAN3D_EVAL_DECISIONS.md): perfect-eyes closed loop
+ * depth -> MAP-1 RollingGrid -> Ryan A-Star/Safe pilot -> sim, one seed at a time over one
+ * socket. Verdicts per seed: arrived / crashed / stuck / lost (see VerdictMonitor).
+ *
+ * Usage: Plan3dEval [--seeds 5000-5031,6000-6002] [--sim-host h[:p]] [--scenes <json>]
+ *                   [--out-dir plan3d_eval] [--max-s 180] [--dry]
+ * Exit 0 even on seed failures (it is an eval); non-zero only for connect/infra failures.
+ */
+
+/** One eval scene (from plan3d_scenes.json). obstacles here are the fallback; the scene_load
+ *  bridge reply carries the authoritative spawned boxes. */
+data class SceneDef(val seed: Int, val dGoalM: Float, val obstacles: List<Box>)
+
+/** `--seeds 5000-5031,6000` parser (pure, unit-tested). Empty/blank -> default 32-route set. */
+fun parseSeedSpec(spec: String): List<Int> {
+    val out = LinkedHashSet<Int>()
+    for (tok in spec.split(',').map { it.trim() }.filter { it.isNotEmpty() }) {
+        val dash = tok.indexOf('-')
+        if (dash > 0) {
+            val a = tok.substring(0, dash).toIntOrNull()
+            val b = tok.substring(dash + 1).toIntOrNull()
+            require(a != null && b != null && a <= b) { "bad seed range '$tok'" }
+            for (s in a..b) out.add(s)
+        } else out.add(tok.toIntOrNull() ?: throw IllegalArgumentException("bad seed '$tok'"))
+    }
+    return out.toList()
+}
+
+fun loadScenes(path: String): Map<Int, SceneDef> {
+    val root = JSONObject(File(path).readText())
+    val map = LinkedHashMap<Int, SceneDef>()
+    val seeds = root.getJSONArray("seeds")
+    for (i in 0 until seeds.length()) {
+        val s = seeds.getJSONObject(i)
+        map[s.getInt("seed")] = SceneDef(
+            s.getInt("seed"), s.getDouble("d_goal_m").toFloat(), boxesFromJsonArray(s.getJSONArray("obstacles")),
+        )
+    }
+    return map
+}
+
+private const val CAM_OFF_M = 0.30f          // depth viewpoint ahead of pose (SIM-1 calibration)
+private const val CRASH_MARGIN_M = 0.65f     // twin DRONE_CONTACT_M
+private const val CRUISE_ALT_M = 4.7f        // locked cruise altitude AGL
+private const val SEND_INTERVAL_MS = 95L     // >= 10 Hz V cadence (Main.kt discipline)
+
+private class ResultsFile(val path: File) {
+    val rows = JSONArray()
+    fun add(row: JSONObject) { rows.put(row); path.writeText(rows.toString(1) + "\n") }
+}
+
+fun main(args: Array<String>) {
+    val parsed = try { SimpleArgs.parse(args) } catch (e: IllegalArgumentException) {
+        System.err.println("[plan3d] ${e.message}"); exitProcess(64)
+    }
+    val sim = try { SimpleArgs.resolveSimEndpoint(parsed) } catch (e: IllegalArgumentException) {
+        System.err.println("[plan3d] ${e.message}"); exitProcess(64)
+    }
+    val scenesPath = SimpleArgs.str(parsed, "scenes", "/home/ryan/projects/mini-ai-pilot/pilot/nav1r/plan3d_scenes.json")
+    val outDir = File(SimpleArgs.str(parsed, "out-dir", "plan3d_eval")).apply { mkdirs() }
+    val maxMs = (SimpleArgs.float(parsed, "max-s", 180f) * 1000L).toLong()
+    val dry = parsed["dry"] == "true"
+    val seeds = try {
+        if (parsed.containsKey("seeds")) parseSeedSpec(parsed["seeds"]!!) else (5000..5031).toList()
+    } catch (e: IllegalArgumentException) { System.err.println("[plan3d] --seeds: ${e.message}"); exitProcess(64) }
+    val scenes = try { loadScenes(scenesPath) } catch (e: Exception) {
+        System.err.println("[plan3d] cannot load scenes from $scenesPath: ${e.message}"); exitProcess(1)
+    }
+
+    // ---- connect (same choreography as Main.kt) ----
+    var sock: Socket? = null
+    for (i in 0 until 5) {
+        try { sock = Socket(sim.host, sim.port).apply { tcpNoDelay = true }; break } catch (e: Exception) {
+            println("[plan3d] connect ${i + 1}/5 failed: ${e.message}"); if (i < 4) Thread.sleep(2_000)
+        }
+    }
+    val s = sock ?: run { System.err.println("[plan3d] CONNECT_FAIL ${sim.host}:${sim.port}"); exitProcess(1) }
+    val out = DataOutputStream(BufferedOutputStream(s.getOutputStream()))
+    val inp = DataInputStream(s.getInputStream())
+    val sendLock = Any()
+    val send: (Char, String) -> Boolean = { type, json ->
+        synchronized(sendLock) {
+            try { out.write(SimCodec.frame(type, json.toByteArray())); out.flush(); true } catch (e: Exception) { false }
+        }
+    }
+    val sink = SimSink(send)
+
+    // ---- reader thread: LOCAL stamps everywhere (PILOT-CORE clock rule) ----
+    val latestDepth = AtomicReference<Pair<com.ryan.dronerelay.pilot.map.DepthFrame, Long>?>(null)
+    val latestPose = AtomicReference<PoseTrue?>(null)
+    val flyingSeen = AtomicBoolean(false)
+    val sReplies = ConcurrentLinkedQueue<JSONObject>()
+    val readerLost = AtomicBoolean(false)
+    Thread {
+        try {
+            while (true) {
+                val (type, payload) = SimCodec.readFrame(inp) ?: break
+                val now = System.currentTimeMillis()
+                try {
+                    when (type) {
+                        'D' -> latestDepth.set(Pair(parseDepthJson(String(payload), now), now))
+                        'P' -> latestPose.set(parsePoseTrue(String(payload), now))
+                        'S' -> sReplies.add(JSONObject(String(payload)))
+                        'T' -> if (JSONObject(String(payload)).optBoolean("flying", false)) flyingSeen.set(true)
+                        else -> Unit   // 'T' telemetry ignored for eval (P.true is richer)
+                    }
+                } catch (e: Exception) { System.err.println("[plan3d] bad ${type} frame: ${e.message}") }
+            }
+        } catch (_: Exception) { }
+        readerLost.set(true)
+    }.apply { isDaemon = true; name = "plan3d-read" }.start()
+
+    send('C', """{"cmd":"enable"}""")
+    println("[plan3d] connected ${sim.host}:${sim.port} seeds=${seeds.size} out=${outDir} dry=$dry")
+
+    // wait for a first P so infra problems surface once, not per seed
+    val tConn = System.currentTimeMillis()
+    while (latestPose.get() == null) {
+        if (readerLost.get() || System.currentTimeMillis() - tConn > 15_000) {
+            System.err.println("[plan3d] no P pose within 15 s — bridge not streaming"); exitProcess(1)
+        }
+        Thread.sleep(20)
+    }
+
+    val results = ResultsFile(File(outDir, "results.json"))
+    val allPlanMs = ArrayList<Long>()
+    val counts = LinkedHashMap<String, Int>()
+    for (v in EvalVerdict.entries) counts[v.name.lowercase()] = 0
+    var sceneFails = 0
+
+    for (seed in seeds) {
+        val scene = scenes[seed]
+        if (scene == null) { println("[seed $seed] SKIP no scene in $scenesPath"); continue }
+        val r = runSeed(seed, scene, send, sink, latestDepth, latestPose, sReplies, readerLost, outDir, maxMs, dry)
+        results.add(r)
+        val v = r.getString("verdict")
+        counts[v] = (counts[v] ?: 0) + 1
+        if (v == "scene_fail") sceneFails++
+        (r.optJSONArray("plan_ms_samples")?.let { arr -> (0 until arr.length()).map { arr.getLong(it) } } ?: emptyList())
+            .let { allPlanMs.addAll(it) }
+    }
+    send('C', """{"cmd":"disable"}""")
+
+    // ---- final table + SUMMARY ----
+    println("---- PLAN-3D RESULTS ----")
+    println("%-8s %-9s %-14s %6s %8s %8s %8s %10s".format("seed", "verdict", "reason", "t_s", "err_m", "plan_ms", "max_ms", "clr_m"))
+    for (i in 0 until results.rows.length()) {
+        val r = results.rows.getJSONObject(i)
+        println("%-8d %-9s %-14s %6s %8s %8s %8s %10s".format(
+            r.getInt("seed"), r.getString("verdict"), r.optString("reason", "-"),
+            fmt(r, "t_s"), fmt(r, "reached_err_m"), fmt(r, "planner_mean_ms"), fmt(r, "planner_max_ms"), fmt(r, "min_clearance_m")))
+    }
+    val mean = if (allPlanMs.isEmpty()) 0.0 else allPlanMs.sum().toDouble() / allPlanMs.size
+    val maxM = if (allPlanMs.isEmpty()) 0.0 else allPlanMs.max().toDouble()
+    println("SUMMARY arrive=${counts["arrived"]} crash=${counts["crashed"]} stuck=${counts["stuck"]} lost=${counts["lost"]}" +
+        (if (sceneFails > 0) " scene_fail=$sceneFails" else "") +
+        " plan_ms_mean=%.1f plan_ms_max=%.1f".format(mean, maxM))
+    println("(planner budget: 30 ms/cycle on the phone — mean %.1f ms, max %.1f ms)".format(mean, maxM))
+    exitProcess(0)
+}
+
+private fun fmt(r: JSONObject, key: String): String =
+    if (r.has(key) && !r.isNull(key)) "%.2f".format(r.getDouble(key)) else "-"
+
+private fun runSeed(
+    seed: Int, scene: SceneDef,
+    send: (Char, String) -> Boolean, sink: SimSink,
+    latestDepth: AtomicReference<Pair<com.ryan.dronerelay.pilot.map.DepthFrame, Long>?>,
+    latestPose: AtomicReference<PoseTrue?>,
+    sReplies: ConcurrentLinkedQueue<JSONObject>, readerLost: AtomicBoolean,
+    outDir: File, maxMs: Long, dry: Boolean,
+): JSONObject {
+    val row = JSONObject().put("seed", seed)
+    fun done(verdict: String, reason: String, extra: JSONObject.() -> Unit = {}): JSONObject {
+        row.put("verdict", verdict).put("reason", reason); extra(row); return row
+    }
+    println("[seed $seed] scene_load")
+    send('C', """{"cmd":"scene_load","seed":$seed}""")
+    var reply: JSONObject? = null
+    val tWait = System.currentTimeMillis()
+    while (reply == null) {
+        val it = sReplies.iterator()
+        while (it.hasNext()) {
+            val r = it.next()
+            if (r.optString("kind") == "scene_load") { it.remove(); reply = r; break }
+        }
+        if (reply == null) {
+            if (readerLost.get() || System.currentTimeMillis() - tWait > 30_000)
+                return done("scene_fail", if (readerLost.get()) "link_lost" else "scene_timeout")
+            Thread.sleep(20)
+        }
+    }
+    val rep = reply
+    if (rep.has("error") && !rep.isNull("error")) {
+        println("[seed $seed] SCENE_FAIL ${rep.getString("error")}")
+        return done("scene_fail", rep.getString("error"))
+    }
+    val boxes: List<Box> = rep.optJSONArray("obstacles")?.let { boxesFromJsonArray(it) } ?: scene.obstacles
+    println("[seed $seed] scene loaded obstacles=${boxes.size} d_goal=${scene.dGoalM}")
+    if (dry) return done("dry", "dry")
+
+    // ---- takeoff: wait flying && alt >= 2 (60 s cap) ----
+    sink.takeoff { _, m -> println("[seed $seed] takeoff $m") }
+    val tFly = System.currentTimeMillis()
+    while (true) {
+        val p = latestPose.get()
+        if (p != null && p.alt >= 2f) break
+        if (readerLost.get()) return done("lost", "link_lost")
+        if (System.currentTimeMillis() - tFly > 60_000) return done("lost", "takeoff_timeout")
+        Thread.sleep(50)
+    }
+    println("[seed $seed] airborne alt=%.1f".format(latestPose.get()!!.alt))
+
+    // ---- climb to 4.7 m AGL (VelCmd.down positive = DESCENDING, so climb is negative) ----
+    val tClimb = System.currentTimeMillis()
+    var lastSend = 0L
+    while (true) {
+        val p = latestPose.get() ?: break
+        if (p.alt >= CRUISE_ALT_M - 0.15f) break
+        val now = System.currentTimeMillis()
+        if (now - lastSend >= SEND_INTERVAL_MS) { sink.sendVel(VelCmd(0f, 0f, -0.4f, 0f)); lastSend = now }
+        if (readerLost.get()) return done("lost", "link_lost")
+        if (now - tClimb > 60_000) return done("lost", "climb_timeout")
+        Thread.sleep(40)
+    }
+
+    // ---- settle: |v| <= 0.15 for 1.5 s -> P0 ----
+    val tSettle = System.currentTimeMillis()
+    var calmSince = -1L
+    while (true) {
+        val p = latestPose.get() ?: break
+        val now = System.currentTimeMillis()
+        if (VerdictMonitor.speed(p.velN, p.velE, p.velD) <= 0.15f) {
+            if (calmSince < 0) calmSince = now else if (now - calmSince >= 1_500) break
+        } else calmSince = -1L
+        if (readerLost.get()) return done("lost", "link_lost")
+        if (now - tSettle > 60_000) return done("lost", "settle_timeout")
+        Thread.sleep(50)
+    }
+    val p0 = latestPose.get() ?: return done("lost", "link_lost")
+    val goalN = p0.north + scene.dGoalM; val goalE = p0.east; val goalD = -CRUISE_ALT_M
+    println("[seed $seed] settled P0=(%.2f,%.2f,%.2f) goal=(%.2f,%.2f,%.2f)".format(p0.north, p0.east, p0.alt, goalN, goalE, CRUISE_ALT_M))
+
+    // ---- closed loop ----
+    val flightStart = System.currentTimeMillis()
+    val writer = FpvlogWriter(File(outDir, "seed$seed.fpvlog.jsonl").path, "plan3d seed $seed", flightStart / 1000.0)
+    val grid = RollingGrid(GridConfig())
+    val predictor = LatencyPredictor(0.3f)
+    val planner = PilotPlanner(grid, PlanConfig(), RyanAstar(), RyanSafeCheck()) { System.currentTimeMillis() }
+    val safety = SafetyLayer(SafetyConfig())
+    val monitor = VerdictMonitor(VerdictConfig(timeoutMs = maxMs)).apply { start(flightStart, p0.north, p0.east, goalN, goalE) }
+
+    var lastPoseRef: PoseTrue? = null
+    var lastDepthRef: Pair<com.ryan.dronerelay.pilot.map.DepthFrame, Long>? = null
+    var lastSendMs = 0L
+    var lastPlanMs = -1_000L
+    var lastDepthRecvMs = flightStart
+    var lastCmd = VelCmd.ZERO
+    var pred: RobotState? = null
+    var lastBehavior: Behavior? = null
+    var lastTag: String?
+    var planSamples = ArrayList<Long>()
+    var minClr = Float.MAX_VALUE
+    var reachedErr = Double.NaN
+    var verdict = "lost"; var reason = "link_lost"; var crashed = false
+
+    while (true) {
+        val now = System.currentTimeMillis()
+        val p = latestPose.get()
+        if (p != null && p !== lastPoseRef) {
+            lastPoseRef = p
+            val robot = RobotState(p.tMs, p.north, p.east, p.down, p.velN, p.velE, p.velD, p.yawDeg)
+            if (robot.valid) pred = predictor.predict(robot)
+        }
+        val depth = latestDepth.get()
+        if (depth != null && depth !== lastDepthRef && p != null && pred != null) {
+            lastDepthRef = depth
+            lastDepthRecvMs = now
+            val yawRad = Math.toRadians(p.yawDeg.toDouble())
+            grid.update(GridPose(now, p.north + CAM_OFF_M * cos(yawRad).toFloat(), p.east + CAM_OFF_M * sin(yawRad).toFloat(),
+                p.down, p.yawDeg, 0f), depth.first)
+            if (now - lastPlanMs >= 150) {     // >=5 Hz cap on planning
+                lastPlanMs = now
+                val t0 = System.nanoTime()
+                val outp = planner.planDetailed(pred, goalN, goalE, goalD, now)
+                planSamples.add((System.nanoTime() - t0) / 1_000_000)
+                lastBehavior = outp.behavior; lastTag = outp.tag
+                val res = safety.filter(outp.cmd, SafetyInput(now, now, p.tMs, p.alt, p.north, p.east, p.yawDeg, 100, null, true))
+                if (res.action != SafetyAction.NONE) println("[seed $seed] safety ${res.action}: ${res.reasons}")
+                lastCmd = res.cmd
+                if (outp.behavior == Behavior.ARRIVE && reachedErr.isNaN())
+                    reachedErr = horizDist(p.north, p.east, goalN, goalE).toDouble()
+                val yawRad2 = Math.toRadians(p.yawDeg.toDouble())
+                val q = doubleArrayOf(cos(yawRad2 / 2), 0.0, 0.0, sin(yawRad2 / 2))
+                try {
+                    writer.frame(
+                        (now - flightStart) / 1000.0,
+                        doubleArrayOf(p.north.toDouble(), p.east.toDouble(), p.down.toDouble()), q,
+                        doubleArrayOf(goalN.toDouble(), goalE.toDouble(), goalD.toDouble()),
+                        lastTag + " b=" + lastBehavior,
+                        outp.chosen?.let { fitPts(it) }, outp.backup?.let { fitPts(it) },
+                        outp.candidates.take(8).map { fitPts(it) },
+                    )
+                } catch (e: IllegalArgumentException) {
+                    try {   // fpvlog spec tripped (path caps) — degrade to a plain frame, never kill the eval
+                        writer.frame((now - flightStart) / 1000.0,
+                            doubleArrayOf(p.north.toDouble(), p.east.toDouble(), p.down.toDouble()), q, null,
+                            "log_degraded: ${e.message}")
+                    } catch (_: Exception) { }
+                }
+            }
+        }
+        if (p == null) { Thread.sleep(50); continue }
+        val clr0 = minBoxClearance(p.north, p.east, p.down, boxes, 0f)
+        if (clr0 < minClr) minClr = clr0
+        val hit = monitor.tick(now, lastBehavior, p.alt, p.north, p.east,
+            minBoxClearance(p.north, p.east, p.down, boxes, CRASH_MARGIN_M))
+        if (hit != null) {
+            verdict = when (hit.verdict) {
+                EvalVerdict.ARRIVED -> "arrived"; EvalVerdict.CRASHED -> "crashed"
+                EvalVerdict.STUCK -> "stuck"; EvalVerdict.LOST -> "lost"
+            }
+            reason = hit.reason; crashed = hit.verdict == EvalVerdict.CRASHED
+            if (verdict == "stuck" && reason == "timeout") reason = "timeout"
+            break
+        }
+        if (readerLost.get()) break
+        if (now - lastDepthRecvMs > 1_000) { /* >=1 s without D: keep re-sending the last command */ }
+        if (now - lastSendMs >= SEND_INTERVAL_MS) { sink.sendVel(lastCmd); lastSendMs = now }
+        Thread.sleep(40)
+    }
+    writer.close()
+
+    // ---- verdict wrap-up: zero (crash), land, wait down ----
+    if (crashed) repeat(3) { sink.sendVel(VelCmd.ZERO); Thread.sleep(20) }
+    sink.land { _, _ -> }
+    val tLand = System.currentTimeMillis()
+    while (true) {
+        val p = latestPose.get()
+        if ((p != null && p.alt <= 0.3f) || readerLost.get() || System.currentTimeMillis() - tLand > 60_000) break
+        Thread.sleep(100)
+    }
+    val fin = latestPose.get()
+    val tS = (System.currentTimeMillis() - flightStart) / 1000.0
+    println("[seed $seed] verdict=$verdict reason=$reason t=%.1fs".format(tS) +
+        (if (!reachedErr.isNaN()) " reached_err=%.2fm".format(reachedErr) else "") +
+        (if (minClr != Float.MAX_VALUE) " min_clr=%.2fm".format(minClr) else ""))
+
+    val mean = if (planSamples.isEmpty()) 0.0 else planSamples.sum().toDouble() / planSamples.size
+    val mx = if (planSamples.isEmpty()) 0.0 else planSamples.max().toDouble()
+    row.put("t_s", round2(tS))
+        .put("planner_mean_ms", round2(mean)).put("planner_max_ms", round2(mx))
+        .put("min_clearance_m", num(if (minClr == Float.MAX_VALUE) Double.NaN else minClr.toDouble()))
+        .put("reached_err_m", num(reachedErr))
+        .put("final_n", num(fin?.north?.toDouble() ?: Double.NaN))
+        .put("final_e", num(fin?.east?.toDouble() ?: Double.NaN))
+        .put("final_alt", num(fin?.alt?.toDouble() ?: Double.NaN))
+        .put("plan_ms_samples", JSONArray(planSamples))
+    return row
+}
+
+private fun round2(x: Double): Double = Math.round(x * 100) / 100.0
+
+/** JSONObject rejects non-finite doubles — non-finite numbers serialize as null. */
+private fun num(x: Double): Any = if (x.isFinite()) round2(x) else JSONObject.NULL
+
+/** Downsample planner polylines to <= 32 points (fpvlog cap) keeping the final point. */
+private fun fitPts(pts: List<RoutePoint>): List<DoubleArray> {
+    var step = 1
+    while ((pts.size + step - 1) / step > 32) step++
+    val out = ArrayList<DoubleArray>(33)
+    var i = 0
+    while (i < pts.size) { out.add(pt(pts[i])); i += step }
+    val last = pt(pts.last())
+    if (out.isNotEmpty() && out.last().toList() == last.toList()) out[out.size - 1] = last else out.add(last)
+    return out
+}
+
+private fun pt(p: RoutePoint) = doubleArrayOf(p.north.toDouble(), p.east.toDouble(), p.down.toDouble())
