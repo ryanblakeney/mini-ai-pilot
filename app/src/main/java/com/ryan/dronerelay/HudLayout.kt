@@ -37,6 +37,7 @@ class HudActions(
     val devSim: () -> Unit = {},   // S9b: props-off FC-simulator bench dialog (button in Settings + long-press Aircraft)
     val tacHud: () -> Unit = {},   // tactical HUD on/off (Settings > Display)
     val recFrames: () -> Unit = {},   // REC-1: record camera frames + synced pose (Settings > Display)
+    val realFlight: () -> Unit = {},  // NS-N0 field build: arm / disarm REAL FLIGHT (two-step: this button + a confirm dialog)
 )
 
 /** Line icons drawn in code (no drawable resources in this project). All drawn in a 24-unit box. */
@@ -240,6 +241,9 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
     val recDotTv: TextView
     val verTv: TextView
     val telemTv: TextView
+    /** NS-N0 field build: big red banner while REAL FLIGHT is armed (display only); also shows why it last disarmed. */
+    val realBannerTv: TextView
+    val panelRealBtn: Button
     // --- bottom dock ---
     val dock: LinearLayout
     val leftCol: LinearLayout            // flight group (kept under the old name for the tests)
@@ -359,6 +363,14 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
             background = GradientDrawable().apply { cornerRadius = dcpf(8); setColor(Color.rgb(176, 104, 0)) }
         }
         run { val lp = LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL); lp.topMargin = dp(76); addView(alertTv, lp) }
+        // ---------- REAL FLIGHT banner (display only, never clickable; hidden unless armed or a disarm reason is showing) ----------
+        realBannerTv = TextView(ctx).apply {
+            textSize = 15f; typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD); letterSpacing = 0.06f
+            setTextColor(Color.WHITE); gravity = Gravity.CENTER; isClickable = false; isFocusable = false
+            setPadding(dp(16), dp(6), dp(16), dp(6)); visibility = GONE
+            background = GradientDrawable().apply { cornerRadius = dcpf(10); setColor(Color.rgb(200, 0, 0)); setStroke(dp(2), Color.WHITE) }
+        }
+        run { val lp = LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL); lp.topMargin = dp(108); addView(realBannerTv, lp) }
 
         // ---------- bottom dock: every control lives here ----------
         mapBtn = tileBtn(HudIcon.MAP, "Map") { actions.map() }
@@ -423,6 +435,9 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
         col.addView(panelRow(flat("FC simulator (props-off bench)") { actions.devSim() }))
         simHost = EditText(ctx).apply { hint = "laptop IP (sim)"; textSize = 12f; setTextColor(Color.WHITE); setHintTextColor(Color.GRAY) }
         col.addView(simHost)
+        col.addView(header("REAL FLIGHT (field build, props ON)"))
+        panelRealBtn = flat("REAL FLIGHT: off (tap to arm)") { actions.realFlight() }
+        col.addView(panelRow(panelRealBtn))
         col.addView(header("Flight mode"))
         col.addView(panelRow(flat("ENGAGE") { actions.engage() }, flat("Hold") { actions.mode(Mode.HOLD) }, flat("Policy") { actions.mode(Mode.POLICY) }))
         col.addView(header("Follow distance"))

@@ -182,7 +182,8 @@ class MainActivity : AppCompatActivity() {
             legacyLayout = { prefs.edit().putString("layout", "legacy").apply(); recreate() },
             devSim = { devSimDialog() },
             tacHud = { toggleTacHud() },
-            recFrames = { toggleRecFrames() }
+            recFrames = { toggleRecFrames() },
+            realFlight = { realFlightTap() }
         ))
         h.setVideo(video)
         // Wire the shared fields onto HUD widgets so every existing handler keeps working unchanged.
@@ -474,13 +475,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startSimAt(d: DjiLink, lat: Double, lon: Double) {
+        if (d.realGate.armed) { log("REAL FLIGHT is armed: disarm it before starting the FC simulator"); return }
         prefs.edit().putString("simHomeLat", lat.toString()).putString("simHomeLon", lon.toString()).apply()
         log("starting FC sim (props OFF) - tap again to stop")
         d.startSim(lat, lon) { _, m -> runOnUiThread { log(m); refreshButtons() } }
     }
 
     /** The dev bench FC-sim flag appended to the status line whenever the SDK confirmed the simulator running. */
-    private fun simTag() = if (dji?.simGate?.simConfirmed == true) "  FC-SIM ON" else ""
+    private fun simTag() = (if (dji?.simGate?.simConfirmed == true) "  FC-SIM ON" else "") + (if (dji?.realGate?.armed == true) "  REAL FLIGHT ARMED" else "")
     private fun setStatus(s: String) { statusBase = s; if (::statusTv.isInitialized) statusTv.text = s + simTag() }
     private fun needEngaged(f: () -> Unit) { if (!pilot.engaged) log("Engage first") else f() }
     private fun confirmEngage() {
@@ -511,6 +513,7 @@ class MainActivity : AppCompatActivity() {
     }
     private fun toggleBoxes() { overlay.showBoxes = !overlay.showBoxes; prefs.edit().putBoolean("boxes", overlay.showBoxes).apply(); refreshButtons() }
     private fun toggleRecFrames() {
+        if (dji?.realGate?.armed == true && recorder.framesWanted) { log("REAL FLIGHT is armed: Rec frames stays ON (disarm first)"); return }
         val v = !prefs.getBoolean("recframes", false)
         prefs.edit().putBoolean("recframes", v).apply(); recorder.framesWanted = v; refreshButtons()
     }
@@ -588,6 +591,68 @@ class MainActivity : AppCompatActivity() {
         updateAnnunciator()
         if (::statusTv.isInitialized) statusTv.text = statusBase + simTag()   // keeps "FC-SIM ON" honest on every refresh
         hud?.let { it.recDotTv.visibility = if (recorder.recording) View.VISIBLE else View.INVISIBLE }
+        updateRealBanner()
+    }
+
+    // ---------------- NS-N0 field build: REAL FLIGHT arm / disarm ----------------
+    private val realHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private var realDisarmShownMs = 0L
+    private val realTick = object : Runnable { override fun run() {
+        val d = dji
+        if (d != null && d.realGate.armed) { d.realGuard(); updateRealBanner(); if (d.realGate.armed) realHandler.postDelayed(this, 500) }
+        else updateRealBanner()
+    } }
+
+    private fun updateRealBanner() {
+        val h = hud ?: return
+        val g = dji?.realGate
+        if (g != null && g.armed) {
+            h.realBannerTv.text = "REAL FLIGHT ARMED - PROPS ON\n25 m circle  2-10 m up  1 m/s max  STOP / any stick = release"
+            h.realBannerTv.visibility = View.VISIBLE; h.panelRealBtn.text = "REAL FLIGHT: ARMED (tap to disarm)"
+        } else {
+            h.panelRealBtn.text = "REAL FLIGHT: off (tap to arm)"
+            val why = g?.lastDisarmReason ?: ""
+            if (why.isNotEmpty() && System.currentTimeMillis() - realDisarmShownMs < 20_000L) {
+                h.realBannerTv.text = "REAL FLIGHT DISARMED\n$why"; h.realBannerTv.visibility = View.VISIBLE
+            } else h.realBannerTv.visibility = View.GONE
+        }
+    }
+
+    /** The gate closed on its own (UI thread): release the stick, say why, buzz. */
+    private fun onRealDisarmed(why: String) {
+        realDisarmShownMs = System.currentTimeMillis()
+        takeoffWaitToken++; pilot.stop("REAL FLIGHT disarmed: $why"); pcLink?.stopAll("REAL FLIGHT disarmed")
+        recorder.event("real-flight", "disarmed: $why")
+        log("REAL FLIGHT DISARMED: $why -> remote sticks have the aircraft")
+        hud?.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+        updateRealBanner()
+    }
+
+    /** Settings button. Armed -> disarm (STOP). Disarmed -> list what blocks arming, or ask the second confirmation. */
+    private fun realFlightTap() {
+        val d = dji ?: return log("connect the Aircraft link first (real flight needs the real aircraft)")
+        if (d.realGate.armed) { realDisarmShownMs = System.currentTimeMillis(); pilot.stop("REAL FLIGHT disarmed by you"); d.realGate.disarm("disarmed by you"); recorder.event("real-flight", "disarmed by you"); updateRealBanner(); return }
+        val blockers = d.realGate.blockers(d.realInputs())
+        if (blockers.isNotEmpty()) {
+            AlertDialog.Builder(this).setTitle("Cannot arm REAL FLIGHT").setMessage(blockers.joinToString("\n") { "- $it" }).setPositiveButton("OK", null).show()
+            return
+        }
+        AlertDialog.Builder(this).setTitle("ARM REAL FLIGHT?")
+            .setMessage("PROPS ARE ON. After you press Engage the app flies the aircraft (Hold or a waypoint route only) inside a 25 m circle around here, 2-10 m up, at most 1 m/s.\n\n" +
+                "You must be holding the remote with a thumb ready: any stick movement, STOP, low battery, weak GPS, link loss or leaving the circle releases it at once. The app never takes off or lands: you take off and land by remote.\n\nRecording with frames starts now.")
+            .setPositiveButton("ARM - I'm at the sticks") { _, _ ->
+                val r = d.realGate.arm(d.realInputs())
+                if (!r.ok) { log("REAL FLIGHT not armed: " + r.blockers.joinToString("; ")); updateRealBanner(); return@setPositiveButton }
+                val restart = recorder.recording && !recorder.framesWanted
+                prefs.edit().putBoolean("recframes", true).apply(); recorder.framesWanted = true
+                if (restart) { recorder.stop(); autoRecState.manualStopped() }
+                if (!recorder.recording) { recorder.start(); autoRecState.manualStarted() }
+                recorder.event("real-flight", "armed")
+                log("REAL FLIGHT ARMED (props on). Press Engage, then Route / Hold. Rec frames forced ON.")
+                realHandler.removeCallbacks(realTick); realHandler.postDelayed(realTick, 500)
+                refreshButtons()
+            }
+            .setNegativeButton("Cancel", null).show()
     }
 
     private fun start(sim: Boolean) {
@@ -612,6 +677,8 @@ class MainActivity : AppCompatActivity() {
             tex.visibility = View.VISIBLE; simImg.visibility = View.GONE
             DjiLink(applicationContext).also { d ->
                 dji = d
+                pilot.realGate = d.realGate                       // NS-N0 field build: DISARMED at every start
+                d.onRealDisarm = { why -> runOnUiThread { onRealDisarmed(why) } }
                 d.onSimEvent = { kind, latMs, detail ->
                     recorder.simEvent(kind, latMs, detail)
                     Diag.d("sim", "$kind ${latMs}ms: $detail")
@@ -765,6 +832,7 @@ class MainActivity : AppCompatActivity() {
      *  FlightService keeps the process alive and puts STOP in the notification (volume keys do not work off-screen). */
     override fun onPause() {
         super.onPause(); autoRecState.pause(); mapPage?.pauseMap()
+        if (dji?.realGate?.armed == true) { log("left the app while REAL FLIGHT was armed -> released"); pilot.stop("app left the screen (real flight)") }
         if (pilot.engaged || awaitingTakeoff) {
             if (pilot.engaged && pilot.mode != Mode.ROUTE && pilot.mode != Mode.HOLD) { log("left the app: ${pilot.mode} needs the screen -> HOLD (hover)"); pilot.setMode(Mode.HOLD) }
             Diag.d("bg", "app left the screen while flying (${pilot.mode}) - continuing in background")

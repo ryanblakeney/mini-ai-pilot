@@ -47,6 +47,12 @@ class DjiLink(private val ctx: Context) : FlightLink {
     @Volatile private var groundMode = false   // which roll/pitch coordinate system the virtual stick is currently set to
     /** Props-off bench gate: virtual-stick sends are refused unless the FC-internal simulator is confirmed running (dev-only, fail closed). */
     val simGate = SimGate()
+    /** NS-N0 field build: REAL-flight gate. DISARMED at every start. Opens only the PILOT's virtual-stick path (not the PC link, not take-off). */
+    val realGate = RealFlightGate()
+    /** Fired (any thread) when the real gate closes on its own: reason text for the HUD / log; the app also releases the stick. */
+    var onRealDisarm: ((String) -> Unit)? = null
+    @Volatile private var lastTelemMs = 0L
+    @Volatile private var lastDisarmNotified = ""
     /** Dev bench observability: start / start-fail / stop of the FC simulator, with SDK latency. */
     var onSimEvent: ((kind: String, latencyMs: Long, detail: String) -> Unit)? = null
     @Volatile private var stickRefusalLogged = false   // edge-trigger the refusal log so a 20 Hz loop cannot spam it
@@ -142,6 +148,7 @@ class DjiLink(private val ctx: Context) : FlightLink {
 
     private fun emit() {
         // TODO(vision_pos): surface DJI vision-positioning availability on Telemetry.visionPos once a reliable 4.18 state source is chosen; stays false for now.
+        lastTelemMs = System.currentTimeMillis()
         onTelemetry?.invoke(Telemetry(System.currentTimeMillis(), "dji", pitch, roll, yaw, lat, lon, alt, vn, ve, vd, batt, gimbal, flying, sats,
             homeLat, homeLon, homeSet, goingHome, fmode, motors))
     }
@@ -149,6 +156,27 @@ class DjiLink(private val ctx: Context) : FlightLink {
     override fun disconnect() { codec?.cleanSurface(); codec = null; started = false }
 
     @Volatile private var lastState: FlightControllerState? = null
+
+    /** Freshest aircraft facts for the real-flight gate (fail closed: anything unknown reads as unsafe). */
+    fun realInputs(now: Long = System.currentTimeMillis()): RealInputs = RealInputs(
+        nowMs = now, telemMs = lastTelemMs, linkUp = fc() != null && lastState != null, sats = sats, homeSet = homeSet, batteryPct = batt,
+        altM = alt, lat = lat, lon = lon, flying = flying, simConfirmed = simGate.simConfirmed, controlOn = controlOn)
+
+    /** Run the gate's disarm checks now; on a violation the gate is already closed, the reason is logged once and handed to the app. */
+    fun realGuard(): Boolean {
+        val g = realGate
+        if (!g.armed) return false
+        val why = try { g.check(realInputs()) } catch (t: Throwable) { g.disarm("internal error ${t.javaClass.simpleName}"); "internal error" }
+        if (why != null) notifyRealDisarm(why)
+        return g.armed
+    }
+
+    private fun notifyRealDisarm(why: String) {
+        if (why == lastDisarmNotified) return
+        lastDisarmNotified = why
+        log("REAL FLIGHT DISARMED: $why")
+        onRealDisarm?.invoke(why)
+    }
 
     /** One line of everything DJI says can block a take-off ("Undefined Error" = abnormal aircraft status per DJI). */
     fun stateSummary(): String = runCatching {
@@ -226,11 +254,13 @@ class DjiLink(private val ctx: Context) : FlightLink {
     /** Edge-triggered refusal log: at most once per sim/control state change, never at 20 Hz. controlOn=false stays silent as before. */
     private fun refuseStick() {
         if (!controlOn) return
-        if (!stickRefusalLogged) { stickRefusalLogged = true; log("virtual stick refused: FC simulator not running (dev sim toggle OFF)") }
+        if (!stickRefusalLogged) { stickRefusalLogged = true; log("virtual stick refused: neither the FC simulator nor REAL FLIGHT is armed (field build)") }
     }
 
     /** Virtual stick ON with: velocity in the body frame (forward/right), vertical velocity, yaw as angular velocity. */
     override fun enableControl(done: (Boolean, String) -> Unit) {
+        // field build: the pilot may take the stick only on the FC simulator or with REAL FLIGHT armed (and still passing every check)
+        if (!simGate.simConfirmed && !realGate.allowsEnable(realInputs()) { notifyRealDisarm(it) }) { refuseStick(); return done(false, "locked - arm REAL FLIGHT (props on, at the sticks) or start the FC simulator first") }
         val f = fc() ?: return done(false, "no flight controller")
         f.setVirtualStickModeEnabled(true, object : CommonCallbacks.CompletionCallback<DJIError> {
             override fun onResult(e: DJIError?) {
@@ -248,6 +278,8 @@ class DjiLink(private val ctx: Context) : FlightLink {
 
     /** Virtual stick ON in the GROUND frame: per DJI's Flight Controller guide (Ground | Velocity) positive Roll = NORTH, positive Pitch = EAST. Used by the PC link. */
     override fun enableControlGround(done: (Boolean, String) -> Unit) {
+        // the PC link never flies the REAL aircraft in the field build: simulator only
+        if (!simGate.simConfirmed) { log("PC-link control refused: FC simulator not running (real flight is pilot-only)"); return done(false, "locked - PC link needs the FC simulator") }
         val f = fc() ?: return done(false, "no flight controller")
         f.setVirtualStickModeEnabled(true, object : CommonCallbacks.CompletionCallback<DJIError> {
             override fun onResult(e: DJIError?) {
@@ -272,11 +304,16 @@ class DjiLink(private val ctx: Context) : FlightLink {
     }
 
     override fun sendVel(cmd: VelCmd): Boolean {
-        if (!simGate.permitStick(simGate.simConfirmed, controlOn)) { refuseStick(); return false }
+        var out = cmd
+        if (!simGate.simConfirmed) {
+            // REAL aircraft: only while the real gate is armed AND every check still passes; commands are clipped to the real caps
+            if (!realGate.allowsSend(controlOn, realInputs()) { notifyRealDisarm(it) }) { refuseStick(); return false }
+            out = realGate.cap(cmd)
+        } else if (!simGate.permitStick(simGate.simConfirmed, controlOn)) { refuseStick(); return false }
         val f = fc() ?: return false
         if (groundMode) { try { f.rollPitchCoordinateSystem = FlightCoordinateSystem.BODY; groundMode = false } catch (_: Throwable) { return false } }
         // DJI BODY + VELOCITY: pitch (arg 1) = right (Y), roll (arg 2) = forward (X). Mapping lives in DjiAxes (unit-tested).
-        val a = DjiAxes.body(cmd.fwd, cmd.right, cmd.down, cmd.yawRate)
+        val a = DjiAxes.body(out.fwd, out.right, out.down, out.yawRate)
         f.sendVirtualStickFlightControlData(FlightControlData(a[0], a[1], a[2], a[3]), null)
         return true
     }
@@ -291,7 +328,8 @@ class DjiLink(private val ctx: Context) : FlightLink {
         return true
     }
 
-    /** Bench build: take-off is locked exactly like the sticks - only while the FC simulator is CONFIRMED running (fail closed).
+    /** FIELD BUILD: take-off stays locked to the FC simulator ALWAYS. The REAL aircraft is taken off by the REMOTE, never by the app.
+     *  Bench build: take-off is locked exactly like the sticks - only while the FC simulator is CONFIRMED running (fail closed).
      *  (0.13.5 and earlier sent startTakeoff to the real aircraft unconditionally.) */
     override fun takeoff(done: (Boolean, String) -> Unit) {
         if (!simGate.simConfirmed) { log("take-off refused: FC simulator not running (bench build)"); return done(false, "locked - turn the FC simulator ON first (props off)") }

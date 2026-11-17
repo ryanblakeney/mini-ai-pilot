@@ -37,6 +37,8 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
     private var homeLat = 0.0; private var homeLon = 0.0; private var homeKnown = false
     private val main = Handler(Looper.getMainLooper())
     var recorder: Recorder? = null
+    /** NS-N0 field build: the REAL-flight gate (null in sim/unit tests). STOP always closes it; route end closes it; no app landing / RTH while it is armed. */
+    @Volatile var realGate: RealFlightGate? = null
 
     val engaged get() = mode != Mode.MANUAL
 
@@ -71,6 +73,11 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
         if (tele == null) return onDone(false, "no telemetry yet")
         if (!homeKnown) return onDone(false, "home not set")
         if (plan.waypoints.isEmpty()) return onDone(false, "plan is empty")
+        val rg = realGate
+        if (rg != null && rg.armed) {
+            val bad = rg.planProblems(plan.waypoints.map { WpCheck(it.lat, it.lon, it.heightM, it.type == WaypointType.LANDING) })
+            if (bad.isNotEmpty()) { onLog("REAL FLIGHT: route refused - " + bad.joinToString("; ")); return onDone(false, "real flight: " + bad.first()) }
+        }
         route = RouteBehavior.forPlan(plan, homeLat, homeLon, onLog)
         setMode(Mode.ROUTE)
         routeIndex = 0
@@ -89,6 +96,8 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
 
     fun setMode(m: Mode) {
         if (m == mode) return
+        // field build: a REAL aircraft only hovers or flies a waypoint route under app control (no follow / scan / learned policy yet)
+        if (realGate?.armed == true && (m == Mode.FOLLOW || m == Mode.POLICY || m == Mode.SCAN)) { onLog("REAL FLIGHT: mode $m refused (only Hold and Route are allowed on the real aircraft)"); return }
         if (m == Mode.FOLLOW) follow = FollowBehavior({ followFt / Range.FT })
         if (m == Mode.POLICY) {
             val p = policy; val t = tele
@@ -103,11 +112,13 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
     fun stop(reason: String) {
         val was = mode
         mode = Mode.MANUAL; run = false; route = null; routeIndex = -1
+        val wasReal = realGate?.armed == true
+        realGate?.disarm("STOP: $reason")          // every STOP closes the real gate; arming again is a fresh two-step
         val l = link
         try { l?.sendVel(VelCmd.ZERO) } catch (_: Throwable) {}
         try { l?.disableControl() } catch (_: Throwable) {}
         safety.reset(); lastCmd = VelCmd.ZERO
-        if (was != Mode.MANUAL) onLog("STOP: $reason -> remote sticks have the aircraft")
+        if (was != Mode.MANUAL || wasReal) onLog("STOP: $reason -> remote sticks have the aircraft" + if (wasReal) " (REAL FLIGHT disarmed)" else "")
         recorder?.event("stop", reason); post()
     }
 
@@ -172,7 +183,10 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
             if (r != null) routeIndex = r.waypointIndex
             if (r != null && r.finished) {
                 route = null; routeIndex = -1
-                if (r.finishedLand) {
+                if (realGate?.armed == true) {
+                    // REAL aircraft: never land from the app. Release the stick (the aircraft hovers on its own GPS hold); Ryan lands by remote.
+                    onLog("route complete -> REAL FLIGHT released: aircraft hovers, fly it down by remote"); stop("route complete (real flight)")
+                } else if (r.finishedLand) {
                     onLog("route complete -> landing"); stop("route complete")
                     link?.land { ok, msg -> onLog(if (ok) "landing started" else "land FAILED: $msg") }
                 } else { onLog("route complete -> hover"); setMode(Mode.HOLD) }
@@ -185,7 +199,10 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
         val res = s.filter(cmd, SafetyInput(now, now, t.tMs, t.altM.toFloat(), n, e, heading, t.batteryPct, ob, homeKnown))
         lastReasons = res.reasons; lastCmd = res.cmd
         when (res.action) {
-            SafetyAction.RTH -> { onLog("SAFETY: ${res.reasons.joinToString()} -> return to home"); returnHome(); return }
+            SafetyAction.RTH -> {
+                if (realGate?.armed == true) { onLog("SAFETY: ${res.reasons.joinToString()} -> REAL FLIGHT released (no app RTH: use the remote)"); stop(res.reasons.joinToString()); return }
+                onLog("SAFETY: ${res.reasons.joinToString()} -> return to home"); returnHome(); return
+            }
             SafetyAction.HOVER -> { onLog("SAFETY: ${res.reasons.joinToString()} -> releasing control"); stop(res.reasons.joinToString()); return }
             SafetyAction.NONE -> {}
         }
