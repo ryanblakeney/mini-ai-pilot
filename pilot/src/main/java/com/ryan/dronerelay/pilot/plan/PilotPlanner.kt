@@ -55,12 +55,16 @@ class PilotPlanner(
     //  - anchor clause: carrotAnchor is the first route waypoint further than CARROT_REACH_M
     //    from the pose (route.last() when the route end is nearer) and NEVER moves until the
     //    anchor is reached — the per-cycle carrot re-anchors with the drone on every replan,
-    //    so it cannot witness anything. Progress = the distance to that fixed anchor improved
-    //    by >= STALL_PROGRESS_M below the snapshot, OR the anchor was reached (reset +
-    //    re-anchor). A legitimate detour (the wallFront sidestep around a wall) increases the
-    //    goal distance yet walks waypoint-by-waypoint into its fixed anchor, so detours keep
-    //    counting as progress, while oscillation around one spot never closes 0.3 m on the
-    //    fixed references (slides are <= lateralCap*commitSlice = 0.2 m per cycle).
+    //    replan, so it cannot witness anything. Progress = the distance to that fixed anchor
+    //    improved by >= STALL_PROGRESS_M below the snapshot. Reaching the anchor (within
+    //    CARROT_REACH_M) is NOT progress by itself — on a dense coarse-lattice route a hover
+    //    is already "at" an anchor and oscillation would fake progress forever (smoke16 seed
+    //    5001: reached-only oscillation); it only re-arms the anchor to the next waypoint
+    //    when a genuine improvement reset occurs. A legitimate detour (the wallFront
+    //    sidestep around a wall) increases the goal distance yet walks waypoint-by-waypoint
+    //    into its fixed anchor, so detours keep counting as progress, while oscillation
+    //    around one spot never closes 0.3 m on the fixed references (live slides are well
+    //    below the threshold).
     // Snapshots refresh at every progress reset AND when a no-progress commit in an un-armed
     // cycle opens the window (the arm-snapshot keeps a pose jump — e.g. a test fixture
     // teleporting between phases — from being condemned by a stale reference from the old
@@ -255,13 +259,16 @@ class PilotPlanner(
             val lateralDominant = abs(c.spec.right) > abs(c.spec.fwd)
             val progressed = !hasStallRefs ||
                 (!lateralDominant && distGoalNow <= stallRefGoalM - STALL_PROGRESS_M) ||
-                (distAnchorNow != Float.MAX_VALUE &&
-                    (distAnchorNow <= stallRefAnchorM - STALL_PROGRESS_M || distAnchorNow <= CARROT_REACH_M))
+                (distAnchorNow != Float.MAX_VALUE && distAnchorNow <= stallRefAnchorM - STALL_PROGRESS_M)
             if (progressed) {
                 hasStallRefs = true
                 stallRefGoalM = distGoalNow
-                if (carrotAnchor == null || distAnchorNow <= CARROT_REACH_M) carrotAnchor = nextAnchor(route, current)
-                stallRefAnchorM = if (carrotAnchor != null) horizDist(current, carrotAnchor!!) else Float.MAX_VALUE
+                // housekeeping: at/past a dense-anchored waypoint, arm the next one (the
+                // re-arm alone is NOT progress — smoke16 seed 5001 reached-only oscillation).
+                stallRefAnchorM = if (distAnchorNow <= CARROT_REACH_M) {
+                    carrotAnchor = nextAnchor(route, current)
+                    if (carrotAnchor != null) horizDist(current, carrotAnchor!!) else Float.MAX_VALUE
+                } else stallRefAnchorM
                 behavior = Behavior.CRUISE
                 stallSinceMs = null; lookSinceMs = null
             } else {
