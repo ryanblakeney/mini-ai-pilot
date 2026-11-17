@@ -1,0 +1,68 @@
+package com.ryan.dronerelay.pilot.plan3d
+
+import com.ryan.dronerelay.pilot.map.DepthFrame
+import org.json.JSONArray
+import org.json.JSONObject
+
+/**
+ * Pure parsers for the SIM-1 v2 bridge payloads the PLAN-3D eval consumes. Timestamps are ALWAYS
+ * the caller's LOCAL receive time (PILOT-CORE clock rule — the bridge clock is never used).
+ */
+
+/** A sampled pose from the P frame's `"true"` block (the perfect-eyes ground truth). */
+data class PoseTrue(val tMs: Long, val north: Float, val east: Float, val alt: Float,
+                   val velN: Float, val velE: Float, val velD: Float, val yawDeg: Float) {
+    /** NED down (positive down) = -alt. */
+    val down: Float get() = -alt
+}
+
+/** Parse a bridge `P` payload; uses ONLY the `"true"` sub-object. recvMs = local receive time. */
+fun parsePoseTrue(js: String, recvMs: Long): PoseTrue {
+    val t = JSONObject(js).getJSONObject("true")
+    return PoseTrue(
+        recvMs,
+        t.getDouble("n").toFloat(), t.getDouble("e").toFloat(), t.getDouble("alt").toFloat(),
+        t.getDouble("vn").toFloat(), t.getDouble("ve").toFloat(), t.getDouble("vd").toFloat(),
+        t.getDouble("yaw_deg").toFloat(),
+    )
+}
+
+/**
+ * Parse a bridge `D` depth payload into the MAP-1 [DepthFrame] for the w x h grid.
+ * Intrinsics arrive in FULL-frame pixels (fw x fh, e.g. 960x540) and are SCALED to the grid:
+ * fx*w/fw, fy*h/fh, cx*w/fw, cy*h/fh. Invalid cells (<= 0, all-invalid blocks emit -1.0) map to
+ * Float.NaN — the MAP-1 "no return" contract. meters is row-major.
+ */
+fun parseDepthJson(js: String, recvMs: Long): DepthFrame {
+    val j = JSONObject(js)
+    val w = j.getInt("w"); val h = j.getInt("h")
+    val fw = if (j.has("fw")) j.getInt("fw") else 960
+    val fh = if (j.has("fh")) j.getInt("fh") else 540
+    val sx = w.toDouble() / fw; val sy = h.toDouble() / fh
+    val d = j.getJSONArray("d")
+    require(d.length() == w * h) { "D payload d has ${d.length()} entries, expected ${w * h}" }
+    val meters = FloatArray(w * h)
+    for (i in 0 until w * h) {
+        val v = d.getDouble(i).toFloat()
+        meters[i] = if (v <= 0f || !v.isFinite()) Float.NaN else v
+    }
+    return DepthFrame(
+        recvMs, w, h,
+        (j.getDouble("fx") * sx).toFloat(), (j.getDouble("fy") * sy).toFloat(),
+        (j.getDouble("cx") * sx).toFloat(), (j.getDouble("cy") * sy).toFloat(),
+        meters,
+    )
+}
+
+/** Parse an obstacles array (bridge scene_load reply or plan3d_scenes.json) into [Box]es. */
+fun boxesFromJsonArray(arr: JSONArray): List<Box> {
+    val out = ArrayList<Box>(arr.length())
+    for (i in 0 until arr.length()) {
+        val o = arr.getJSONObject(i)
+        out.add(Box(
+            o.getDouble("cx").toFloat(), o.getDouble("cy").toFloat(), o.getDouble("cz").toFloat(),
+            o.getDouble("sx").toFloat(), o.getDouble("sy").toFloat(), o.getDouble("sz").toFloat(),
+        ))
+    }
+    return out
+}
