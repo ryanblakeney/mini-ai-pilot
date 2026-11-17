@@ -54,7 +54,7 @@ import kotlin.system.exitProcess
  * socket. Verdicts per seed: arrived / crashed / stuck / lost (see VerdictMonitor).
  *
  * Usage: Plan3dEval [--seeds 5000-5031,6000-6002] [--sim-host h[:p]] [--scenes <json>]
- *                   [--out-dir plan3d_eval] [--max-s 180] [--plan-contact-m 0.95] [--dry]
+ *                   [--out-dir plan3d_eval] [--max-s 180] [--plan-contact-m 0.35] [--dry]
  * Exit 0 even on seed failures (it is an eval); non-zero only for connect/infra failures.
  */
 
@@ -110,13 +110,21 @@ fun main(args: Array<String>) {
     val scenesPath = SimpleArgs.str(parsed, "scenes", "/home/ryan/projects/mini-ai-pilot/pilot/nav1r/plan3d_scenes.json")
     val outDir = File(SimpleArgs.str(parsed, "out-dir", "plan3d_eval")).apply { mkdirs() }
     val maxMs = (SimpleArgs.float(parsed, "max-s", 180f) * 1000L).toLong()
-    // FIX D2: PLANNING margin > verdict margin. The verdict (VerdictMonitor CRASH_MARGIN_M 0.65)
-    // judges the TRUE pose against the TRUE box AABBs, but the Blocks controller under-executes
-    // MoveByVelocity (0.22-0.31 m/s achieved vs 0.47 commanded), yaw co-ticks skew the realized
-    // track by ~0.3-0.5 m and 0.25 m grid quantization adds map-vs-truth error (smoke 3: committed
-    // polylines kept >= 0.79 yet the drone came to rest 0.61 m from the pole). The planner therefore
-    // plans at 0.65 + ~0.30 tracker/quantization buffer = 0.95 by default; the verdict stays 0.65.
-    val planContactM = SimpleArgs.float(parsed, "plan-contact-m", 0.95f)
+    // FIX H (t_bd5a3add smoke8, 2026-11-17): plan envelope REVERTED 0.95 -> 0.35 (pilot default,
+    // the scale the median-64x36 smokes flew fine with). The FIX D2 experiment (plan margin ABOVE
+    // the verdict margin) was disproved on the true 192x108 depth: the memory grid legitimately
+    // marks ground-surface OCCUPIED cells whose centres lie within 0.95 m of the drone's OWN
+    // z-band at hover (ground return down≈-4.7 vs pose down -4.70), so the braking-envelope check
+    // self-collided with the GROUND at worldPoints[0] and every airborne tick rejected ALL 135
+    // primitives (measured diag rej=78/39/6/0/6: slot1 collision 78, slot2 notBackupSafe 39) while
+    // the probe line ahead was all-FREE — motionless hover at the spawn pose, stuck after 60 s,
+    // yet gt_min 1.03 m with 0 violations: the grid was CORRECT and the 0.95 margin was the lie.
+    // The envelope GUARANTEE is therefore asserted OFFLINE by the GT monitor below: any TRUE
+    // box-clearance <= CRASH_MARGIN_M (0.65, verdict margin unchanged) on a committed polyline
+    // prints GT_VIOLATION and counts into gt_viol_ticks per seed — the pass bar stays verdict
+    // arrive WITH 0 violations. An OCC cell inside this plan margin at spawn is caught early by
+    // the self-contact guard in runSeed (verdict spawn_invalid, never stuck).
+    val planContactM = SimpleArgs.float(parsed, "plan-contact-m", 0.35f)
     val dry = parsed["dry"] == "true"
     val seeds = try {
         if (parsed.containsKey("seeds")) parseSeedSpec(parsed["seeds"]!!) else (5000..5031).toList()
@@ -339,23 +347,63 @@ private fun runSeed(
         return done("lost", "spawn_invalid")
     }
 
+    // ---- FIX H self-contact guard: extends spawn_invalid to the MEMORY GRID itself ----
+    // The tripwire above judges the TRUE boxes; the planner trips on the MAP. Build the seed grid
+    // here (before the loop — it is the same grid instance the closed loop uses) and, once one
+    // depth frame has been ingested, probe the drone's own cell at radii {0.3,0.5,0.7,0.9} m: the
+    // first radius whose ball contains an OCCUPIED cell CENTRE is printed ONCE as `selfcontact` and
+    // the seed ends spawn_invalid — a rig/grid artifact (smoke8: ground returns mapped inside the
+    // drone's own z-band at hover), the planner never got a fair field. UNKNOWN never counts; no
+    // depth within 5 s skips the probe honestly (the loop's own watchdogs cover a silent bridge).
+    val grid = RollingGrid(GridConfig())
+    run {
+        val tGuard = System.currentTimeMillis()
+        var dep = latestDepth.get()
+        while (dep == null && !readerLost.get() && System.currentTimeMillis() - tGuard < 5_000) {
+            Thread.sleep(50); dep = latestDepth.get()
+        }
+        if (dep == null) {
+            println("[seed $seed] selfcontact: skipped (no depth frame within 5 s)")
+        } else {
+            val gNow = System.currentTimeMillis()
+            val gYaw = Math.toRadians(p0.yawDeg.toDouble())
+            grid.update(GridPose(gNow, p0.north + CAM_OFF_M * cos(gYaw).toFloat(),
+                p0.east + CAM_OFF_M * sin(gYaw).toFloat(), p0.down, p0.yawDeg, 0f), dep.first)
+            // same own-cell FREE mark the loop applies (the robot provably flies in its own cell)
+            grid.updateCell(VoxelKeys.keyOf(grid.cfg, p0.north, p0.east, p0.down), grid.cfg.lFree, gNow)
+            val occ = grid.occupancySnapshot(gNow).map {
+                val c = VoxelKeys.centerOf(grid.cfg, it.first)
+                doubleArrayOf(c[0].toDouble(), c[1].toDouble(), c[2].toDouble())
+            }
+            val failM = selfContactRadiusM(p0.north, p0.east, p0.down, occ)
+            if (failM != null) {
+                val cells = occupiedCentersWithin(p0.north, p0.east, p0.down, occ, failM + 0.3f)
+                    .joinToString(",") { "[%.2f,%.2f,%.2f]".format(it[0], it[1], it[2]) }
+                println("[seed $seed] selfcontact m=%.1f cells=[%s]".format(failM, cells))
+                System.out.flush()
+                return done("lost", "spawn_invalid")
+            }
+        }
+    }
+
     val goalN = p0.north + scene.dGoalM; val goalE = p0.east; val goalD = -CRUISE_ALT_M
     println("[seed $seed] settled P0=(%.2f,%.2f,%.2f) goal=(%.2f,%.2f,%.2f)".format(p0.north, p0.east, p0.alt, goalN, goalE, CRUISE_ALT_M))
 
     // ---- closed loop ----
     val flightStart = System.currentTimeMillis()
     val writer = FpvlogWriter(File(outDir, "seed$seed.fpvlog.jsonl").path, "plan3d seed $seed", flightStart / 1000.0)
-    val grid = RollingGrid(GridConfig())
+    // grid: created at the FIX H self-contact guard above (same instance, now with one ingest)
     val predictor = LatencyPredictor(0.3f)
     // Full-sweep LOOK config (cold-start deadlock experiment): 360 deg / 25 deg/s = 14.4 s sweep
     // fits the 16 s LOOK window (= stuckTimeoutS, so STUCK never interrupts a scan); the initial
     // CRUISE stall before LOOK is lookTimeoutS = 4 s. Defaults stay frozen in PlanConfig; only
     // this eval runner overrides them. SafetyLayer maxYaw = 30 deg/s, so 25 passes unclipped.
-    // crashContactM = PLAN margin (FIX D2, --plan-contact-m, default 0.95): committed motion AND
-    // backup polylines must keep this from OCC space. Larger than the verdict's 0.65 (CRASH_MARGIN_M
-    // below, unchanged) because the controller realizes ~0.3-0.5 m of error the plan cannot see.
-    // Coverage caveat: cell-volume clearance overstates true-surface clearance by the sub-cell
-    // mapping quantisation (see CrashEnvelope docs) — the buffer absorbs it too.
+    // crashContactM = PLAN envelope (--plan-contact-m, default 0.35 since FIX H): committed motion
+    // AND backup polylines must keep this from OCC cell volumes. The 0.95 FIX D2 experiment was
+    // reverted — ground returns in the drone's own z-band made every primitive self-collide at
+    // worldPoints[0] (honest stall forever; see FIX H note in main()). The envelope GUARANTEE is
+    // asserted OFFLINE by the GT monitor below (GT_VIOLATION + gt_viol_ticks vs the TRUE boxes at
+    // CRASH_MARGIN_M 0.65, verdict margin unchanged): pass bar = arrive with 0 violations.
     val planner = PilotPlanner(grid, PlanConfig(lookTimeoutS = 4.0f, stuckTimeoutS = 16.0f, lookYawRateDps = 25.0f, crashContactM = planContactM),
         RyanAstar(), RyanSafeCheck()) { System.currentTimeMillis() }
     // ---- diag instrumentation: own A* instance (scratch state independent of the planner's) ----
