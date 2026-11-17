@@ -61,6 +61,13 @@ dependencies {
     implementation 'org.apache.httpcomponents:httpclient-android:4.3.5.1'
     implementation 'com.microsoft.onnxruntime:onnxruntime-android:1.20.0'
     implementation 'org.osmdroid:osmdroid-android:6.1.18'
+    // PARALLAX-2 (PARALLAX_GUIDE.md): OpenCV for the estimator. App side = official
+    // Maven Central artifact (Apache-2.0, arm64-v8a natives). NOTE: the guide's
+    // test artifact org.openpnp:opencv:4.10.0.0 does NOT exist on Maven Central
+    // (max is 4.9.0-0, verified via maven-metadata.xml) — using 4.9.0-0, which
+    // ships x86_64 desktop natives + nu.pattern.OpenCV loader for the JVM tests.
+    implementation 'org.opencv:opencv:4.10.0'
+    testImplementation 'org.openpnp:opencv:4.9.0-0'
     testImplementation 'junit:junit:4.13.2'
     testImplementation 'org.json:json:20240303'
     testImplementation 'org.robolectric:robolectric:4.13'
