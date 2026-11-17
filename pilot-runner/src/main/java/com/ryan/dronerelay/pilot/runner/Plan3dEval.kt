@@ -56,7 +56,7 @@ import kotlin.system.exitProcess
  * socket. Verdicts per seed: arrived / crashed / stuck / lost (see VerdictMonitor).
  *
  * Usage: Plan3dEval [--seeds 5000-5031,6000-6002] [--sim-host h[:p]] [--scenes <json>]
- *                   [--out-dir plan3d_eval] [--max-s 180] [--plan-contact-m 0.35]
+ *                   [--out-dir plan3d_eval] [--max-s 180] [--plan-contact-m 0.65]
  *                   [--ground-elevation-m 0] [--rays 192] [--lead 0.3] [--dry]
  * Exit 0 even on seed failures (it is an eval); non-zero only for connect/infra failures.
  */
@@ -140,7 +140,20 @@ fun main(args: Array<String>) {
     // prints GT_VIOLATION and counts into gt_viol_ticks per seed — the pass bar stays verdict
     // arrive WITH 0 violations. An OCC cell inside this plan margin at spawn is caught early by
     // the self-contact guard in runSeed (verdict spawn_invalid, never stuck).
-    val planContactM = SimpleArgs.float(parsed, "plan-contact-m", 0.35f)
+    // FIX 5 (t_bd5a3add forensics seed5000, PLAN3D_FORENSICS_5000.md): default RAISED 0.35 -> 0.65
+    // = the eval crash envelope (CRASH_MARGIN_M below). The FIX 3 commit gate rejects any committed
+    // pass coming within crashContactM of UNKNOWN cells ADJACENT to OCCUPIED ones. At the smoke
+    // margin 0.9 that rejection zone blanketed the mapped boxes whole and the only committable
+    // escapes pointed into UNTOUCHED fog — where the invisible thin poles live (seed5000: gate
+    // vetoed every northward move, the stall escape fled east through fog and box_contacted an
+    // unmapped 12 cm pole). At 0.65 the corner-grazing passes stay rejected while northward travel
+    // through fog adjacent to the mapped block remains committable, so the planner commits TOWARD
+    // the goal (FIX 4 corridor keeps the escape on the route) instead of being herded into fog.
+    // FIX H's revert reason no longer applies at 0.65: FIX I grounds the plane (mapped ground
+    // returns are pushed FREE every ingest), so the own-z-band ground self-collision that made
+    // 0.95 hover-lock cannot recur. The FIX 3 gate logic itself is UNCHANGED — this is the margin
+    // default only.
+    val planContactM = SimpleArgs.float(parsed, "plan-contact-m", 0.65f)
     // FIX I (t_bd5a3add): ground-plane down-coordinate (runner NED frame, down POSITIVE). The
     // scene convention (plan3d_scenes.json) is start alt = metres ABOVE the floor, so the floor
     // sits at down 0 by default; --ground-elevation-m overrides for pits/ roofs. OCCUPIED cells
@@ -435,7 +448,8 @@ private fun runSeed(
     // fits the 16 s LOOK window (= stuckTimeoutS, so STUCK never interrupts a scan); the initial
     // CRUISE stall before LOOK is lookTimeoutS = 4 s. Defaults stay frozen in PlanConfig; only
     // this eval runner overrides them. SafetyLayer maxYaw = 30 deg/s, so 25 passes unclipped.
-    // crashContactM = PLAN envelope (--plan-contact-m, default 0.35 since FIX H): committed motion
+    // crashContactM = PLAN envelope (--plan-contact-m, default 0.65 since FIX 5, matching the
+    // eval crash envelope; see FIX H/FIX I/FIX 5 history in main()): committed motion
     // AND backup polylines must keep this from OCC cell volumes. The 0.95 FIX D2 experiment was
     // reverted — ground returns in the drone's own z-band made every primitive self-collide at
     // worldPoints[0] (honest stall forever; see FIX H note in main()). The envelope GUARANTEE is
