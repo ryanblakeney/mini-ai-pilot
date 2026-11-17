@@ -7,6 +7,8 @@ import com.ryan.dronerelay.pilot.map.GridView
 import com.ryan.dronerelay.pilot.ports.Planner
 import com.ryan.dronerelay.pilot.ports.RobotState
 import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.floor
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
@@ -83,6 +85,8 @@ class PilotPlanner(
     var rejContact = 0
     /** FIX 3: survivors rejected by the hostile-fog veto (fog touching known obstacles) on the last cycle. */
     var rejFog = 0
+    /** FIX 4: no-progress survivors rejected by the route-corridor gate (route exists, escape aimed off-corridor) on the last cycle. */
+    var rejCorridor = 0
     /** Commit point of the first backup-rejected candidate of the last cycle (null: none). */
     var lastBackupFailPC: RoutePoint? = null
     /** spec (fwd/right/down) of that candidate, for the eval diag line. */
@@ -200,7 +204,7 @@ class PilotPlanner(
         val loggedCandidates = scored.take(cfg.maxCandidates).map { cap(it.first.worldPoints) }
 
         // (f) commit the top survivor that the backup layer signs off on.
-        rejBackup = 0; rejSpeed = 0; rejContact = 0; rejFog = 0; lastBackupFailPC = null; lastBackupFailSpec = ""
+        rejBackup = 0; rejSpeed = 0; rejContact = 0; rejFog = 0; rejCorridor = 0; lastBackupFailPC = null; lastBackupFailSpec = ""
         var envelopeChecks = 0
         var stuckVeto = false
         for ((c, _) in scored) {
@@ -276,9 +280,25 @@ class PilotPlanner(
             // FIX 2: a commit clears the stall clock only when it witnesses progress on the
             // goal (forward-dominant) or on the world-fixed route anchor. See field docs.
             val lateralDominant = abs(c.spec.right) > abs(c.spec.fwd)
+            val anchorWitnessed = distAnchorNow != Float.MAX_VALUE &&
+                distAnchorNow <= stallRefAnchorM - STALL_PROGRESS_M
             val progressed = !hasStallRefs ||
                 (!lateralDominant && distGoalNow <= stallRefGoalM - STALL_PROGRESS_M) ||
-                (distAnchorNow != Float.MAX_VALUE && distAnchorNow <= stallRefAnchorM - STALL_PROGRESS_M)
+                anchorWitnessed
+            // FIX 4 (t_bd5a3add smoke18/sweep_m080/smoke16 seed 5000 — PLAN3D_FORENSICS_5000):
+            // the no-progress escape clause below accepted ANY gate-passing primitive, so after
+            // the LOOK yaw-scan the committed escapes drove AWAY from the goal into arbitrary
+            // fog (live: ESE into an unmapped thin pole the commit gates can never certify).
+            // When an A* route to the goal EXISTS, an escape commit's polyline endpoint must lie
+            // within +/- ESCAPE_CORRIDOR_DEG of the route's first-leg bearing, so escapes follow
+            // the route (through admissible fog if needed) instead of diverging from it. When A*
+            // has NO route (true dead end) the ANY-direction escape stays UNCHANGED (dead-end /
+            // livelock fixtures). No in-corridor candidate -> the loop ends and the existing
+            // brake-to-hover fall-through runs: stall clock ages, LOOK keeps scanning, no divergence.
+            if (!progressed && !escapeBearingInCorridor(route, current, c.worldPoints.last())) {
+                rejCorridor++
+                continue
+            }
             if (progressed) {
                 hasStallRefs = true
                 stallRefGoalM = distGoalNow
@@ -377,6 +397,54 @@ class PilotPlanner(
         )
     }
 
+    /**
+     * FIX 4: true when the escape endpoint's bearing from [current] lies within
+     * +/- [ESCAPE_CORRIDOR_DEG] of [route]'s first-leg bearing. Design decisions encoded:
+     *  - EMPTY route (A* found nothing — true dead end): ALWAYS true (the ANY-direction
+     *    dead-end escape behaviour stays byte-identical);
+     *  - a degenerate bearing (route entirely at the pose, or a zero-length endpoint offset):
+     *    true — no direction exists to condemn;
+     *  - otherwise the endpoint bearing (compass degrees clockwise from north, same frame as
+     *    the world) must stay in the corridor so escapes follow the route through fog
+     *    instead of fleeing away from the goal (seed-5000 eastward-divergence class).
+     */
+    internal fun escapeBearingInCorridor(route: List<RoutePoint>, current: RoutePoint, endpoint: RoutePoint): Boolean {
+        if (route.size < 2) return route.isEmpty()
+        // AXIS = the first coarse-lattice edge A* actually took: centre of the route's start
+        // cell -> the next waypoint. RyanAstar emits every waypoint after route[0] at coarse
+        // cell centres ((i+0.5) * coarseCell); route[0] is the exact pose, so its cell centre
+        // restores the lattice the search moved on. Measuring the lattice edge instead of a
+        // pose-relative bearing matters: on an 8-connected lattice the along-route offsets are
+        // exactly 0 deg (straight) and 45 deg (diagonal), so a locked +/-45 deg corridor admits
+        // escapes that slide along the route's travel lattice (the wallFront sidestep around a
+        // wall's end, a margin-0.95 walk hugging a mapped face — both pure lateral offsets of a
+        // DIAGONAL lattice edge, exactly 45 deg off it) while rejecting escapes lateral to the
+        // route (90 deg) — the seed5000 crash class: a side-slide off a due-north route into
+        // untouched fog, across the invisible thin pole. The bearing is taken from the cell
+        // centre, not the drifted pose, so pose offset cannot skew the lattice direction.
+        val c = cfg.coarseCell
+        val fromN = (floor(route.first().north / c).toInt() + 0.5f) * c
+        val fromE = (floor(route.first().east / c).toInt() + 0.5f) * c
+        var legN = 0f; var legE = 0f
+        var i = 1
+        while (i < route.size) {
+            val dn = route[i].north - fromN; val de = route[i].east - fromE
+            if (hypot(dn.toDouble(), de.toDouble()) >= 0.1) { legN = dn; legE = de; break }
+            i++
+        }
+        if (legN == 0f && legE == 0f) return true
+        val edN = endpoint.north - current.north; val edE = endpoint.east - current.east
+        if (hypot(edN.toDouble(), edE.toDouble()) < 1e-3) return true
+        val legB = Math.toDegrees(atan2(legE.toDouble(), legN.toDouble()))
+        val endB = Math.toDegrees(atan2(edE.toDouble(), edN.toDouble()))
+        var d = abs(endB - legB) % 360.0
+        if (d > 180.0) d = 360.0 - d
+        // Eps: a straight lattice edge and a lateral endpoint are EXACTLY 45 deg apart
+        // (atan2(0.5,0.5) vs atan2(1.565,0.0)); a float-noise epsilon keeps that intended
+        // boundary case inside the corridor without admitting anything meaningfully past it.
+        return d <= ESCAPE_CORRIDOR_DEG.toDouble() + 1e-4
+    }
+
     /** Downsample a path to at most cfg.maxPathPoints points, keeping the last point. */
     private fun cap(points: List<RoutePoint>): List<RoutePoint> {
         if (points.size <= cfg.maxPathPoints) return points
@@ -409,6 +477,8 @@ class PilotPlanner(
         const val BUBBLE_MIN_CLEAR_M = 0.30f
         /** FIX 2: a stall reset needs this much goal/carrot improvement (m). */
         const val STALL_PROGRESS_M = 0.3f
+        /** FIX 4: escape-commit endpoint bearing must stay this close to the route first-leg bearing (deg). */
+        const val ESCAPE_CORRIDOR_DEG = 45f
         /** FIX 2: within this of the carrot anchor counts as reaching it (re-anchor + reset). */
         const val CARROT_REACH_M = 0.75f
         /**

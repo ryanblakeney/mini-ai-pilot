@@ -94,8 +94,16 @@ class Plan3dCrashEnvelopeTest {
         val pole = listOf(Box(2.125f, 0.125f, -1.375f, 0.25f, 2.25f, 3.25f))  // n [2,2.25) e [-1,1.25)
         val pre = walk(gridWithPole(), pole, PlanConfig(), 6f, 0f, cycles = 120)
         println("thinPole PRE-gate: min_clr=${"%.3f".format(pre.minClear)} m at ${pre.worst} arrived=${pre.arrived}")
-        assertTrue("pre-gate baseline must graze the pole tip below 0.4 m, got ${pre.minClear}",
-            pre.minClear < 0.4f)
+        // FIX 4 re-characterization (evidence-backed): pre-FIX-4 the ANY-direction escape walked
+        // around the WEST tip and clipped it at 0.320 m (route bearing at the divergence cycle is
+        // the NE diagonal — the west slide sat 135 deg off the route's first lattice edge). FIX 4
+        // corridor (locked +/-45 deg) forbids that escape, so the honest pre-gate walk now rounds
+        // the EAST tip and still grazes it at 0.400 m (worst east-tip distance 0.4000001 — the east
+        // corridor is 0.40 wide by the slab geometry, a hair above the old 0.4 magic number). The
+        // assertion's real point survives UNCHANGED in both worlds: the gate-less escape grazes
+        // INSIDE the crash-contact margin (0.400 < 0.65) that the envelope gate exists to enforce.
+        assertTrue("pre-gate baseline must graze the pole tip inside the crash-contact margin " +
+            "(got ${pre.minClear} vs margin ${envCfg.crashContactM})", pre.minClear < envCfg.crashContactM)
         val w = walk(gridWithPole(), pole, envCfg, 6f, 0f, cycles = 120)
         println("thinPole ENVELOPE: min_clr=${"%.3f".format(w.minClear)} m at ${w.worst} arrived=${w.arrived} n=${"%.2f".format(w.n)}")
         assertTrue("committed paths must keep >= 0.55 m from the true pole AABB (worst " +
