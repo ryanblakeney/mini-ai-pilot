@@ -419,8 +419,14 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
         }
         locListener = l
         phoneLoc()?.let { phoneLat = it.latitude; phoneLon = it.longitude }
-        for (prov in listOf(android.location.LocationManager.GPS_PROVIDER, android.location.LocationManager.NETWORK_PROVIDER))
-            runCatching { if (lm.isProviderEnabled(prov)) lm.requestLocationUpdates(prov, 1000L, 2f, l) }
+        // COARSE is enough for NETWORK; GPS additionally needs FINE (unchecked request would throw
+        // SecurityException — gated here so the dot still gets network fixes on a coarse-only grant).
+        val fine = androidx.core.content.ContextCompat.checkSelfPermission(ctx0, android.Manifest.permission.ACCESS_FINE_LOCATION) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        for ((prov, needsFine) in listOf(android.location.LocationManager.GPS_PROVIDER to true,
+                                        android.location.LocationManager.NETWORK_PROVIDER to false))
+            if (!needsFine || fine)
+                runCatching { if (lm.isProviderEnabled(prov)) lm.requestLocationUpdates(prov, 1000L, 2f, l) }
     }
 
     private fun stopPhoneLoc() {
@@ -541,7 +547,9 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
                 val f = offlineFile
                 if (!f.exists() || f.length() == 0L) {
                     actions.log("no offline map yet — press Save area first — switching to satellite")
-                    swapOnline(mv, ESRI_SAT); basemap = 2; persistBasemap(); offlineBtn.text = "Map: sat"; return
+                    if (runCatching { swapOnline(mv, ESRI_SAT) }.isSuccess) { basemap = 2; persistBasemap(); offlineBtn.text = "Map: sat" }
+                    else actions.log("satellite swap failed — staying on street map")
+                    return
                 }
                 offlineToggling = true
                 offlineBtn.isEnabled = false
@@ -564,19 +572,20 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
                             mv.postInvalidate()
                         }.onFailure {
                             actions.log("offline map failed: ${it.message} — satellite instead")
-                            swapOnline(mv, ESRI_SAT); basemap = 2; persistBasemap(); offlineBtn.text = "Map: sat"
+                            if (runCatching { swapOnline(mv, ESRI_SAT) }.isSuccess) { basemap = 2; persistBasemap(); offlineBtn.text = "Map: sat" }
+                            else actions.log("satellite swap failed — staying on street map")
                         }
                     }
                 }
                 worker.isDaemon = true; worker.start()
             }
             1 -> {
-                runCatching { swapOnline(mv, ESRI_SAT) }.onFailure { actions.log("tile swap failed: ${it.message}") }
-                basemap = 2; persistBasemap(); offlineBtn.text = "Map: sat"; mv.postInvalidate()
+                if (runCatching { swapOnline(mv, ESRI_SAT) }.isSuccess) { basemap = 2; persistBasemap(); offlineBtn.text = "Map: sat"; mv.postInvalidate() }
+                else actions.log("satellite swap failed — staying on offline map")
             }
             else -> {
-                runCatching { swapOnline(mv, TileSourceFactory.MAPNIK) }.onFailure { actions.log("tile swap failed: ${it.message}") }
-                basemap = 0; persistBasemap(); offlineBtn.text = "Map: street"; mv.postInvalidate()
+                if (runCatching { swapOnline(mv, TileSourceFactory.MAPNIK) }.isSuccess) { basemap = 0; persistBasemap(); offlineBtn.text = "Map: street"; mv.postInvalidate() }
+                else actions.log("street swap failed — keeping current tiles")
             }
         }
     }
@@ -1170,8 +1179,7 @@ internal val ESRI_SAT: ITileSource = object : XYTileSource(
     arrayOf("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile")
 ) {
     override fun getTileURLString(pMapTile: Long): String =
-        "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/" +
-            "${MapTileIndex.getZoom(pMapTile)}/${MapTileIndex.getY(pMapTile)}/${MapTileIndex.getX(pMapTile)}"
+        "${baseUrl.trimEnd('/')}/${MapTileIndex.getZoom(pMapTile)}/${MapTileIndex.getY(pMapTile)}/${MapTileIndex.getX(pMapTile)}"
 }
 
 /** Fresh offline provider for an MBTiles file. Opens the SQLite handle + spins up provider
