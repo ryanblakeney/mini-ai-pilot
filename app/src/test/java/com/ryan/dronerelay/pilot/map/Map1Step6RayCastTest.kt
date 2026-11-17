@@ -109,7 +109,7 @@ class Map1Step6RayCastTest {
         assertEquals("query refuses before the first update (no origin yet)", CellState.UNKNOWN, g.query(40.125f, 0.125f, -1.375f, 0L))
 
         g.update(pose, frame(6.5f)) // origin <- cell of (0, 0, -1.5)
-        val occC = floatArrayOf(6.125f, 0.125f, -1.375f)   // hit cell centre on the centre line
+        val occC = floatArrayOf(6.625f, 0.125f, -1.375f)   // hit cell centre on the centre line: the 6.5 m range ends in cell n[6.5,6.75) (was 6.125 — an arithmetic slip in the red-wall spec: that cell is 0.375 m in FRONT of the hit)
         val freeC = floatArrayOf(2.125f, 0.125f, -1.375f)   // corridor cell the walk marked FREE
         for (c in listOf(occC, freeC)) {
             val k = VoxelKeys.keyOf(g.cfg, c[0], c[1], c[2])
