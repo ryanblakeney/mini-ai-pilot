@@ -62,8 +62,27 @@ data class GridConfig(
     val minRayM: Float = 0.4f,                 // near-plane junk: trust nothing below this
     val minConf: Float = 0.3f,                 // conf gate: a pixel below this inserts nothing at all
     val raysX: Int = 64,
-    val raysY: Int = 36
-)
+    val raysY: Int = 36,
+    // ---- INT-1 live-map options (0.14.0-field). Every default below reproduces the old behaviour exactly. ----
+    /** Free-space carving stops here; a longer return only marks its END cell (cost no longer grows with range). Default = off. */
+    val farStartM: Float = Float.MAX_VALUE,
+    /** Beyond [farStartM] only every n-th ray (checkerboard) is cast: coarser far sampling. 1 = all rays. */
+    val farRayStride: Int = 1,
+    /** A cell becomes OCCUPIED only after this many hits from DIFFERENT updates within [hitWindowMs] (phantom-cell filter). 1 = off. */
+    val minHits: Int = 1,
+    val hitWindowMs: Long = 1000L,
+    /** Ground-plane filter (needs [RollingGrid.setGroundDown]): a hit whose end point is at/below `ground - (groundBandM + groundBandPerM * range)` is ground, not an obstacle. */
+    val groundBandM: Float = 0.4f,
+    val groundBandPerM: Float = 0.04f
+) {
+    companion object {
+        /**
+         * The phone's live map: 40 m reach (ring +-40 m N/E, +-30 m vertical), 15 m of free-space carving then end-cell-only
+         * hits on every second ray (keeps the update under the 20 ms budget), hits need 2 frames within 1 s.
+         */
+        fun live() = GridConfig(ringX = 320, ringY = 320, ringZ = 240, maxRayM = 40f, farStartM = 15f, farRayStride = 2, minHits = 2, hitWindowMs = 1000L)
+    }
+}
 
 /**
  * The rolling, forgetting 3-D memory grid (MAP-1). Ryan implements it in `RollingGrid.kt`;

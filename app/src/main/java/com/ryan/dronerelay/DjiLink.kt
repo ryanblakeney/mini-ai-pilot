@@ -64,6 +64,7 @@ class DjiLink(private val ctx: Context) : FlightLink {
     @Volatile private var vn = 0.0; @Volatile private var ve = 0.0; @Volatile private var vd = 0.0
     @Volatile private var batt = -1; @Volatile private var gimbal = 0.0
     @Volatile private var flying = false; @Volatile private var sats = 0
+    @Volatile private var usM = Double.NaN; @Volatile private var usUsed = false      // INT-1: ultrasonic height + 'being used' flag
     /** Raw video packets counted per second, for the on-screen "video alive" readout. */
     @Volatile var videoBytes = 0L
     private val videoListener = VideoFeeder.VideoDataListener { buf, size ->
@@ -120,6 +121,7 @@ class DjiLink(private val ctx: Context) : FlightLink {
                 flying = s.isFlying; sats = s.satelliteCount
                 homeSet = s.isHomeLocationSet; s.homeLocation?.let { homeLat = it.latitude; homeLon = it.longitude }
                 goingHome = s.isGoingHome; fmode = s.flightModeString ?: ""; motors = s.areMotorsOn()
+                runCatching { usUsed = s.isUltrasonicBeingUsed; usM = if (usUsed) s.ultrasonicHeightInMeters.toDouble() else Double.NaN }.onFailure { usUsed = false; usM = Double.NaN }
                 emit()
             }
             try { (p as? Aircraft)?.remoteController?.setHardwareStateCallback { hs ->
@@ -163,7 +165,7 @@ class DjiLink(private val ctx: Context) : FlightLink {
         // TODO(vision_pos): surface DJI vision-positioning availability on Telemetry.visionPos once a reliable 4.18 state source is chosen; stays false for now.
         lastTelemMs = System.currentTimeMillis()
         onTelemetry?.invoke(Telemetry(System.currentTimeMillis(), "dji", pitch, roll, yaw, lat, lon, alt, vn, ve, vd, batt, gimbal, flying, sats,
-            homeLat, homeLon, homeSet, goingHome, fmode, motors))
+            homeLat, homeLon, homeSet, goingHome, fmode, motors, ultrasonicM = usM, ultrasonicUsed = usUsed))
     }
 
     override fun disconnect() { codec?.cleanSurface(); codec = null; started = false }

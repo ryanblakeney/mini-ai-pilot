@@ -15,6 +15,8 @@ data class Telemetry(
     val homeLat: Double = 0.0, val homeLon: Double = 0.0, val homeSet: Boolean = false,
     val goingHome: Boolean = false, val flightMode: String = "", val motorsOn: Boolean = false,
     val visionPos: Boolean = false,
+    /** INT-1: downward ultrasonic/ToF height (m, slant to the ground below); NaN = no reading. Only meaningful while [ultrasonicUsed]. */
+    val ultrasonicM: Double = Double.NaN, val ultrasonicUsed: Boolean = false,
 )
 
 /**

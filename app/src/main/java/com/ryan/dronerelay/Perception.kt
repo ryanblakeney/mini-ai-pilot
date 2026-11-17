@@ -148,6 +148,9 @@ class DepthEstimator(ctx: Context) {
     private val norm = ObstacleGrid.Norm()
     var lastMs = 0L; private set
     var lastGrid: FloatArray? = null; private set
+    /** INT-1: private copy of the last raw model output (448x252, larger = closer) for the live 3-D map; set when [keepRaw]. */
+    @Volatile var lastDisparity: FloatArray? = null; private set
+    @Volatile var keepRaw = false
     private val W = 448; private val H = 252   // multiples of 14, 16:9
     val backend: String
     private val data = FloatArray(3 * W * H); private val flat = FloatArray(W * H)   // reused every run
@@ -174,6 +177,7 @@ class DepthEstimator(ctx: Context) {
             session.run(mapOf("pixel_values" to t)).use { r ->
                 val d = (r[0].value as Array<Array<FloatArray>>)[0]
                 for (y in 0 until H) System.arraycopy(d[y], 0, flat, y * W, W)
+                if (keepRaw) lastDisparity = flat.copyOf()
                 val (info, grid) = ObstacleGrid.reduce(flat, W, H, norm, System.currentTimeMillis())
                 lastGrid = grid; lastMs = (System.nanoTime() - t0) / 1_000_000
                 return info
@@ -228,6 +232,8 @@ class PerceptionEngine(private val ctx: Context, private val onLog: (String) -> 
     @Volatile var thermalLevel = 0
     val deepReid: Boolean get() = reid != null
     @Volatile var depthEnabled = true
+    /** INT-1 live 3-D map: called on the depth thread with a PRIVATE copy of the raw 448x252 model output, the frame's arrival time and the model's ms. */
+    @Volatile var onDepthRaw: ((FloatArray, Int, Int, Long, Long) -> Unit)? = null
     @Volatile var obstacle: ObstacleInfo? = null; private set
     @Volatile var lastDetMs = 0L; private set
     @Volatile var lastDepthMs = 0L; private set
@@ -320,7 +326,8 @@ class PerceptionEngine(private val ctx: Context, private val onLog: (String) -> 
                 if (!depthEnabled || f == null || f === last) { try { Thread.sleep(25) } catch (_: InterruptedException) {}; continue }
                 last = f
                 val t0 = System.currentTimeMillis()
-                try { obstacle = d.run(f); lastDepthMs = d.lastMs } catch (e: Throwable) { onLog("depth error: ${e.javaClass.simpleName}: ${e.message}"); Thread.sleep(500) }
+                d.keepRaw = onDepthRaw != null
+                try { obstacle = d.run(f); lastDepthMs = d.lastMs; d.lastDisparity?.let { raw -> onDepthRaw?.invoke(raw, 448, 252, f.tMs, d.lastMs) } } catch (e: Throwable) { onLog("depth error: ${e.javaClass.simpleName}: ${e.message}"); Thread.sleep(500) }
                 val spent = System.currentTimeMillis() - t0
                 if (spent < 250) try { Thread.sleep(250 - spent) } catch (_: InterruptedException) {}
             }

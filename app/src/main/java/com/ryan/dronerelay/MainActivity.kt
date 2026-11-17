@@ -1,5 +1,7 @@
 package com.ryan.dronerelay
 
+import com.ryan.dronerelay.live.LiveMap
+import com.ryan.dronerelay.live.WorldView
 import android.Manifest
 import android.app.AlertDialog
 import android.graphics.Bitmap
@@ -49,6 +51,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var distTv: TextView
     private lateinit var fenceTv: TextView
     private var hud: FlyHud? = null
+    private var worldViewV: WorldView? = null
     private var tac: TacticalHud? = null      // live tactical HUD over the video (fly layout only)
     private var mapPage: MapPage? = null
     private var showingMap = false
@@ -127,7 +130,7 @@ class MainActivity : AppCompatActivity() {
             }
             engine.focusId = pilot.targetId
             // Depth only matters while the app can move the aircraft (safety slow/stop) or Avoid is on: off otherwise = cooler phone, faster tracking.
-            engine.depthEnabled = pilot.engaged || pcLink?.engaged == true || pilot.avoid
+            engine.depthEnabled = pilot.engaged || pcLink?.engaged == true || pilot.avoid || LiveMap.wantsDepth()   // INT-1: the live map needs depth whenever the real aircraft flies
             overlay.tracks = tracks; overlay.dets = dets; overlay.targetId = pilot.targetId; overlay.goalFt = pilot.followFt
             tac?.let { th -> th.tracks = tracks; th.targetId = pilot.targetId; th.following = pilot.engaged && pilot.mode == Mode.FOLLOW }
             runOnUiThread {
@@ -139,11 +142,13 @@ class MainActivity : AppCompatActivity() {
             }
         }
         engine.start()
+        engine.onDepthRaw = { disp, w, h, t, ms -> LiveMap.onDepth(disp, w, h, t, ms) }     // INT-1 live map: raw relative depth (4 Hz max)
+        LiveMap.enabled = prefs.getBoolean("liveMap", true); LiveMap.worldView = prefs.getBoolean("worldView", false); LiveMap.recorder = recorder
 
         if (useFlyLayout) buildFlyHud() else buildLegacyUi()
         if (android.os.Build.VERSION.SDK_INT >= 29) runCatching {
             val tl = android.os.PowerManager.OnThermalStatusChangedListener { st ->
-                if (st != thermal) { thermal = st; engine.thermalLevel = st; Diag.d("perf", "phone thermal status $st (0 none, 2 moderate, 3 severe, 4+ critical)") }
+                if (st != thermal) { thermal = st; LiveMap.thermal = st; engine.thermalLevel = st; Diag.d("perf", "phone thermal status $st (0 none, 2 moderate, 3 severe, 4+ critical)") }
             }
             (getSystemService(POWER_SERVICE) as android.os.PowerManager).addThermalStatusListener(mainExecutor, tl)
             thermalListener = tl   // kept so onDestroy can unregister (leak-free activity recreate)
@@ -200,10 +205,16 @@ class MainActivity : AppCompatActivity() {
             recFrames = { toggleRecFrames() },
             autopilot = { autopilotTap() },
             battery = { openBatterySettings() },
+            worldView = { LiveMap.worldView = !LiveMap.worldView; prefs.edit().putBoolean("worldView", LiveMap.worldView).apply(); worldViewV?.show(LiveMap.worldView); refreshButtons() },
+            liveMap = { LiveMap.enabled = !LiveMap.enabled; prefs.edit().putBoolean("liveMap", LiveMap.enabled).apply(); log("live 3-D map: " + if (LiveMap.enabled) "ON" else "off"); refreshButtons() },
             framesMobile = { val v = !Uploads.framesOnMobile(this); prefs.edit().putBoolean("framesMobile", v).apply()
                 log("frame uploads on mobile data: " + if (v) "ON" else "off (Wi-Fi only)"); Uploads.kick(applicationContext); refreshButtons() }
         ))
         h.setVideo(video)
+        worldViewV = WorldView(this) { LiveMap.mapper.worldSnapshot(System.currentTimeMillis()) }.also { wv ->
+            video.addView(wv, FrameLayout.LayoutParams((360 * resources.displayMetrics.density).toInt(), (210 * resources.displayMetrics.density).toInt(), android.view.Gravity.TOP or android.view.Gravity.START)
+                .apply { topMargin = (118 * resources.displayMetrics.density).toInt(); leftMargin = (10 * resources.displayMetrics.density).toInt() })
+            wv.show(LiveMap.worldView) }
         // Wire the shared fields onto HUD widgets so every existing handler keeps working unchanged.
         hud = h
         h.onPanelOpen = { synchronized(logLock) { logTv?.text = logLines.joinToString("\n") } }
@@ -605,6 +616,8 @@ class MainActivity : AppCompatActivity() {
         recBtn.text = "Record: " + (if (recorder.recording) "ON" else "off") + (if (recorder.framesWanted) " (+f)" else "")   // (+f) = REC-1 frames armed
         recFramesBtn?.text = "Rec frames: " + if (recorder.framesWanted) "ON" else "off"
         hud?.panelFramesMobileBtn?.text = "Upload frames on mobile data: " + if (Uploads.framesOnMobile(this)) "ON" else "off"
+        hud?.panelWorldBtn?.text = "World view: " + if (LiveMap.worldView) "ON" else "off"
+        hud?.panelLiveBtn?.text = "Live 3-D map: " + if (LiveMap.enabled) "ON" else "off"
         hud?.panelBatteryBtn?.text = if (batteryUnrestricted()) "Battery: unrestricted (needed for background flight/uploads)" else "Battery: RESTRICTED - tap to allow background flight/uploads"
         boxesBtn.text = "Boxes: " + if (overlay.showBoxes) "ON" else "off"
         hud?.panelTacBtn?.text = "HUD: " + if (tac?.enabled_ == true) "ON" else "off"
@@ -770,6 +783,7 @@ class MainActivity : AppCompatActivity() {
             tex.visibility = View.VISIBLE; simImg.visibility = View.GONE
             DjiLink(applicationContext).also { d ->
                 dji = d
+                LiveMap.reset(); LiveMap.recorder = recorder; LiveMap.linked = true       // INT-1: a fresh map for each link
                 FlightService.start(this)                         // 0.13.19-field: persistent notification + STOP whenever the aircraft is linked
                 pilot.realGate = d.realGate                       // NS-N0 field build: DISARMED at every start
                 pilot.onRealRouteDone = { runOnUiThread { FlightService.notifyInfo(this, "Route done - hovering, take the sticks", "Autopilot released the aircraft at the end of the route."); refreshButtons() } }
@@ -781,6 +795,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 d.onYuv = yuv@{ fmt, buf, w, h ->
                     if (isFinishing || isDestroyed) return@yuv
+                    LiveMap.onYuv(buf, w, h)                               // INT-1: grey frame for parallax (cheap, Y plane only; runs off-screen too)
                     // REC-1: frame capture sits BEFORE the preview thermal skip so recording keeps its 5 Hz even when
                     // preview is throttled. frameMs is stamped at arrival (the SDK YUV callback carries no timestamp).
                     if (recorder.framesWanted && recorder.frames.gate()) {
@@ -817,6 +832,7 @@ class MainActivity : AppCompatActivity() {
         }
         l.onTelemetry = { t ->
             pilot.tele = t
+            if (l === dji) LiveMap.onTelemetry(t)                          // INT-1: real aircraft only
             updateCamRates(t)
             autoRecState.autoRecord(t)   // auto-record each flight (ownership lives in AutoRecordState)
             recorder.telemetry(t)

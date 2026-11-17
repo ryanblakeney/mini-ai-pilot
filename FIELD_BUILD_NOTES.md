@@ -1,3 +1,64 @@
+# Drone Relay 0.14.0-field (INT-1 "shadow mode": the live 3-D map on the phone)
+
+Branch `int1-shadow` (worktree `.worktrees/int1`) from `ns-n0-realflight` (0.13.23-field). Local only, not pushed, not installed.
+**SHADOW ONLY: nothing in the live-map code has a command channel to the aircraft.** The real autopilot is exactly 0.13.23 (relative obstacle guard OFF by default).
+
+## What it is
+Ryan's end goal: build the 3-D world ON THE PHONE while the drone flies (monocular depth + parallax from the drone's own motion) so a later pilot can avoid obstacles in metres.
+```
+camera (offscreen decoder, any screen state) -> depth ONNX (relative, <= 4 Hz, own thread)
+   + parallax grey frames (10 fps) + DJI velocity/pose + ultrasonic height
+   -> metric scale (affine 1/z = a*disp + b, ground pairs + PARALLAX-2 pairs, Theil-Sen, smoothed) -> depth in metres
+   -> RollingGrid (live config) -> speckle-filtered occupancy -> shadow planner (PLAN-3Da) -> World view + REC-1 lines
+```
+Runs under `FlightService` (`LiveMap.start/stop`), so it keeps running with the app off-screen. Toggles in Settings (> "3-D map"): "Live 3-D map" (default ON while the real aircraft is airborne) and "World view" (display only, default OFF).
+
+## What was merged (each piece's tests stay green)
+- `:pilot` Gradle module (PILOT-CORE / PLAN-3Da / PLAN-3D, from `wt/plan3d`): 147 tests green + 11 new. App depends on it (`implementation project(':pilot')`).
+- PARALLAX-2 (`parallax2-spike`): estimator + fusion + fixtures; OpenCV 4.10 (arm64-v8a only) for the app, openpnp OpenCV for the JVM tests. APK grows ~+25 MB.
+- MAP-1 (`map1-spike`): fixtures + the real-flight replay harness; the grid (VoxelKeys, CameraRays, RollingGrid) is the one in `:pilot`.
+- REC-1 (already in the branch).
+
+## The three problems from the real-flight run (MAP1_REAL_20261117.md), in order
+a) **Horizon**: `GridConfig.live()` = 40 m ray cap (was 15), window +-40 m N/E and +-30 m up/down (was +-15 / +-5). Free space is carved only to 15 m; beyond that only the END cell is marked and only every second ray is cast (cost no longer grows with range). Far, unseen space stays UNKNOWN (never "free"). Default `GridConfig()` is unchanged (all old tests).
+b) **Phantom cells**: (1) ground-plane filter: hits at/below `ground - (0.4 m + 0.04 m/m * range)` are ground, not obstacles (ground height from the ultrasonic when in use, else take-off level, logged); (2) a cell becomes occupied only after **2 hits from different frames within 1 s**; (3) range-aware **speckle filter** (an occupied cell needs a neighbour within ceil(range/5 m) cells, 1..8; far returns are sparse so the radius grows). Real obstacles are not removed by these in the synthetic tests; the replay numbers are below.
+c) **Camera pitch** = the live **gimbal pitch** from telemetry (was a constant). Aircraft pitch/roll and the gimbal are both logged in every `st` line so the real relation can be checked (the gimbal read exactly 0.0 for the whole of today's flight; aircraft pitch 0-4 deg is NOT applied: unverified).
+
+## Metric scale (the part most likely to be wrong in the field)
+The phone model is RELATIVE (larger = closer, unknown scale AND shift). Inverse planar depth is fitted as `1/z = a*disp + b` from pairs with known truth: (1) GROUND pairs: rays that dip >= 8.6 deg meet flat ground at `height / sin(dip)` (height = `getUltrasonicHeightInMeters` when `isUltrasonicBeingUsed`, 0.1-8 m; otherwise, flagged "takeoff", the height above take-off up to 12 m: assumes a flat yard); (2) PARALLAX-2 points (metric from the DJI velocity integrated over a 0.7 s window; run ~1 Hz on its own thread against the depth frame at the START of the window). Robust Theil-Sen fit, residual gate 35 %, EMA smoothing, a single outlier fit is not believed, a fit older than 10 s expires. **No fit = no mapping** ("UNSCALED" on the World view, nothing written to the grid).
+Video-vs-telemetry lag assumed 200 ms (pose is taken at frame arrival - 200 ms); not measured on this phone yet (NS-N0 yaw-step test).
+
+## World view (Settings > World view, display only, 2 Hz Canvas)
+Top-down heading-up occupancy (10/20/40 m rings, height colours, aircraft, planned path green, safe backup orange), side strip along the heading (ahead x height, metre ticks) and the readout "nearest: 12.3 m ahead  w 0.5  h 4.0 (top +0.8 m)", speed, stop distance, planner verdict.
+
+## Shadow planner
+PLAN-3Da (`PilotPlanner` + RYAN-A* + RYAN-SAFE, speed range up to 3 m/s) runs every 500 ms on the speckle-filtered live map, goal = 25 m ahead at the current height. It logs what it WOULD command (body-frame fwd/right/down/yaw), behaviour (CRUISE/LOOK/STUCK/ARRIVE), clearance ahead in metres (corridor 0.4 m + 3 % of range), stop distance = v*0.4 + v^2/(2*2), "would brake", backup-safe. A unit test asserts none of the live classes references a flight link/pilot/command sink.
+
+## REC-1 additions (all in the flight file, so the upload queue carries them)
+`k:"g"` grid snapshot every 2 s (speckle-filtered occupied cells within 40 m as flat cell indices n,e,d at 0.25 m, nearest 3000), `k:"st"` per-stage ms (+ occupied, ground-filtered, pending, pitch/roll/gimbal/yaw, pose lag), `k:"ps"` scale (a, b, n, residual, ground/parallax pair counts, unscaled flag, ground source), `k:"pr"` parallax run (points, pairs, ms), `k:"sp"` shadow decision; telemetry lines now carry `us` (ultrasonic m or null) and `usu`.
+
+## Replay of today's flight (flight_20261117_143609, JVM on sable, NOT the Fold 7)
+Command: `LIVE_REPLAY_DIR=~/dji-relay-logs/flights/flight_20261117_143609 ./build.sh :app:testDebugUnitTest --tests '*LiveReplayTest'` (env-gated; runs the phone's quantised DA-V2 ONNX on the JVM, the grey frames through PARALLAX-2, the scale fit, the live grid and the shadow planner). 507 depth frames at ~2 Hz over the whole recording (take-off, 5 autopilot routes, landing). Full text: `~/.hermes/plans/fpv-vision/INT1_REPLAY_20261117_full_summary.txt`.
+- **ms per stage, JVM on sable, median / p95 (NOT the Fold 7):** depth model 102 / 120, scale fit 0 / 0, **grid update 3 / 4**, shadow planner 9 / 12 (every 500 ms), whole pipeline without the model 13 / 16. Synthetic worst case (60 frames, mixed near/far): grid median 2 ms, max 11 ms. The 20 ms grid budget has ~5x headroom on the JVM; the phone is typically 3-5x slower on this kind of code, so it is tight but not unreasonable. Not measured on the phone.
+- **Scale (the weak point):** 506/507 frames got a fit, but ALL from the "ground at take-off level" fallback: this recording has no ultrasonic data (older build) and PARALLAX-2 returned **0 points in all 306 runs** (the routes are slow, 0.7 m/s waypoint speed, hover and yaw: little lateral baseline; also the recording is 5 fps vs 10 fps on the phone). The fit's slope `a` drifted from 0.077 at take-off to 0.03-0.05 later (residual only 2-18 %): the model output of the same yard changed relative to the "flat ground at take-off height" assumption, i.e. the scale is NOT stable under this assumption. Treat all metric numbers from this replay as unverified.
+- **Horizon:** the farthest occupied cell was only 14.3 m from the flight path (the old run was capped at 15 m). The code now allows 40 m, but with this scale far surfaces map nearer than they are or are not persisted: **the 40 m reach is NOT demonstrated on real data yet.** It is demonstrated on the synthetic wall at 30 m (JVM test).
+- **Phantom cells: NOT solved.** Occupied cells within 5 m of the flight path: 333, of them 292 at 1-6 m above take-off (the unfiltered MAP-1 replay: 351 / 30 within 3 m). The ground band, 2-hit persistence and speckle filters did not remove them. Either they are real (tree/hedge edges at the yard border within 5 m of some routes) or they are depth-scale error; this recording cannot tell. Needs ultrasonic + a surveyed object.
+- **Shadow planner:** 506 decisions; behaviours STUCK 472, CRUISE 29, LOOK 5; WOULD BRAKE 0; "no safe backup" 472; median clearance ahead 9.7 m. STUCK on 93 % of cycles means the live map around the aircraft is too occupied/unknown for PLAN-3Da's known-free rule: another symptom of the same two problems (phantoms, scale). It is shadow only, so nothing flew on it.
+- **Pitch/gimbal:** the gimbal read 0.0 throughout; aircraft pitch -0.3..2.7 deg, roll small. Both are now in every `st` line.
+
+
+## Props-off, carry-by-hand test checklist (do this before any flight with this build)
+1. Install; open the app; connect the Aircraft. Settings > "3-D map": Live 3-D map must read ON, World view off. Battery row should say unrestricted.
+2. Props OFF. Remote on, aircraft on, GPS >= 10 sats if outdoors. Settings > World view: ON. The panel appears top-left; it says "no aircraft position yet" until GPS is good, then "UNSCALED".
+3. Carry the aircraft by hand outdoors in a yard, camera forward, gimbal level or slightly down, walking ~1 m/s for 30 s, holding it ~1.5-2 m up. (The depth model only runs while the aircraft reports "flying", so hold the props-off aircraft the way you flew it, or turn on the FC simulator OFF and just look at whether "flying" shows: if it never shows flying, the live map will not start: tell me.)
+4. Watch: "UNSCALED" should become "scale n=..." within ~10-20 s if the ultrasonic is in use (aircraft within ~5 m of the ground) or after a few parallax runs while walking. Occupied cells should appear as you approach a fence/tree/house; "nearest: ... m ahead" should roughly match a tape measure (note the error, do not trust it yet). Ground should NOT fill with cells. Check there is no wall of phantom cells within 5 m in an open yard.
+5. Switch to another app for 20 s and back: the map and recording must continue (no new file), the notification stays.
+6. Walk toward a wall: "WOULD BRAKE" should show when the wall is inside v*0.4 + v^2/4 + 1 m. The aircraft is not commanded either way.
+7. Stop: Settings > Record flight file; after it uploads, the lab can replay the `g`/`st`/`ps`/`sp` lines. Log lines to look for (app.log): `[live] stages ms: depth .. scale .. grid .. plan .. total ..` every 5 s (the Fold 7 numbers we do not have yet), `[live] parallax: n points -> n scale pairs`.
+8. Only after this passes props-off: nothing changes for flying; the autopilot behaves exactly as 0.13.23.
+
+
+---
 # Drone Relay 0.13.23-field (see below for earlier changes)
 
 ## What 0.13.23-field changed (on top of 0.13.22-field, which was already committed on this branch by another session)

@@ -82,7 +82,7 @@ class Recorder(private val ctx: Context, private val onLog: (String) -> Unit,
         latestTele = t   // REC-1: frames always sync to the LATEST sample, even sub-90 ms ones
         if (!recording || t.tMs - lastTele < 90) return   // ~10 Hz is plenty
         lastTele = t.tMs
-        line("""{"k":"t","t":${t.tMs},"pitch":${t.pitch},"roll":${t.roll},"yaw":${t.yaw},"lat":${t.lat},"lon":${t.lon},"alt":${t.altM},"vn":${t.velN},"ve":${t.velE},"vd":${t.velD},"batt":${t.batteryPct},"gimbal":${t.gimbalPitch},"flying":${t.flying},"sats":${t.sats},"mode":"${t.flightMode}"}""")
+        line("""{"k":"t","t":${t.tMs},"pitch":${t.pitch},"roll":${t.roll},"yaw":${t.yaw},"lat":${t.lat},"lon":${t.lon},"alt":${t.altM},"vn":${t.velN},"ve":${t.velE},"vd":${t.velD},"batt":${t.batteryPct},"gimbal":${t.gimbalPitch},"flying":${t.flying},"sats":${t.sats},"us":${if (t.ultrasonicM.isFinite()) t.ultrasonicM.toString() else "null"},"usu":${t.ultrasonicUsed},"mode":"${t.flightMode}"}""")
     }
     fun command(now: Long, mode: String, proposed: VelCmd, sent: VelCmd, why: List<String>) {
         if (!recording) return
@@ -92,6 +92,8 @@ class Recorder(private val ctx: Context, private val onLog: (String) -> Unit,
         if (!recording) return
         line("""{"k":"s","t":${System.currentTimeMillis()},"lx":$lx,"ly":$ly,"rx":$rx,"ry":$ry}""")
     }
+    /** INT-1 live-map lines (k:'g' grid snapshot, 'st' stage ms, 'ps' parallax scale, 'sp' shadow-planner decision): already-built JSON, written only while recording. */
+    fun live(jsonLine: String) { if (recording) line(jsonLine) }
     fun event(kind: String, info: String) { line("""{"k":"e","t":${System.currentTimeMillis()},"e":"$kind","i":"${info.replace("\"", "'")}"}""") }
     /** Dev bench FC-simulator lifecycle: start / start-fail / stop with SDK latency, for the plant model. */
     fun simEvent(kind: String, latencyMs: Long, detail: String) { line("""{"k":"sim","t":${System.currentTimeMillis()},"kind":"$kind","latencyMs":$latencyMs,"detail":"${detail.replace("\"", "'")}"}""") }

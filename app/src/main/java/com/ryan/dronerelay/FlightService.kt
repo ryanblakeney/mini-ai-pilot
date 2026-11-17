@@ -1,5 +1,6 @@
 package com.ryan.dronerelay
 
+import com.ryan.dronerelay.live.LiveMap
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -72,6 +73,7 @@ class FlightService : Service() {
         }
         ensureChannel()
         running = true
+        LiveMap.start()                     // INT-1: the live 3-D map (shadow planner only) runs under the service, so it survives app switches
         if (!fgStarted) startFg()          // a repeat start (every upload kick) must NOT re-post the notification
         updateWake()
         Uploads.kick(this)                  // 0.13.20-field: the upload worker runs inside this foreground service
@@ -143,5 +145,5 @@ class FlightService : Service() {
             .build()
     }
 
-    override fun onDestroy() { running = false; h.removeCallbacks(poll); runCatching { wake?.release() }; wake = null; super.onDestroy() }
+    override fun onDestroy() { LiveMap.stop(); running = false; h.removeCallbacks(poll); runCatching { wake?.release() }; wake = null; super.onDestroy() }
 }
