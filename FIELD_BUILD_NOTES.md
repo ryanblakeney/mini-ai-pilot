@@ -91,3 +91,9 @@ See the result block at the bottom of this file (filled in after the build).
 6. Practice the release first: with the aircraft hovering under app control, nudge a stick: it must hand control back at once. Then re-arm.
 7. Fly the route. When it ends, control is released and the aircraft hovers: land by remote.
 8. Any doubt: STOP on screen, or just move a stick, or the remote's flight-mode switch. Recording uploads to ~/dji-relay-logs/flights/.
+
+## Test + build results (2026-11-17 13:41 CT)
+- Full JVM suite via `./build.sh :app:testDebugUnitTest` (the repo's memory-capped gradle wrapper): **283 tests, 0 failures, 0 errors, 0 skipped**; 64 of them are the new `RealFlightGateTest` (every arm condition incl. boundaries, every auto-disarm, stickiness, caps, plan checks, "disarmed + sim off => nothing permitted").
+- APK: `~/projects/dji-relay/apks/DroneRelay-0.13.17-field.apk` (132.9 MB, versionName 0.13.17-field, versionCode 26111713 > the installed 0.13.16, so it upgrades in place; 3 ONNX models bundled; sha256 8543764b...).
+- Commit `0dd290f` on branch `ns-n0-realflight` (local, not pushed, master untouched).
+- Delivery (NOT done): the project's usual way is `~/projects/sable-messenger/labd/sable-notify -f <apk> "[icon:app]\n<text>"` (Messenger file link to the Fold 7); `adb install -r apks/DroneRelay-0.13.17-field.apk` is the alternative. Same package id, so it replaces 0.13.16 and keeps settings.
