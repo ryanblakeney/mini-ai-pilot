@@ -188,6 +188,16 @@ class PilotPlanner(
                     rejContact++
                     continue
                 }
+                // FIX D1 (t_bd5a3add smoke 2, seed 5000): the braking line emitted as `backup`
+                // must honor the SAME envelope as the motion polyline. Every chosen polyline
+                // there kept >= 0.65 true clearance but the committed backup braked past a thin
+                // pole at 0.60 m — RyanSafeCheck only demands a 0.3 m known-FREE centre corridor,
+                // so the envelope leaked through the backup leg. Same CrashEnvelope semantics
+                // (OCC cell VOLUMES), same sampling convention (polyline points), same counter.
+                if (!CrashEnvelope.polylineClear(grid, backupLine(pc, vn, ve), cfg.crashContactM, nowMs, cfg.cell)) {
+                    rejContact++
+                    continue
+                }
             }
             if (!backup.backupSafe(grid, pc.north, pc.east, pc.down, vn, ve, vD, nowMs)) {
                 rejBackup++

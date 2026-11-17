@@ -52,7 +52,7 @@ import kotlin.system.exitProcess
  * socket. Verdicts per seed: arrived / crashed / stuck / lost (see VerdictMonitor).
  *
  * Usage: Plan3dEval [--seeds 5000-5031,6000-6002] [--sim-host h[:p]] [--scenes <json>]
- *                   [--out-dir plan3d_eval] [--max-s 180] [--dry]
+ *                   [--out-dir plan3d_eval] [--max-s 180] [--plan-contact-m 0.95] [--dry]
  * Exit 0 even on seed failures (it is an eval); non-zero only for connect/infra failures.
  */
 
@@ -108,6 +108,13 @@ fun main(args: Array<String>) {
     val scenesPath = SimpleArgs.str(parsed, "scenes", "/home/ryan/projects/mini-ai-pilot/pilot/nav1r/plan3d_scenes.json")
     val outDir = File(SimpleArgs.str(parsed, "out-dir", "plan3d_eval")).apply { mkdirs() }
     val maxMs = (SimpleArgs.float(parsed, "max-s", 180f) * 1000L).toLong()
+    // FIX D2: PLANNING margin > verdict margin. The verdict (VerdictMonitor CRASH_MARGIN_M 0.65)
+    // judges the TRUE pose against the TRUE box AABBs, but the Blocks controller under-executes
+    // MoveByVelocity (0.22-0.31 m/s achieved vs 0.47 commanded), yaw co-ticks skew the realized
+    // track by ~0.3-0.5 m and 0.25 m grid quantization adds map-vs-truth error (smoke 3: committed
+    // polylines kept >= 0.79 yet the drone came to rest 0.61 m from the pole). The planner therefore
+    // plans at 0.65 + ~0.30 tracker/quantization buffer = 0.95 by default; the verdict stays 0.65.
+    val planContactM = SimpleArgs.float(parsed, "plan-contact-m", 0.95f)
     val dry = parsed["dry"] == "true"
     val seeds = try {
         if (parsed.containsKey("seeds")) parseSeedSpec(parsed["seeds"]!!) else (5000..5031).toList()
@@ -180,7 +187,7 @@ fun main(args: Array<String>) {
     for (seed in seeds) {
         val scene = scenes[seed]
         if (scene == null) { println("[seed $seed] SKIP no scene in $scenesPath"); continue }
-        val r = runSeed(seed, scene, send, sink, latestDepth, latestPose, sReplies, readerLost, outDir, maxMs, dry)
+        val r = runSeed(seed, scene, send, sink, latestDepth, latestPose, sReplies, readerLost, outDir, maxMs, dry, planContactM)
         results.add(r)
         val v = r.getString("verdict")
         counts[v] = (counts[v] ?: 0) + 1
@@ -224,7 +231,7 @@ private fun runSeed(
     latestDepth: AtomicReference<Pair<com.ryan.dronerelay.pilot.map.DepthFrame, Long>?>,
     latestPose: AtomicReference<PoseTrue?>,
     sReplies: ConcurrentLinkedQueue<JSONObject>, readerLost: AtomicBoolean,
-    outDir: File, maxMs: Long, dry: Boolean,
+    outDir: File, maxMs: Long, dry: Boolean, planContactM: Float,
 ): JSONObject {
     val row = JSONObject().put("seed", seed)
     fun done(verdict: String, reason: String, extra: JSONObject.() -> Unit = {}): JSONObject {
@@ -258,6 +265,7 @@ private fun runSeed(
         if (it.length() == 3) doubleArrayOf(it.getDouble(0), it.getDouble(1), it.getDouble(2)) else null
     }
     println("[seed $seed] scene loaded obstacles=${boxes.size} d_goal=${scene.dGoalM}" +
+        " plan_margin_m=%.2f verdict_margin_m=%.2f".format(planContactM, CRASH_MARGIN_M) +
         (startNED?.let { " start=[%.1f,%.1f,%.1f]".format(it[0], it[1], it[2]) } ?: ""))
     if (dry) return done("dry", "dry")
 
@@ -341,12 +349,12 @@ private fun runSeed(
     // fits the 16 s LOOK window (= stuckTimeoutS, so STUCK never interrupts a scan); the initial
     // CRUISE stall before LOOK is lookTimeoutS = 4 s. Defaults stay frozen in PlanConfig; only
     // this eval runner overrides them. SafetyLayer maxYaw = 30 deg/s, so 25 passes unclipped.
-    // crashContactM = 0.65 (round 6): committed primitives must keep the twin's DRONE_CONTACT_M
-    // from OCC cell centres — the eval verdict counts any true pose point within 0.65 m of a
-    // spawned box AABB as a crash, and pre-envelope paths grazged boxes at 0.1-0.7 m (seeds
-    // 5000-5003). Coverage caveat: cell-centre clearance overstates true-surface clearance by
-    // <= ~0.18 m at cell-tiled corners (see CrashEnvelope docs).
-    val planner = PilotPlanner(grid, PlanConfig(lookTimeoutS = 4.0f, stuckTimeoutS = 16.0f, lookYawRateDps = 25.0f, crashContactM = 0.65f),
+    // crashContactM = PLAN margin (FIX D2, --plan-contact-m, default 0.95): committed motion AND
+    // backup polylines must keep this from OCC space. Larger than the verdict's 0.65 (CRASH_MARGIN_M
+    // below, unchanged) because the controller realizes ~0.3-0.5 m of error the plan cannot see.
+    // Coverage caveat: cell-volume clearance overstates true-surface clearance by the sub-cell
+    // mapping quantisation (see CrashEnvelope docs) — the buffer absorbs it too.
+    val planner = PilotPlanner(grid, PlanConfig(lookTimeoutS = 4.0f, stuckTimeoutS = 16.0f, lookYawRateDps = 25.0f, crashContactM = planContactM),
         RyanAstar(), RyanSafeCheck()) { System.currentTimeMillis() }
     // ---- diag instrumentation: own A* instance (scratch state independent of the planner's) ----
     val diagAstar = RyanAstar()

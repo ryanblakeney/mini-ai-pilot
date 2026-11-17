@@ -51,7 +51,7 @@ data class PlanConfig(
     val yawBinDeg: Float = 15.0f,
     // --- crash-contact envelope (round 6; ADDITIVE, default 0 = gate OFF so frozen tests
     //     keep byte-identical behaviour; the PLAN-3D eval runner sets 0.65 = twin DRONE_CONTACT_M) ---
-    val crashContactM: Float = 0f,             // committed primitive polylines must keep this much clearance from OCCUPIED cell centres (CrashEnvelope)
+    val crashContactM: Float = 0f,             // committed primitive polylines AND their backup braking lines must keep this much clearance from OCCUPIED cell volumes (CrashEnvelope)
     // --- behaviour timeouts / gates ---
     val lookTimeoutS: Float = 3.0f,              // LOOK after 3 s stalled
     val stuckTimeoutS: Float = 3.0f,             // STUCK after 3 s with no valid candidate
