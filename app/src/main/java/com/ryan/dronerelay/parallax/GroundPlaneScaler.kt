@@ -43,8 +43,9 @@ class GroundPlaneScaler(val cfg: GridConfig = GridConfig(), private val scaler: 
      *  frame at that pixel, parallax = geometric ground range h / dz. Empty when
      *  the reading is not [usable] or the pose is invalid. */
     fun scalePairs(pose: GridPose, frame: DepthFrame, us: UltrasonicSource): List<ScalePair> {
-        if (!usable(us) || !pose.valid) return emptyList()
-        val h = us.heightM!!
+        if (!pose.valid) return emptyList()
+        val h = us.heightM
+        if (!(us.isBeingUsed && h != null && h.isFinite() && h in HEIGHT_MIN_M..HEIGHT_MAX_M)) return emptyList()
         val dirs = CameraRays.directions(pose, frame, cfg)
         val out = ArrayList<ScalePair>()
         for (ri in 0 until cfg.raysY) {

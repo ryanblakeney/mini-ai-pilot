@@ -127,6 +127,14 @@ class ParallaxV2Estimator : ParallaxEstimator {
         poses: List<PoseSample>,
         intrinsics: Intrinsics,
     ): List<ParallaxPoint> {
+        // Input guard: invert3(K) uses require(det > 1e-12) and estimateInner's
+        // try is try/finally (no catch), so degenerate Intrinsics or tiny frames
+        // must degrade to empty output, not throw out of the public API.
+        if (!(intrinsics.fx > 0.0) || !intrinsics.fx.isFinite() ||
+            !(intrinsics.fy > 0.0) || !intrinsics.fy.isFinite()
+        ) return emptyList()
+        val f0 = frames.firstOrNull()
+        if (f0 == null || f0.width < 2 || f0.height < 2) return emptyList()
         val tStart = System.nanoTime()
         try {
             return estimateInner(frames, poses, intrinsics)
@@ -196,7 +204,6 @@ class ParallaxV2Estimator : ParallaxEstimator {
             val p0u = ArrayList<Double>()
             val p0v = ArrayList<Double>()
             val p0jit = ArrayList<Int>()
-            val p0base = ArrayList<Int>()
             val corners = MatOfPoint()
             try {
                 Imgproc.goodFeaturesToTrack(mats[0], corners, MAX_CORNERS, QUALITY, MIN_DISTANCE)
@@ -215,7 +222,6 @@ class ParallaxV2Estimator : ParallaxEstimator {
                         ) {
                             if (d == 0.0) baseIdx = p0u.size
                             p0u.add(x); p0v.add(y); p0jit.add(if (d == 0.0) 0 else 1)
-                            p0base.add(if (baseIdx >= 0) baseIdx else p0u.size - 1)
                         }
                     }
                 }
@@ -249,7 +255,7 @@ class ParallaxV2Estimator : ParallaxEstimator {
                     var uu = EDGE_MARGIN
                     while (uu < w - 1 - EDGE_MARGIN) {
                         if (!covered(uu, vv)) {
-                            p0u.add(uu); p0v.add(vv); p0jit.add(2); p0base.add(p0u.size - 1)
+                            p0u.add(uu); p0v.add(vv); p0jit.add(2)
                             occ.add((Math.floor(uu / cell).toLong() shl 32) or
                                 Math.floor(vv / cell).toLong())
                         }

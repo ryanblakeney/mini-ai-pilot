@@ -95,6 +95,5 @@ tasks.configureEach { t ->
         try { t.kotlinOptions.noJdk = false } catch (Throwable ignored) { }
         def cur = (t.kotlinOptions.freeCompilerArgs ?: []) as List
         t.kotlinOptions.freeCompilerArgs = cur + ["-jdk-home=${jdk}"]
-        println "P2FIX ${t.name} noJdk=" + t.kotlinOptions.noJdk + " args=" + t.kotlinOptions.freeCompilerArgs
     }
 }
