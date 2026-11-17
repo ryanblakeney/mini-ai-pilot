@@ -66,5 +66,5 @@ object Kf {
     fun predictor(
         config: KfConfig = KfConfig(),
         clock: () -> Long = System::currentTimeMillis,
-    ): TargetStatePredictor = PlaceholderKf(config, clock)
+    ): TargetStatePredictor = CvKalmanPredictor(config, clock)
 }
