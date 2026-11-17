@@ -1,4 +1,20 @@
-# Drone Relay 0.13.19-field (NS-N0 FIELD BUILD, one-button AUTOPILOT, keeps working off-screen)
+# Drone Relay 0.13.20-field (NS-N0 FIELD BUILD, one-button AUTOPILOT, keeps working off-screen)
+
+## What 0.13.20-field changed (phone bug 14:21: Samsung froze the app in the background mid-upload; aircraft not linked, so no service)
+- `FlightService` now runs whenever ANY of these holds: upload queue non-empty (or worker busy), recording, aircraft linked, armed
+  (`AppLifecycle.serviceNeeded`, tested). It stops when all are idle. The upload worker is started by / runs under it
+  (`Uploads.kick` starts the service; the service kicks the worker and re-kicks a blocked queue every ~60 s while up).
+- Foreground-service types: `connectedDevice` for flight, `dataSync` for uploads (manifest `connectedDevice|dataSync` +
+  FOREGROUND_SERVICE_DATA_SYNC; re-declared when the state flips). targetSdk is 33, so the Android 14 type rules are not enforced
+  yet, but the types are already right. Wake lock while flying, armed, recording or uploading.
+- Notification: "Uploading n files" (title "Drone Relay is uploading") when only uploading; flight status otherwise (+ "uploading n files").
+- One-time prompt (first launch) to exempt the app from battery optimisation (REQUEST_IGNORE_BATTERY_OPTIMIZATIONS), and a Settings row
+  "Battery: unrestricted (needed for background flight/uploads)" / "Battery: RESTRICTED - tap ..." that opens the system page.
+  Samsung's own "Sleeping apps / Deep sleeping apps" list is separate: Ryan should make sure Drone Relay is not on it.
+- JobScheduler fallback kept. Tests: 332, 0 failures (AppLifecycleTest +3: service-needed truth table, service types, notification text).
+- APK `apks/DroneRelay-0.13.20-field.apk`.
+
+# 0.13.19-field
 
 ## What 0.13.19-field changed (on top of 0.13.18-field, described below)
 1. **Altitude.** Arm at >= 1.5 m (was 2 m). Release only below **1.0 m sustained 0.5 s** (baro noise / a dip at Ryan's 2-2.8 m hover no

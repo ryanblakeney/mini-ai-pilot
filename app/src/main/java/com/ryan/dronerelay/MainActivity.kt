@@ -87,6 +87,7 @@ class MainActivity : AppCompatActivity() {
         pilot = Pilot({ s -> Diag.d("pilot", s); runOnUiThread { log(s) } }, { refreshButtons() })
         // 0.13.19-field: the service runs whenever the aircraft is linked or anything is in progress (AppLifecycle), light when idle
         FlightService.active = { AppLifecycle.serviceNeeded(lifeState()) || awaitingTakeoff }
+        FlightService.flightState = { lifeState().let { if (awaitingTakeoff) it.copy(engaged = true) else it } }
         FlightService.needsWake = { AppLifecycle.wakeLockNeeded(lifeState()) || awaitingTakeoff }
         FlightService.onTaskGone = {
             // swiped away / force stop: zero + release (the aircraft hovers on its own), close the recording; the queue is on disk
@@ -102,6 +103,7 @@ class MainActivity : AppCompatActivity() {
         recorder.framesWanted = prefs.getBoolean("recframes", false)   // REC-1: frames off by default
         Uploads.onLog = { s -> runOnUiThread { log(s) } }    // 0.13.19-field: one persistent upload queue (logs + frames), process-wide
         Uploads.kick(applicationContext)                      // resume whatever the server has not confirmed (survives app/process restarts)
+        batteryPromptOnce()
         autoRecState = AutoRecordState(isRecording = { recorder.recording }, start = { recorder.start() }, stop = { recorder.stop() }, onLog = { s -> runOnUiThread { log(s) } })
         pilot.recorder = recorder
         pilot.followFt = prefs.getFloat("followFt", 15f)
@@ -196,6 +198,7 @@ class MainActivity : AppCompatActivity() {
             tacHud = { toggleTacHud() },
             recFrames = { toggleRecFrames() },
             autopilot = { autopilotTap() },
+            battery = { openBatterySettings() },
             framesMobile = { val v = !Uploads.framesOnMobile(this); prefs.edit().putBoolean("framesMobile", v).apply()
                 log("frame uploads on mobile data: " + if (v) "ON" else "off (Wi-Fi only)"); Uploads.kick(applicationContext); refreshButtons() }
         ))
@@ -601,6 +604,7 @@ class MainActivity : AppCompatActivity() {
         recBtn.text = "Record: " + (if (recorder.recording) "ON" else "off") + (if (recorder.framesWanted) " (+f)" else "")   // (+f) = REC-1 frames armed
         recFramesBtn?.text = "Rec frames: " + if (recorder.framesWanted) "ON" else "off"
         hud?.panelFramesMobileBtn?.text = "Upload frames on mobile data: " + if (Uploads.framesOnMobile(this)) "ON" else "off"
+        hud?.panelBatteryBtn?.text = if (batteryUnrestricted()) "Battery: unrestricted (needed for background flight/uploads)" else "Battery: RESTRICTED - tap to allow background flight/uploads"
         boxesBtn.text = "Boxes: " + if (overlay.showBoxes) "ON" else "off"
         hud?.panelTacBtn?.text = "HUD: " + if (tac?.enabled_ == true) "ON" else "off"
         trackBtn.text = "Track: " + if (overlay.showTrack) "ON" else "off"
@@ -926,8 +930,25 @@ class MainActivity : AppCompatActivity() {
         // (0.13.19-field: the PC link is NOT stopped here any more; it keeps its own 1 s watchdog)
     }
     /** Back on screen: same Activity instance, so the UI simply reattaches to the running pilot/recorder/links. No re-arm, no restart. */
-    override fun onResume() { super.onResume(); mapPage?.resumeMap(); Diag.d("bg", "back on screen: " + AppLifecycle.onReturn(lifeState()).joinToString()); refreshButtons() }
+    override fun onResume() { super.onResume(); mapPage?.resumeMap(); if (Uploads.serviceWanted()) FlightService.start(this); Diag.d("bg", "back on screen: " + AppLifecycle.onReturn(lifeState()).joinToString()); refreshButtons() }
 
-    private fun lifeState() = AppLifecycle.State(linked = dji != null && link === dji, engaged = pilot.engaged || pcLink?.engaged == true, recording = recorder.recording)
+    private fun lifeState() = AppLifecycle.State(linked = dji != null && link === dji, engaged = pilot.engaged || pcLink?.engaged == true,
+        recording = recorder.recording, uploading = Uploads.serviceWanted(), armed = dji?.realGate?.armed == true)
+
+    // ---- 0.13.20-field: battery optimisation (Samsung freezes background apps: flight + uploads need "unrestricted")
+    private fun batteryUnrestricted(): Boolean = runCatching { (getSystemService(POWER_SERVICE) as android.os.PowerManager).isIgnoringBatteryOptimizations(packageName) }.getOrDefault(false)
+    private fun openBatterySettings() {
+        val i = if (!batteryUnrestricted()) android.content.Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, android.net.Uri.parse("package:$packageName"))
+                else android.content.Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+        runCatching { startActivity(i) }.onFailure { runCatching { startActivity(android.content.Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) } }
+    }
+    /** One-time prompt on first launch of 0.13.20-field (only if not already exempt). */
+    private fun batteryPromptOnce() {
+        if (batteryUnrestricted() || prefs.getBoolean("battPrompted", false)) return
+        prefs.edit().putBoolean("battPrompted", true).apply()
+        AlertDialog.Builder(this).setTitle("Allow background running")
+            .setMessage("Drone Relay keeps flying, recording and uploading while you use other apps. Android/Samsung may freeze it unless battery use is 'Unrestricted'.\n\nAllow it now? (You can change it later in Settings > Battery.)")
+            .setPositiveButton("Allow") { _, _ -> openBatterySettings() }.setNegativeButton("Not now", null).show()
+    }
     override fun onDestroy() { takeoffWaitToken++; pilot.stop("app closing"); pcLink?.stop(); recorder.stop(); engine.stop(); mapPage?.cancelTileSave(); tone?.release(); if (android.os.Build.VERSION.SDK_INT >= 29) runCatching { thermalListener?.let { (getSystemService(POWER_SERVICE) as android.os.PowerManager).removeThermalStatusListener(it) } }; thermalListener = null; super.onDestroy(); link?.disconnect(); server.stop() }
 }

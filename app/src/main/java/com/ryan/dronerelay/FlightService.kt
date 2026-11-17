@@ -22,8 +22,10 @@ import android.os.PowerManager
 class FlightService : Service() {
     companion object {
         const val CH = "flight"; const val ID = 4711; const val INFO_ID = 4712; const val ACTION_STOP = "com.ryan.dronerelay.STOP"
-        /** Set by MainActivity: is anything in progress that must keep running? */
+        /** Set by MainActivity: flight-related state (linked / engaged / recording / armed / taking off). Uploads are added here. */
         @Volatile var active: () -> Boolean = { false }
+        @Volatile var flightState: () -> AppLifecycle.State = { AppLifecycle.State(false, false, false) }
+        private fun state(): AppLifecycle.State = runCatching { flightState() }.getOrDefault(AppLifecycle.State(false, false, false)).copy(uploading = Uploads.serviceWanted())
         /** Set by MainActivity: one-line status for the notification. */
         @Volatile var status: () -> String = { "" }
         /** Set by MainActivity: the same STOP as the red button. */
@@ -51,6 +53,7 @@ class FlightService : Service() {
     }
 
     private val h = Handler(Looper.getMainLooper())
+    private var idlePolls = 0
     private var wake: PowerManager.WakeLock? = null
     private var lastText = ""
 
@@ -64,16 +67,31 @@ class FlightService : Service() {
         val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
         if (Build.VERSION.SDK_INT >= 26 && nm.getNotificationChannel(CH) == null)
             nm.createNotificationChannel(NotificationChannel(CH, "Flight in progress", NotificationManager.IMPORTANCE_HIGH))
-        startForeground(ID, build(status()))
+        startFg()
         updateWake()
+        Uploads.kick(this)                  // 0.13.20-field: the upload worker runs inside this foreground service
         Diag.d("bg", "flight continues in the background (notification STOP available)")
         h.removeCallbacks(poll); h.postDelayed(poll, 1000)
         return START_NOT_STICKY
     }
 
+    private var fgTypes: Set<AppLifecycle.FgType> = emptySet()
+    private fun text() = AppLifecycle.notificationText(state(), maxOf(0, Uploads.left), runCatching { status() }.getOrDefault(""))
+    /** Foreground with the right type: connectedDevice for flight, dataSync for uploads (declared in the manifest). */
+    private fun startFg() {
+        val types = AppLifecycle.serviceTypes(state())
+        fgTypes = types
+        if (Build.VERSION.SDK_INT >= 29) {
+            var t = 0
+            if (AppLifecycle.FgType.CONNECTED_DEVICE in types) t = t or android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+            if (AppLifecycle.FgType.DATA_SYNC in types) t = t or android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            runCatching { startForeground(ID, build(text()), t) }.onFailure { Diag.d("bg", "startForeground(type) failed: $it"); startForeground(ID, build(text())) }
+        } else startForeground(ID, build(text()))
+    }
+
     /** Wake lock only while something must run with the screen off (keeps the service light otherwise). */
     private fun updateWake() {
-        val need = runCatching { needsWake() }.getOrDefault(true)
+        val need = runCatching { needsWake() }.getOrDefault(true) || Uploads.busyNow()
         if (need && wake == null) wake = (getSystemService(POWER_SERVICE) as PowerManager)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "dronerelay:flight").apply { setReferenceCounted(false); acquire(60 * 60 * 1000L) }
         else if (!need && wake != null) { runCatching { wake?.release() }; wake = null }
@@ -86,9 +104,11 @@ class FlightService : Service() {
     }
 
     private val poll = object : Runnable { override fun run() {
-        if (!runCatching { active() }.getOrDefault(false)) { Diag.d("bg", "nothing linked or running - service off"); stopSelf(); return }
+        if (!runCatching { active() }.getOrDefault(false) && !Uploads.serviceWanted()) { Diag.d("bg", "nothing linked, running or uploading - service off"); stopSelf(); return }
         updateWake()
-        val t = runCatching { status() }.getOrDefault("")
+        if (AppLifecycle.serviceTypes(state()) != fgTypes) startFg()             // flight <-> upload-only: re-declare the type
+        if (Uploads.left > 0 && !Uploads.busyNow() && ++idlePolls % 60 == 0) Uploads.kick(this@FlightService)   // queue blocked: retry every ~60 s while we are up
+        val t = text()
         if (t != lastText) { lastText = t; (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).notify(ID, build(t)) }
         h.postDelayed(this, 1000)
     } }
@@ -99,7 +119,7 @@ class FlightService : Service() {
         val stopPi = PendingIntent.getService(this, 1, Intent(this, FlightService::class.java).setAction(ACTION_STOP), flags)
         val b = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, CH) else @Suppress("DEPRECATION") Notification.Builder(this)
         return b.setSmallIcon(android.R.drawable.ic_menu_mylocation)
-            .setContentTitle("Drone Relay is running")
+            .setContentTitle(if (state().flight) "Drone Relay is running" else "Drone Relay is uploading")
             .setContentText(text.ifEmpty { "Tap to open. STOP gives control back to the remote." })
             .setOngoing(true).setContentIntent(open)
             .addAction(Notification.Action.Builder(null, "STOP - give control to remote", stopPi).build())

@@ -10,15 +10,29 @@ package com.ryan.dronerelay
  *    and the user swiping the app away / force stop ([onTaskRemoved]).
  */
 object AppLifecycle {
-    data class State(val linked: Boolean, val engaged: Boolean, val recording: Boolean, val uploading: Boolean = false)
+    data class State(val linked: Boolean, val engaged: Boolean, val recording: Boolean, val uploading: Boolean = false, val armed: Boolean = false) {
+        /** Anything flight-related (not just uploads). */
+        val flight get() = linked || engaged || recording || armed
+    }
+    enum class FgType { CONNECTED_DEVICE, DATA_SYNC }
 
     enum class Step { SEND_ZERO_AND_RELEASE, STOP_RECORDING, KICK_UPLOADS }
 
     /** Foreground service wanted (keeps the process + notification STOP alive). */
-    fun serviceNeeded(s: State): Boolean = s.linked || s.engaged || s.recording || s.uploading
+    fun serviceNeeded(s: State): Boolean = s.flight || s.uploading
+
+    /** Foreground-service type(s) to declare at startForeground: flight -> connectedDevice, uploads -> dataSync (Android 14+ rule). */
+    fun serviceTypes(s: State): Set<FgType> = buildSet { if (s.flight) add(FgType.CONNECTED_DEVICE); if (s.uploading || !s.flight) add(FgType.DATA_SYNC) }
+
+    /** Notification line: uploads only -> "Uploading n files"; otherwise the flight status (plus the upload count if any). */
+    fun notificationText(s: State, uploadsLeft: Int, flightStatus: String): String = when {
+        !s.flight && s.uploading -> "Uploading $uploadsLeft files"
+        s.uploading && uploadsLeft > 0 -> (flightStatus.ifEmpty { "Linked" }) + " - uploading $uploadsLeft files"
+        else -> flightStatus
+    }
 
     /** CPU wake lock only when work must continue with the screen off. */
-    fun wakeLockNeeded(s: State): Boolean = s.engaged || s.recording || s.uploading
+    fun wakeLockNeeded(s: State): Boolean = s.engaged || s.armed || s.recording || s.uploading
 
     /** App goes to the background: nothing stops; the service must be up if anything is linked or running. */
     fun onLeaveScreen(s: State): Set<String> = buildSet {

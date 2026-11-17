@@ -25,6 +25,11 @@ object Uploads {
     /** Extra log sink (MainActivity shows it on screen while it is alive). */
     @Volatile var onLog: ((String) -> Unit)? = null
     private val busy = AtomicBoolean(false)
+    /** Files still queued after the last scan/progress line (-1 = unknown yet). Drives the FlightService "Uploading n files". */
+    @Volatile var left: Int = -1
+    /** The service must run: the worker is busy or the queue is known non-empty (0.13.20-field: Samsung freezes background apps otherwise). */
+    fun serviceWanted(): Boolean = busy.get() || left > 0
+    fun busyNow(): Boolean = busy.get()
     @Volatile private var again = false
     @Volatile private var failedRuns = 0
 
@@ -33,7 +38,8 @@ object Uploads {
     private fun unmetered(ctx: Context) = runCatching { val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
         cm.activeNetwork != null && !cm.isActiveNetworkMetered }.getOrDefault(false)
 
-    private fun log(s: String) { Diag.d("upload", s); runCatching { onLog?.invoke(s) } }
+    private val leftRx = Regex("^upload queue: (\\d+) files left")
+    private fun log(s: String) { leftRx.find(s)?.let { left = it.groupValues[1].toInt() }; Diag.d("upload", s); runCatching { onLog?.invoke(s) } }
 
     fun queue(ctx: Context): UploadQueue = UploadQueue(File(ctx.getExternalFilesDir(null), "flights"),
         uploadLog = { f -> Recorder.httpUpload(f) }, uploadFrame = { f, b -> Recorder.httpUploadFrame(f, b) },
@@ -43,6 +49,7 @@ object Uploads {
     fun kick(ctx: Context) {
         val app = ctx.applicationContext
         if (!busy.compareAndSet(false, true)) { again = true; return }
+        FlightService.start(app)            // 0.13.20-field: uploads run under the foreground service (dataSync) so the OS cannot freeze them
         Thread({ try { drain(app) } finally { busy.set(false) } }, "uploads").also { it.isDaemon = true }.start()
     }
 
@@ -57,7 +64,7 @@ object Uploads {
             again = false
             val r = runCatching { queue(ctx).runOnce { active } }.getOrElse { log("upload queue error: ${it.javaClass.simpleName}"); UploadQueue.Result(0, 1, UploadQueue.Stop.SERVER) }
             when (r.stop) {
-                UploadQueue.Stop.DONE, UploadQueue.Stop.NOTHING -> { failedRuns = 0; if (!again) { cancelJob(ctx); return true } }
+                UploadQueue.Stop.DONE, UploadQueue.Stop.NOTHING -> { failedRuns = 0; if (!again) { left = 0; cancelJob(ctx); return true } }
                 UploadQueue.Stop.NO_NETWORK -> { schedule(ctx, 0L); return false }
                 UploadQueue.Stop.SERVER -> { failedRuns++; schedule(ctx, UploadQueue.nextPassDelayMs(failedRuns)); return false }
             }

@@ -16,11 +16,32 @@ class AppLifecycleTest {
         assertTrue(AppLifecycle.serviceNeeded(idle.copy(uploading = true)))
         assertTrue(AppLifecycle.serviceNeeded(idle.copy(engaged = true)))
     }
+    @Test fun serviceNeeded_anyOfQueueRecordingLinkedArmed_offWhenAllIdle() {
+        assertFalse(AppLifecycle.serviceNeeded(idle))
+        assertTrue(AppLifecycle.serviceNeeded(idle.copy(uploading = true)))     // phone not linked, just uploading (today's Samsung freeze)
+        assertTrue(AppLifecycle.serviceNeeded(idle.copy(recording = true)))
+        assertTrue(AppLifecycle.serviceNeeded(idle.copy(linked = true)))
+        assertTrue(AppLifecycle.serviceNeeded(idle.copy(armed = true)))
+        for (l in listOf(false, true)) for (e in listOf(false, true)) for (r in listOf(false, true)) for (u in listOf(false, true)) for (a in listOf(false, true))
+            assertEquals(l || e || r || u || a, AppLifecycle.serviceNeeded(AppLifecycle.State(l, e, r, u, a)))
+    }
+    @Test fun serviceTypes_dataSyncForUploads_connectedDeviceForFlight() {
+        assertEquals(setOf(AppLifecycle.FgType.DATA_SYNC), AppLifecycle.serviceTypes(idle.copy(uploading = true)))
+        assertEquals(setOf(AppLifecycle.FgType.CONNECTED_DEVICE), AppLifecycle.serviceTypes(linked))
+        assertEquals(setOf(AppLifecycle.FgType.CONNECTED_DEVICE, AppLifecycle.FgType.DATA_SYNC), AppLifecycle.serviceTypes(linked.copy(uploading = true)))
+        assertEquals(setOf(AppLifecycle.FgType.CONNECTED_DEVICE), AppLifecycle.serviceTypes(idle.copy(armed = true)))
+    }
+    @Test fun notificationText_uploadingOnly_saysUploadingNFiles() {
+        assertEquals("Uploading 2272 files", AppLifecycle.notificationText(idle.copy(uploading = true), 2272, ""))
+        assertEquals("ROUTE wp 2/3 - uploading 40 files", AppLifecycle.notificationText(flying.copy(uploading = true), 40, "ROUTE wp 2/3"))
+        assertEquals("HOLD", AppLifecycle.notificationText(flying, 0, "HOLD"))
+    }
     @Test fun wakeLockOnlyWhenSomethingRuns_lightWhenJustLinked() {
         assertFalse(AppLifecycle.wakeLockNeeded(linked))
         assertTrue(AppLifecycle.wakeLockNeeded(linked.copy(engaged = true)))
         assertTrue(AppLifecycle.wakeLockNeeded(linked.copy(recording = true)))
         assertTrue(AppLifecycle.wakeLockNeeded(linked.copy(uploading = true)))
+        assertTrue(AppLifecycle.wakeLockNeeded(linked.copy(armed = true)))
     }
     @Test fun leavingTheScreenStopsNothing() {
         val a = AppLifecycle.onLeaveScreen(flying)

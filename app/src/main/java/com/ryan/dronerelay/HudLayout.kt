@@ -38,7 +38,8 @@ class HudActions(
     val tacHud: () -> Unit = {},   // tactical HUD on/off (Settings > Display)
     val recFrames: () -> Unit = {},   // REC-1: record camera frames + synced pose (Settings > Display)
     val autopilot: () -> Unit = {},
-    val framesMobile: () -> Unit = {}, // 0.13.19-field: "Upload frames on mobile data" toggle (Settings > Display)   // 0.13.18-field: ONE big AUTOPILOT button (real aircraft, airborne) -> chooser -> arm + engage + mode
+    val framesMobile: () -> Unit = {},
+    val battery: () -> Unit = {},      // 0.13.20-field: open the battery-optimisation page // 0.13.19-field: "Upload frames on mobile data" toggle (Settings > Display)   // 0.13.18-field: ONE big AUTOPILOT button (real aircraft, airborne) -> chooser -> arm + engage + mode
 )
 
 /** Line icons drawn in code (no drawable resources in this project). All drawn in a 24-unit box. */
@@ -247,6 +248,7 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
     /** 0.13.18-field: big AUTOPILOT button (lower right, above the dock; controller-safe zone). GONE unless the real aircraft is linked + airborne. */
     val autopilotBtn: Button
     val panelFramesMobileBtn: Button
+    val panelBatteryBtn: Button
     // --- bottom dock ---
     val dock: LinearLayout
     val leftCol: LinearLayout            // flight group (kept under the old name for the tests)
@@ -464,6 +466,8 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
         col.addView(panelRow(panelRecFramesBtn))
         panelFramesMobileBtn = flat("Upload frames on mobile data: off") { actions.framesMobile() }
         col.addView(panelRow(panelFramesMobileBtn))
+        panelBatteryBtn = flat("Battery: unrestricted (needed for background flight/uploads)") { actions.battery() }
+        col.addView(panelRow(panelBatteryBtn))
         col.addView(panelRow(flat("legacy layout") { actions.legacyLayout() }))
         col.addView(header("Diagnostics"))
         visionTv = shade(TextView(ctx), 10f, Color.LTGRAY)
