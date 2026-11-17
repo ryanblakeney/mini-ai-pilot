@@ -112,6 +112,6 @@ fun bandOf(distM: Double): DistanceBand = when {
  *  these at your classes (one line each) — that flips the suite from red to
  *  green without touching the tests. */
 object Parallax {
-    fun estimator(): ParallaxEstimator = PlaceholderEstimator()
-    fun scaler(): DepthScaler = PlaceholderScaler()
+    fun estimator(): ParallaxEstimator = ParallaxV2Estimator()
+    fun scaler(): DepthScaler = DepthScalerV2()
 }

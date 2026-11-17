@@ -30,8 +30,18 @@ android {
         unitTests.all {
             systemProperty 'screenshots.dir', new File(rootDir, 'docs/screenshots').absolutePath
             systemProperty 'map1.dumpPly', System.getProperty('map1.dumpPly') ?: ''
+            systemProperty 'parallax2.timing', System.getProperty('parallax2.timing') ?: ''
+            systemProperty 'parallax2.debug', System.getProperty('parallax2.debug') ?: ''
+            systemProperty 'parallax2.forceFallback', System.getProperty('parallax2.forceFallback') ?: ''
+            systemProperty 'parallax2.dumpTracks', System.getProperty('parallax2.dumpTracks') ?: ''
         }
     }
+    // PARALLAX-2: the frozen ParallaxFixturesTest decodes JPEGs with java.awt +
+    // javax.imageio, which exist on the host JVM (where unit tests RUN) but not in
+    // android.jar (which unit tests COMPILE against). See the task block at the
+    // bottom of this file: it points the unit-test Kotlin compile at the host JDK
+    // so java.desktop resolves; android.jar stays on the regular classpath for
+    // the android/Robolectric suites (MAP-1 must stay green).
     packagingOptions {
         jniLibs { useLegacyPackaging = true }
         doNotStrip "*/*/libdjivideo.so"
@@ -72,4 +82,19 @@ dependencies {
     testImplementation 'org.json:json:20240303'
     testImplementation 'org.robolectric:robolectric:4.13'
     compileOnly 'com.dji:dji-sdk-provided:4.18'
+}
+
+// PARALLAX-2 build fix: unit tests RUN on the host JVM (java.desktop available)
+// but Kotlin compiles them against android.jar (no java.awt/javax.imageio — the
+// frozen ParallaxFixturesTest needs both). Setting -jdk-home on the unit-test
+// Kotlin tasks swaps the platform to the host JDK; android.jar remains on the
+// ordinary compile classpath, so the android/Robolectric suites still resolve.
+tasks.configureEach { t ->
+    if (t.name.endsWith('UnitTestKotlin') && t.hasProperty('kotlinOptions')) {
+        def jdk = System.getProperty('java.home')
+        try { t.kotlinOptions.noJdk = false } catch (Throwable ignored) { }
+        def cur = (t.kotlinOptions.freeCompilerArgs ?: []) as List
+        t.kotlinOptions.freeCompilerArgs = cur + ["-jdk-home=${jdk}"]
+        println "P2FIX ${t.name} noJdk=" + t.kotlinOptions.noJdk + " args=" + t.kotlinOptions.freeCompilerArgs
+    }
 }
