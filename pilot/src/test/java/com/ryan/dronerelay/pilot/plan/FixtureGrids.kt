@@ -104,6 +104,18 @@ object FixtureGrids {
     }
 
     /**
+     * Wall-front stall repro (live seed 5000, /tmp/plan3d_exp1): free room with an OCC wall
+     * strip 1.0 m ahead at north [1.0, 1.25) spanning east [-3.0, 3.0); the goal (6.0, 1.0)
+     * lies BEHIND the wall, 2 m inside its east edge — the only way is to sidestep east past
+     * east ~3.5 m, then forward. Pose (0, 0, -1) yaw 0.
+     */
+    fun wallFront(): TestGrid {
+        val g = base(TestGrid())
+        g.box(1.0f, 1.25f, -3.0f, 3.0f, WALL_D0, WALL_D1, CellState.OCCUPIED)
+        return g
+    }
+
+    /**
      * Perf fixture: 100 x 100 m mostly-free field (north/east [-50, 50), flight band + floor),
      * plus sparse 2 m x 2 m pillars every 12 m, floor + flight band fully painted known-free
      * (~330k stored cells). Run corner to corner, (-45, -45) -> (45, 45).

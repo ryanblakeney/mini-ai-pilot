@@ -127,6 +127,14 @@ class PilotPlanner(
             val vn = (pc.north - p0.north) / cfg.commitSliceS
             val ve = (pc.east - p0.east) / cfg.commitSliceS
             val vD = (pc.down - p0.down) / cfg.commitSliceS
+            // A zero-motion candidate (pure hover or yaw-only) is NOT a motion decision. Committing
+            // it used to mask the stall: live seed 5000 committed "primitive#13 v=0.00" every cycle
+            // at a wall-front (tag stayed "cruise", LOOK never actually yaw-scanned, verdict was
+            // stuck_12s with free sides), and the hover's constant baseline score (progress 0,
+            // look-where-you-fly 1, smoothness 1 vs itself) beat every negative/near-zero-progress
+            // sidestep that a detour route demands. Hover + yaw-scan + STUCK belong exclusively to
+            // the no-committable branch below, which also drives the behaviour state machine.
+            if (hypot(vn.toDouble(), ve.toDouble()) <= stallEps) continue
             if (!backup.backupSafe(grid, pc.north, pc.east, pc.down, vn, ve, vD, nowMs)) {
                 rejBackup++
                 if (lastBackupFailPC == null) {
@@ -140,13 +148,9 @@ class PilotPlanner(
             val (bf, br, bd) = Geo.nedToBody(vn, ve, vD, state.yawDeg)
             val cmd = VelCmd(bf, br, bd, c.spec.yawRate)
             lastSpec = c.spec
-            if (hypot(vn.toDouble(), ve.toDouble()) > stallEps) {
-                behavior = Behavior.CRUISE
-                stallSinceMs = null; lookSinceMs = null
-            } else {
-                // committed but effectively hovering: counts as stalled for the state machine
-                advanceStall(nowMs)
-            }
+            // committed candidates always exceed stallEps (filtered above): real motion.
+            behavior = Behavior.CRUISE
+            stallSinceMs = null; lookSinceMs = null
             return PlanOutput(
                 cmd = cmd,
                 behavior = behavior,
