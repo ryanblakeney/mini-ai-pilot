@@ -38,6 +38,7 @@ import java.net.Socket
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.system.exitProcess
@@ -256,14 +257,17 @@ private fun runSeed(
     }
     println("[seed $seed] airborne alt=%.1f".format(latestPose.get()!!.alt))
 
-    // ---- climb to 4.7 m AGL (VelCmd.down positive = DESCENDING, so climb is negative) ----
+    // ---- regulate to 4.7 m AGL both ways (VelCmd.down positive = DESCENDING, so climb is negative) ----
     val tClimb = System.currentTimeMillis()
     var lastSend = 0L
     while (true) {
         val p = latestPose.get() ?: break
-        if (p.alt >= CRUISE_ALT_M - 0.15f) break
+        if (abs(p.alt - CRUISE_ALT_M) <= 0.15f) break
         val now = System.currentTimeMillis()
-        if (now - lastSend >= SEND_INTERVAL_MS) { sink.sendVel(VelCmd(0f, 0f, -0.4f, 0f)); lastSend = now }
+        if (now - lastSend >= SEND_INTERVAL_MS) {
+            val downCmd = if (p.alt > CRUISE_ALT_M + 0.15f) 0.4f else -0.4f
+            sink.sendVel(VelCmd(0f, 0f, downCmd, 0f)); lastSend = now
+        }
         if (readerLost.get()) return done("lost", "link_lost")
         if (now - tClimb > 60_000) return done("lost", "climb_timeout")
         Thread.sleep(40)
@@ -393,7 +397,8 @@ private fun runSeed(
 
     val mean = if (planSamples.isEmpty()) 0.0 else planSamples.sum().toDouble() / planSamples.size
     val mx = if (planSamples.isEmpty()) 0.0 else planSamples.max().toDouble()
-    row.put("t_s", round2(tS))
+    row.put("verdict", verdict).put("reason", reason)
+        .put("t_s", round2(tS))
         .put("planner_mean_ms", round2(mean)).put("planner_max_ms", round2(mx))
         .put("min_clearance_m", num(if (minClr == Float.MAX_VALUE) Double.NaN else minClr.toDouble()))
         .put("reached_err_m", num(reachedErr))
