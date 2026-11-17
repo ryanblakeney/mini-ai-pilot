@@ -7,14 +7,21 @@ import org.junit.Test
 class RouteEditorTest {
     private val base = listOf(Waypoint(40.0, -80.0, 5f), Waypoint(40.0002, -80.0002, 8f, 0.7f, 10))
 
-    @Test fun addedAppendsClampedDefault() {
+    @Test fun addedInheritsHeightAndSpeedFromPreviousPoint() {
+        // 0.13.22-field (Ryan): new points adopt the PREVIOUS waypoint's height/speed.
         val out = RouteEditor.added(base, 40.1, -80.1)!!
         assertEquals(3, out.size)
         val w = out.last()
         assertEquals(40.1, w.lat, 1e-9); assertEquals(-80.1, w.lon, 1e-9)
+        assertEquals(8.0, w.heightM.toDouble(), 1e-6)          // previous point's 8 m
+        assertEquals(0.7, w.speedMps.toDouble(), 1e-6)          // previous point's 0.7 m/s
+        assertEquals(WaypointType.NORMAL, w.type)
+    }
+
+    @Test fun addedOnEmptyRouteUsesCalmDefaults() {
+        val w = RouteEditor.added(emptyList(), 40.1, -80.1)!!.last()
         assertEquals(RouteLimits.HEIGHT_DEFAULT.toDouble(), w.heightM.toDouble(), 1e-6)
         assertEquals(RouteEditor.NEW_WP_SPEED.toDouble(), w.speedMps.toDouble(), 1e-6)
-        assertEquals(WaypointType.NORMAL, w.type)
     }
 
     @Test fun addedRespectsMaxWaypoints() {

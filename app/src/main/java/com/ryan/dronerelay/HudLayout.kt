@@ -103,6 +103,9 @@ class HudButton(ctx: Context, private val icon: HudIcon?, private val baseLabel:
             raw.startsWith("Add: on") -> "TAP MAP" to ACTIVE_BLUE
             raw.startsWith("Video") -> "VIDEO" to null
             raw.startsWith("Save area") -> "SAVE MAP" to null
+            raw.startsWith("Map: sat") -> "SATELLITE" to ACTIVE_BLUE
+            raw.startsWith("Map: offline") -> "OFFLINE ON" to ACTIVE_BLUE
+            raw.startsWith("Map:") -> "STREET" to null
             raw.startsWith("Offline: on") -> "OFFLINE ON" to ACTIVE_BLUE
             raw.startsWith("Offline") -> "OFFLINE" to null
             raw.startsWith("Check") -> "CHECK" to Color.rgb(16, 110, 60)

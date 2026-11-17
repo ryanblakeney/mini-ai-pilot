@@ -30,6 +30,7 @@ import org.osmdroid.tileprovider.modules.MapTileFileArchiveProvider
 import org.osmdroid.tileprovider.modules.MapTileFileStorageProviderBase
 import org.osmdroid.tileprovider.tilesource.ITileSource
 import org.osmdroid.tileprovider.tilesource.TileSourceFactory
+import org.osmdroid.tileprovider.tilesource.XYTileSource
 import org.osmdroid.util.GeoPoint
 import org.osmdroid.util.MapTileIndex
 import org.osmdroid.views.MapView
@@ -139,8 +140,14 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
 
     private val offlineFile = File(ctx.applicationContext.filesDir, "offline.mbtiles")
     private val offlineTmp = File(ctx.applicationContext.filesDir, "offline.tmp.mbtiles")
-    private var offlineOn = false
-    private var offlineToggling = false        // toggle re-entry guard (main thread only)
+    private var offlineToggling = false        // async provider-swap re-entry guard (main thread only)
+    // 0.13.22-field (Ryan 11-17): base-map cycle — 0 street (online OSM) · 1 offline MBTiles · 2 Esri satellite.
+    // The single button means no invalid "satellite + offline" combination is reachable.
+    private var basemap = 0
+    // 0.13.22-field: the phone itself on the map — white-ringed blue dot labelled YOU.
+    @Volatile private var phoneLat = Double.NaN
+    @Volatile private var phoneLon = Double.NaN
+    private var locListener: android.location.LocationListener? = null
     @Volatile private var savingTiles = false
     @Volatile private var tileSaveCancelled = false
 
@@ -172,9 +179,12 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
         mapView = runCatching {
             // Plain ONLINE provider — it never carries archives; the offline MBTiles provider is
             // built fresh on each toggle (newOfflineTileProvider) and swapped via setTileProvider.
-            val provider = MapTileProviderBasic(ctx.applicationContext, TileSourceFactory.MAPNIK)
+            // 0.13.22-field: a saved satellite preference survives restarts (offline stays session-only, as before).
+            basemap = if (ctx.applicationContext.getSharedPreferences("mappage", Context.MODE_PRIVATE).getBoolean("sat", false)) 2 else 0
+            val base: ITileSource = if (basemap == 2) ESRI_SAT else TileSourceFactory.MAPNIK
+            val provider = MapTileProviderBasic(ctx.applicationContext, base)
             MapView(ctx, provider).apply {
-                setTileSource(TileSourceFactory.MAPNIK)
+                setTileSource(base)
                 setUseDataConnection(true)
                 setMultiTouchControls(true)
                 controller.setZoom(17.0)
@@ -277,7 +287,7 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
         centerBtn = tile(null, "Center") { recenter() }
         videoBtn = tile(HudIcon.VIDEO, "Video") { actions.video() }
         saveAreaBtn = tile(HudIcon.DOWNLOAD, "Save area") { saveVisibleArea() }
-        offlineBtn = tile(HudIcon.CLOUD, "Offline: off") { toggleOffline() }
+        offlineBtn = tile(HudIcon.CLOUD, when (basemap) { 2 -> "Map: sat"; 1 -> "Map: offline"; else -> "Map: street" }) { cycleBasemap() }
         stopBtn = Button(ctx).apply {
             text = "STOP"; textSize = 19f; isAllCaps = false; setTextColor(Color.WHITE); letterSpacing = 0.14f
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD); minWidth = 0; minHeight = 0; setPadding(0, 0, 0, 0)
@@ -390,8 +400,34 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
     }
 
     /** Forward the activity lifecycle so osmdroid can pause its tile loading (no leaks, no warnings). */
-    fun resumeMap() = runCatching { mapView?.onResume() }
-    fun pauseMap() = runCatching { mapView?.onPause() }
+    fun resumeMap() { runCatching { mapView?.onResume() }; startPhoneLoc() }
+    fun pauseMap() { stopPhoneLoc(); runCatching { mapView?.onPause() } }
+
+    /**
+     * 0.13.22-field: track the PHONE while the map is open (Ryan: drone-only was confusing).
+     * Seeded from the last-known fix, then live updates at ~1 s / 2 m. No permission? no-op —
+     * the drone marker and centre-on-phone fallback behave exactly as before.
+     */
+    private fun startPhoneLoc() {
+        if (locListener != null) return
+        if (androidx.core.content.ContextCompat.checkSelfPermission(ctx0, android.Manifest.permission.ACCESS_COARSE_LOCATION)
+                != android.content.pm.PackageManager.PERMISSION_GRANTED) return
+        val lm = ctx0.getSystemService(Context.LOCATION_SERVICE) as android.location.LocationManager
+        val l = android.location.LocationListener { loc ->
+            phoneLat = loc.latitude; phoneLon = loc.longitude
+            mapView?.postInvalidate()
+        }
+        locListener = l
+        phoneLoc()?.let { phoneLat = it.latitude; phoneLon = it.longitude }
+        for (prov in listOf(android.location.LocationManager.GPS_PROVIDER, android.location.LocationManager.NETWORK_PROVIDER))
+            runCatching { if (lm.isProviderEnabled(prov)) lm.requestLocationUpdates(prov, 1000L, 2f, l) }
+    }
+
+    private fun stopPhoneLoc() {
+        val l = locListener ?: return
+        locListener = null
+        runCatching { (ctx0.getSystemService(Context.LOCATION_SERVICE) as android.location.LocationManager).removeUpdates(l) }
+    }
 
     // ---------------------------------------------------------------- Step D: offline MBTiles (NAV1 §2)
 
@@ -485,12 +521,11 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
     }
 
     /**
-     * Tile-source toggle.
-     * OFF -> ON: the ENTIRE heavy block (SQLite COUNT(*), MBTiles handle open, provider build)
+     * Base-map cycle (0.13.22-field, Ryan 11-17): Map: street -> Map: offline -> Map: sat -> street.
+     * street -> offline: the ENTIRE heavy block (SQLite COUNT(*), MBTiles handle open, provider build)
      * runs on a daemon thread and posts back to main to swap the provider — no disk I/O on the
-     * UI thread. Any failure logs and stays online (setUseDataConnection is never touched before
-     * the swap succeeds).
-     * ON -> OFF: builds a FRESH online provider and swaps that in.
+     * UI thread. Any failure logs and falls through to satellite instead. If no offline map exists
+     * the press goes straight to satellite so the cycle never dead-ends on "Save area first".
      * osmdroid 6.1.18 GOTCHA: setTileProvider DETACHES the provider it replaces (module executors
      * shut down — non-restartable; archives closed). A detached provider can NEVER be reused, so
      * the init provider must not be restored after offline was installed; a FRESH provider per
@@ -498,50 +533,62 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
      * The library has NO MBTilesFileProvider tile source (sample-app class); the supported hook
      * is MBTilesFileArchive attached to the archive chain — see OfflineArchivingProvider below.
      */
-    private fun toggleOffline() {
-        val mv = mapView ?: return actions.log("no map: offline tiles unavailable")
+    private fun cycleBasemap() {
+        val mv = mapView ?: return actions.log("no map: tile swap unavailable")
         if (offlineToggling) return
-        if (!offlineOn) {
-            val f = offlineFile
-            if (!f.exists() || f.length() == 0L) return actions.log("no offline map yet — press Save area first")
-            offlineToggling = true
-            offlineBtn.isEnabled = false
-            val worker = Thread {
-                // countTilesOnDisk + MBTiles open + provider construction — all off the main thread
-                val res = runCatching {
-                    val n = OfflineTiles.countTilesOnDisk(f)
-                    if (n <= 0) error("offline.mbtiles holds no tiles")
-                    val prov = newOfflineTileProvider(context.applicationContext, f)
-                    n to prov
+        when (basemap) {
+            0 -> {
+                val f = offlineFile
+                if (!f.exists() || f.length() == 0L) {
+                    actions.log("no offline map yet — press Save area first — switching to satellite")
+                    swapOnline(mv, ESRI_SAT); basemap = 2; persistBasemap(); offlineBtn.text = "Map: sat"; return
                 }
-                post {
-                    offlineToggling = false
-                    offlineBtn.isEnabled = true
-                    res.onSuccess { (n, prov) ->
-                        mv.setTileProvider(prov)
-                        mv.setUseDataConnection(false)
-                        offlineOn = true; offlineBtn.text = "Offline: on"
-                        actions.log("offline map ON ($n tiles)")
-                        mv.postInvalidate()
-                    }.onFailure {
-                        actions.log("offline map failed: ${it.message} — staying online")
-                        // never left setUseDataConnection(false) in any failure path: still online
+                offlineToggling = true
+                offlineBtn.isEnabled = false
+                val worker = Thread {
+                    // countTilesOnDisk + MBTiles open + provider construction — all off the main thread
+                    val res = runCatching {
+                        val n = OfflineTiles.countTilesOnDisk(f)
+                        if (n <= 0) error("offline.mbtiles holds no tiles")
+                        val prov = newOfflineTileProvider(context.applicationContext, f)
+                        n to prov
+                    }
+                    post {
+                        offlineToggling = false
+                        offlineBtn.isEnabled = true
+                        res.onSuccess { (n, prov) ->
+                            mv.setTileProvider(prov)
+                            mv.setUseDataConnection(false)
+                            basemap = 1; persistBasemap(); offlineBtn.text = "Map: offline"
+                            actions.log("offline map ON ($n tiles)")
+                            mv.postInvalidate()
+                        }.onFailure {
+                            actions.log("offline map failed: ${it.message} — satellite instead")
+                            swapOnline(mv, ESRI_SAT); basemap = 2; persistBasemap(); offlineBtn.text = "Map: sat"
+                        }
                     }
                 }
+                worker.isDaemon = true; worker.start()
             }
-            worker.isDaemon = true; worker.start()
-        } else {
-            runCatching {
-                // NEVER restore the init provider — it was detached when offline was installed.
-                val online = MapTileProviderBasic(context.applicationContext, TileSourceFactory.MAPNIK)
-                mv.setTileProvider(online)
-                mv.setUseDataConnection(true)
-            }.onFailure { actions.log("restore online provider failed: ${it.message}") }
-            offlineOn = false; offlineBtn.text = "Offline: off"
-            actions.log("offline map off — online tiles")
-            mv.postInvalidate()
+            1 -> {
+                runCatching { swapOnline(mv, ESRI_SAT) }.onFailure { actions.log("tile swap failed: ${it.message}") }
+                basemap = 2; persistBasemap(); offlineBtn.text = "Map: sat"; mv.postInvalidate()
+            }
+            else -> {
+                runCatching { swapOnline(mv, TileSourceFactory.MAPNIK) }.onFailure { actions.log("tile swap failed: ${it.message}") }
+                basemap = 0; persistBasemap(); offlineBtn.text = "Map: street"; mv.postInvalidate()
+            }
         }
     }
+
+    /** FRESH online provider (never reuse a detached one — see the GOTCHA) with the network on. */
+    private fun swapOnline(mv: MapView, src: ITileSource) {
+        val online = MapTileProviderBasic(context.applicationContext, src)
+        mv.setTileProvider(online)
+        mv.setUseDataConnection(true)
+    }
+
+    private fun persistBasemap() = prefs().edit().putBoolean("sat", basemap == 2).apply()
 
     // ---------------------------------------------------------------- editor edits (all via RouteEditor, all undo-pushed)
 
@@ -1042,6 +1089,18 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
                 c.drawPath(path, paint)
             }
 
+            // --- phone (0.13.22-field, Ryan): white-ringed blue dot = where YOU are standing, so it can't be
+            // mistaken for the cyan drone triangle ---
+            if (!phoneLat.isNaN() && !phoneLon.isNaN()) {
+                p.toPixels(GeoPoint(phoneLat, phoneLon), p1)
+                paint.style = Paint.Style.FILL
+                paint.color = Color.argb(80, 0, 120, 255); c.drawCircle(p1.x.toFloat(), p1.y.toFloat(), dp(14).toFloat(), paint)
+                paint.color = Color.argb(250, 255, 255, 255); c.drawCircle(p1.x.toFloat(), p1.y.toFloat(), dp(8).toFloat(), paint)
+                paint.color = Color.rgb(30, 110, 255); c.drawCircle(p1.x.toFloat(), p1.y.toFloat(), dp(5).toFloat(), paint)
+                txt.textSize = dp(9).toFloat(); txt.color = Color.WHITE
+                c.drawText("YOU", p1.x.toFloat(), p1.y.toFloat() - dp(13).toFloat(), txt)
+            }
+
             // --- drone: rotated triangle (canvas rotated by telemetry yaw), cyan ---
             if (!droneLat.isNaN() && !droneLon.isNaN()) {
                 p.toPixels(GeoPoint(droneLat, droneLon), p1)
@@ -1099,6 +1158,20 @@ internal class OfflineArchivingProvider(ctx: Context, src: ITileSource) : MapTil
 internal class ArchiveModule(r: IRegisterReceiver, s: ITileSource, archs: Array<IArchiveFile>) :
     MapTileFileArchiveProvider(r, s, archs, true) {   // 4th arg = ignoreTileSource
     fun loadFromArchives(idx: Long): android.graphics.drawable.Drawable? = tileLoader.loadTile(idx)
+}
+
+/**
+ * 0.13.22-field: Esri World Imagery satellite tiles (free for non-commercial use with attribution).
+ * osmdroid 6.1.18 packs tile coords into a long and the Esri layout is z/y/x — built explicitly so
+ * the placeholder conventions can't bite.
+ */
+internal val ESRI_SAT: ITileSource = object : XYTileSource(
+    "Esri World Imagery", 1, 19, 256, "",
+    arrayOf("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile")
+) {
+    override fun getTileURLString(pMapTile: Long): String =
+        "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/" +
+            "${MapTileIndex.getZoom(pMapTile)}/${MapTileIndex.getY(pMapTile)}/${MapTileIndex.getX(pMapTile)}"
 }
 
 /** Fresh offline provider for an MBTiles file. Opens the SQLite handle + spins up provider

@@ -10,10 +10,15 @@ import kotlin.math.roundToInt
 object RouteEditor {
     const val NEW_WP_SPEED = 0.7f      // calm default for a freshly dropped waypoint (inside 0.3..1.0)
 
-    /** "+ WP": append a clamped default waypoint at the map centre. null = already at MAX_WAYPOINTS. */
+    /** "+ WP": append a waypoint at the map centre. 0.13.22-field (Ryan 11-17): a new point INHERITS the height and
+     * speed of the previous waypoint — drop a whole route without re-editing every point. Empty route: calm defaults.
+     * null = already at MAX_WAYPOINTS. */
     fun added(list: List<Waypoint>, lat: Double, lon: Double): List<Waypoint>? {
         if (list.size >= RouteLimits.MAX_WAYPOINTS) return null
-        return list + RouteLimits.clamp(Waypoint(lat, lon, RouteLimits.HEIGHT_DEFAULT, NEW_WP_SPEED))
+        val last = list.lastOrNull()
+        val w = if (last == null) Waypoint(lat, lon, RouteLimits.HEIGHT_DEFAULT, NEW_WP_SPEED)
+                else Waypoint(lat, lon, last.heightM, last.speedMps)
+        return list + RouteLimits.clamp(w)
     }
 
     /**
