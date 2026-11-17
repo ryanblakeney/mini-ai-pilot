@@ -116,6 +116,40 @@ object FixtureGrids {
     }
 
     /**
+     * Fog-drift repro (live seeds 5001/5002/5004): an 8 x 8 m field (north [-1, 7), east
+     * [-4, 4)) scattered with 1 m x 1 m OCC pillars in the flight band, everything else
+     * UNKNOWN fog (nothing painted free except a 1.5 m disc around the start pose — the map
+     * the camera would have after a couple of LOOK frames). Run (0, 0) -> (10, 0) due north;
+     * a straight free corridor along e=0 exists between the pillars.
+     */
+    fun fogPoleField(): TestGrid {
+        val g = TestGrid()
+        // initial known-free disc around the start pose (r = 1.5 m), floor slab under the field
+        var i = -6
+        while (i <= 6) {
+            var j = -16
+            while (j <= 16) {
+                val n = i * 0.25f + 0.125f
+                val e = j * 0.25f + 0.125f
+                if (n * n + e * e <= 1.5f * 1.5f) {
+                    g.set(n, e, -1f, CellState.FREE)
+                    g.set(n, e, 0.125f, CellState.FREE)
+                }
+                j++
+            }
+            i++
+        }
+        // scattered pillars inside the fog (painted OCC in the flight band + floor)
+        val poles = listOf(
+            floatArrayOf(1.5f, -2.5f), floatArrayOf(1.5f, 2.0f), floatArrayOf(3.0f, -1.5f),
+            floatArrayOf(3.0f, 3.0f), floatArrayOf(3.5f, -3.5f), floatArrayOf(4.5f, 1.5f),
+            floatArrayOf(5.0f, -2.5f), floatArrayOf(6.0f, 3.0f), floatArrayOf(6.5f, 0.5f),
+        )
+        for (pn in poles) g.box(pn[0], pn[0] + 1f, pn[1], pn[1] + 1f, -1.5f, 0.25f, CellState.OCCUPIED)
+        return g
+    }
+
+    /**
      * Perf fixture: 100 x 100 m mostly-free field (north/east [-50, 50), flight band + floor),
      * plus sparse 2 m x 2 m pillars every 12 m, floor + flight band fully painted known-free
      * (~330k stored cells). Run corner to corner, (-45, -45) -> (45, 45).

@@ -80,18 +80,45 @@ class PilotPlanner(
         // (d) HARD rules + (e) score survivors.
         val startCentre = cellCentre(state.north, state.east, state.down)
         rejCollide = 0; rejFree = 0
+        // A cell-list OCC hit within pathMargin of the START CELL CENTRE cannot veto motion:
+        // that inflation bubble is centered where the drone already provably flies, and every
+        // primitive's list contains it — so a pose whose centre sits exactly on the (inclusive)
+        // 0.5 m margin of a wall cell rejected all 135 candidates in EVERY yaw bin: no commit,
+        // LOOK useless, STUCK (fixture wallFront corner (1.065, 3.30): wall-cell centre exactly
+        // 0.50 m east of the start centre; live seed 5000 froze at 45/0/0/0 rejects at its wall).
+        // Such candidates instead pass a stricter per-sample check: every future world point must
+        // itself lie outside OCC cells (no inflation — the drone's own clearance is the exception,
+        // everything down-path along is not), which keeps thin-wall punch-through rejected.
+        val nearEps = cfg.pathMargin * cfg.pathMargin + 1e-6f
         val scored = ArrayList<Pair<PrimitiveCandidate, Float>>(cands.size)
         for (c in cands) {
             var hit = false
+            var nearHit = false
             var x = 0
             while (x < c.cells.size) {
-                val n = startCentre[0] + c.cells[x] * cfg.cell
-                val e = startCentre[1] + c.cells[x + 1] * cfg.cell
-                val d = startCentre[2] + c.cells[x + 2] * cfg.cell
-                if (grid.query(n, e, d, nowMs) == CellState.OCCUPIED) { hit = true; break }
+                val di = c.cells[x]; val dj = c.cells[x + 1]; val dk = c.cells[x + 2]
+                val dn = startCentre[0] + di * cfg.cell
+                val de = startCentre[1] + dj * cfg.cell
+                val dd = startCentre[2] + dk * cfg.cell
+                if (grid.query(dn, de, dd, nowMs) == CellState.OCCUPIED) {
+                    val zn = di * cfg.cell; val ze = dj * cfg.cell; val zd = dk * cfg.cell
+                    if (zn * zn + ze * ze + zd * zd > nearEps) { hit = true; break }
+                    nearHit = true
+                }
                 x += 3
             }
             if (hit) { rejCollide++; continue }
+            if (nearHit) {
+                for (i in commitIdx + 1 until c.worldPoints.size) {
+                    val p = c.worldPoints[i]
+                    if (grid.query(p.north, p.east, p.down, nowMs) == CellState.OCCUPIED) {
+                        rejCollide++
+                        hit = true
+                        break
+                    }
+                }
+                if (hit) continue
+            }
             var freeOk = true
             for (i in 0..min(commitIdx, c.worldPoints.size - 1)) {
                 val p = c.worldPoints[i]
