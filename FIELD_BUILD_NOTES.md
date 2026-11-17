@@ -1,3 +1,22 @@
+# Drone Relay 0.13.23-field (see below for earlier changes)
+
+## What 0.13.23-field changed (on top of 0.13.22-field, which was already committed on this branch by another session)
+1. **One silent notification (Ryan 11-17: one buzz per photo).** `NotifPolicy`: a single foreground-service notification, fixed id 4711,
+   channel `flight_quiet` = IMPORTANCE_LOW, no sound, no vibration, no badge, only-alert-once (the old HIGH `flight` channel is deleted:
+   an app cannot lower an existing channel). Posted on a STATE change only (first post, flight <-> uploading); text-only changes
+   ("Uploading n files" ticking down, flight status) at most one update per 30 s; uploading -> idle ends the service, nothing posted.
+   Repeat service starts (every upload kick) no longer re-post (`FlightService.running`, `fgStarted`). Audited every notify call:
+   the only others are `notifyInfo` (route done / autopilot holding): one-off EVENTS on their own `flight_alerts` channel, fired by
+   the pilot, never by uploads. No notification is posted per file, batch, retry, pass, "upload queue" log line or frame.
+2. **Relative obstacle guard (Ryan's 14:36 flight finding).** `ObstacleInfo.front` is relative closeness (normalised per frame), so it
+   zeroed forward motion in 60/123 frames and slowed in 100 while the real nearest object was 8-20 m away. Setting
+   "Obstacle slow-down/stop (relative guard)": **default OFF in real autopilot (Route and Hover)**, ON/OFF toggle in the AUTOPILOT
+   chooser (remembered, applies at once). OFF: no ObstacleInfo reaches `Safety.filter`, `AvoidModifier` is not applied. All other
+   layers stay (speed caps, link/stick/battery/sats/floor releases). Simulator unchanged (guard on). Logged at engage:
+   "obstacle guard: OFF (relative guard disabled in real flight)".
+3. Tests: 345, 0 failures (new `NotifAndGuardTest` 12: <= 2 posts for 2272 uploads, 30 s spacing over 5 min, never alerting,
+   guard OFF leaves forward unchanged at front = 1.0, guard ON keeps stop/slow, other layers intact).
+
 # Drone Relay 0.13.20-field (NS-N0 FIELD BUILD, one-button AUTOPILOT, keeps working off-screen)
 
 ## What 0.13.20-field changed (phone bug 14:21: Samsung froze the app in the background mid-upload; aircraft not linked, so no service)

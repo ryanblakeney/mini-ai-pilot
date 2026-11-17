@@ -41,6 +41,8 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
     @Volatile var realGate: RealFlightGate? = null
     /** 0.13.18-field: fired (pilot thread) when a REAL route finished and control was released -> MainActivity posts a notification. */
     @Volatile var onRealRouteDone: (() -> Unit)? = null
+    /** 0.13.23-field: the RELATIVE obstacle guard for REAL autopilot flight. Default OFF (see [ObstacleGuard]); the simulator is unaffected. */
+    @Volatile var realObstacleGuard = ObstacleGuard.DEFAULT_REAL
     /** 0.13.18-field real autopilot speed profile (null = legacy sim/bench caps from [fenceM] SafetyConfig). */
     @Volatile var profile: FlightProfile? = null; private set
 
@@ -181,7 +183,8 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
             target = tracks.filter { it.cls == targetClassWanted }.maxByOrNull { it.box.h * (1.2f - kotlin.math.abs(it.box.cx - 0.5f)) }
             if (target != null) { targetId = target.id; everLocked = true }
         }
-        val ob = obstacle
+        val realArmed = realGate?.armed == true
+        val ob = ObstacleGuard.effective(obstacle, realArmed, realObstacleGuard)   // null in real flight unless the guard is switched ON
         if (mode == Mode.SCAN) updateRoster(heading, now)
         val obs = Observation(t, now, target, ob, n, e, heading, tracks)
         val beh: Behavior = when (mode) { Mode.FOLLOW -> follow; Mode.SCAN -> ScanBehavior; Mode.POLICY -> policy ?: HoldBehavior; Mode.ROUTE -> route ?: HoldBehavior; else -> HoldBehavior }
@@ -210,7 +213,7 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
             }
         }
         if (beh.finished) { onLog("target lost too long -> hover"); targetId = -1; targetClassWanted = -1; setMode(Mode.HOLD); cmd = VelCmd.ZERO }
-        if (avoid) cmd = AvoidModifier.apply(cmd, ob, now, s.cfg)
+        if (ObstacleGuard.avoidActive(avoid, realArmed, realObstacleGuard)) cmd = AvoidModifier.apply(cmd, ob, now, s.cfg)
         lastProposed = cmd
         val res = s.filter(cmd, SafetyInput(now, now, t.tMs, t.altM.toFloat(), n, e, heading, t.batteryPct, ob, homeKnown))
         lastReasons = res.reasons; lastCmd = res.cmd

@@ -107,6 +107,7 @@ class MainActivity : AppCompatActivity() {
         autoRecState = AutoRecordState(isRecording = { recorder.recording }, start = { recorder.start() }, stop = { recorder.stop() }, onLog = { s -> runOnUiThread { log(s) } })
         pilot.recorder = recorder
         pilot.followFt = prefs.getFloat("followFt", 15f)
+        pilot.realObstacleGuard = prefs.getBoolean("apObstacleGuard", ObstacleGuard.DEFAULT_REAL)   // 0.13.23-field: real-flight relative guard, default OFF
         pilot.setFenceM(prefs.getFloat("fenceM", 40f))   // stored geofence applied before anything can fly
         pilot.policy = PolicyBehavior(filesDir) { s -> Diag.d("policy", s); runOnUiThread { log(s) } }
         engine = PerceptionEngine(applicationContext, { s -> Diag.d("vision", s); runOnUiThread { log(s) } }) { tracks, dets, ob, stats ->
@@ -662,6 +663,11 @@ class MainActivity : AppCompatActivity() {
         AlertDialog.Builder(this).setTitle(title).setMessage(lines.joinToString("\n\n")).setPositiveButton("OK", null).show()
     }
 
+    /** 0.13.23-field: relative obstacle guard for REAL autopilot flight (default OFF, remembered). */
+    private var apObstacleGuard: Boolean
+        get() = prefs.getBoolean("apObstacleGuard", ObstacleGuard.DEFAULT_REAL)
+        set(v) { prefs.edit().putBoolean("apObstacleGuard", v).apply() }
+
     /** 0.13.18-field autopilot speed profile, remembered (default Normal). */
     private var apProfile: FlightProfile
         get() = FlightProfile.fromName(prefs.getString("apProfile", null))
@@ -682,6 +688,13 @@ class MainActivity : AppCompatActivity() {
             row.addView(b, LinearLayout.LayoutParams(0, (52 * dp).toInt(), 1f).apply { setMargins((3 * dp).toInt(), 0, (3 * dp).toInt(), 0) })
         }
         paint(); box.addView(row)
+        val guardBtn = Button(this).apply { isAllCaps = false; textSize = 13f; setTextColor(android.graphics.Color.WHITE) }
+        fun paintGuard() { val on = apObstacleGuard
+            guardBtn.text = ObstacleGuard.LABEL + ": " + (if (on) "ON" else "OFF")
+            guardBtn.setBackgroundColor(if (on) android.graphics.Color.rgb(0, 120, 215) else android.graphics.Color.rgb(70, 70, 70)) }
+        guardBtn.setOnClickListener { apObstacleGuard = !apObstacleGuard; pilot.realObstacleGuard = apObstacleGuard; paintGuard()   // applies at once
+            if (d.realGate.armed) { log(ObstacleGuard.engageLog(true, apObstacleGuard)!!); recorder.event("real-flight", "obstacle guard ${if (apObstacleGuard) "ON" else "OFF"}") } }
+        paintGuard(); box.addView(guardBtn, LinearLayout.LayoutParams(-1, (48 * dp).toInt()).apply { topMargin = (8 * dp).toInt() })
         var dlg: AlertDialog? = null
         fun big(label: String, onTap: () -> Unit) = Button(this).apply { text = label; isAllCaps = false; textSize = 17f
             setOnClickListener { dlg?.dismiss(); onTap() } }
@@ -717,6 +730,8 @@ class MainActivity : AppCompatActivity() {
             realHandler.removeCallbacks(realTick); realHandler.postDelayed(realTick, 500)
         }
         pilot.applyProfile(apProfile)      // profile caps + no horizontal fence for this flight (DJI's limits are the backstop)
+        pilot.realObstacleGuard = apObstacleGuard
+        ObstacleGuard.engageLog(true, apObstacleGuard)?.let { log(it); recorder.event("real-flight", it) }   // "obstacle guard: OFF (relative guard disabled in real flight)"
         val go = {
             if (c == Autopilot.Choice.ROUTE && plan != null) {
                 navPlan = plan; mapPage?.setPlan(plan)          // the map shows what is being flown
