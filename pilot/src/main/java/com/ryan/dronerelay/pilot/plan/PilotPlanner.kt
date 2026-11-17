@@ -43,6 +43,36 @@ class PilotPlanner(
     private var lookSinceMs: Long? = null
     private var lastSpec: PrimitiveSpec? = null
 
+    // ---- FIX 2 (t_bd5a3add smoke15 stall livelock): progress-based stall accounting ----
+    // ANY commit used to clear the stall clock, so a LOOK yaw-scan that kept committing
+    // lateral/sideways primitives reset the clock forever (live: 45 s of alternating left/
+    // right slides, goal_d oscillating, LOOK/STUCK never fired). Now a commit only clears
+    // the stall clock when it witnesses progress:
+    //  - the first committed primitive of a fresh planner bootstraps (no reference exists yet);
+    //  - goal clause: straight-line goal distance improved by >= STALL_PROGRESS_M below the
+    //    snapshot taken at the last stall reset/arm, and the primitive is not lateral-dominant
+    //    (a side slide that happens to graze the goal axis is NOT progress — explicit rule);
+    //  - anchor clause: carrotAnchor is the first route waypoint further than CARROT_REACH_M
+    //    from the pose (route.last() when the route end is nearer) and NEVER moves until the
+    //    anchor is reached — the per-cycle carrot re-anchors with the drone on every replan,
+    //    so it cannot witness anything. Progress = the distance to that fixed anchor improved
+    //    by >= STALL_PROGRESS_M below the snapshot, OR the anchor was reached (reset +
+    //    re-anchor). A legitimate detour (the wallFront sidestep around a wall) increases the
+    //    goal distance yet walks waypoint-by-waypoint into its fixed anchor, so detours keep
+    //    counting as progress, while oscillation around one spot never closes 0.3 m on the
+    //    fixed references (slides are <= lateralCap*commitSlice = 0.2 m per cycle).
+    // Snapshots refresh at every progress reset AND when a no-progress commit in an un-armed
+    // cycle opens the window (the arm-snapshot keeps a pose jump — e.g. a test fixture
+    // teleporting between phases — from being condemned by a stale reference from the old
+    // pose). Non-progress commits keep the stall clock AGING (LOOK/STUCK fire by the same
+    // timeouts); once behavior is STUCK a non-progress commit is vetoed outright — the hover
+    // output is honest and the eval verdict (stuck_12s) can close the run instead of letting
+    // the oscillation burn the flight budget.
+    private var stallRefGoalM = Float.MAX_VALUE
+    private var stallRefAnchorM = Float.MAX_VALUE
+    private var hasStallRefs = false
+    private var carrotAnchor: RoutePoint? = null
+
     // ---- DIAG (eval instrumentation only, semantics untouched): rejections on the last cycle ----
     var rejCollide = 0; var rejFree = 0; var rejBackup = 0; var rejSpeed = 0
     /** Round 6: survivors rejected by the crash-contact envelope gate on the last cycle. */
@@ -63,6 +93,8 @@ class PilotPlanner(
         if (hypot((goalN - state.north).toDouble(), (goalE - state.east).toDouble()) <= cfg.arriveGateM) {
             behavior = Behavior.ARRIVE
             stallSinceMs = null; lookSinceMs = null
+            stallRefGoalM = Float.MAX_VALUE; stallRefAnchorM = Float.MAX_VALUE; carrotAnchor = null
+            hasStallRefs = false
             return PlanOutput(VelCmd.ZERO, Behavior.ARRIVE, null, null, emptyList(), "arrive: goal inside gate")
         }
 
@@ -73,6 +105,14 @@ class PilotPlanner(
             routeMs = nowMs
         }
         val carrot = carrotAlong(route, current, cfg.carrotM)
+        // FIX 2: arm the world-fixed route anchor whenever none is set (first cycle, or the
+        // route was empty before) so even a lateral first commit has a detour witness. When
+        // the route is empty there is no witness: the goal clause alone decides progress.
+        if (carrotAnchor == null) {
+            carrotAnchor = if (route.isNotEmpty()) nextAnchor(route, current) else null
+        }
+        val distAnchorNow = if (carrotAnchor != null) horizDist(current, carrotAnchor!!) else Float.MAX_VALUE
+        val distGoalNow = hypot((goalN - state.north).toDouble(), (goalE - state.east).toDouble()).toFloat()
 
         // (c) generate candidates from the TRUE yaw (cells come from the rounded 15 deg bin).
         val cands = lib.forYaw(state.yawDeg, current)
@@ -156,6 +196,7 @@ class PilotPlanner(
         // (f) commit the top survivor that the backup layer signs off on.
         rejBackup = 0; rejSpeed = 0; rejContact = 0; lastBackupFailPC = null; lastBackupFailSpec = ""
         var envelopeChecks = 0
+        var stuckVeto = false
         for ((c, _) in scored) {
             val p0 = c.worldPoints[0]
             val pc = c.worldPoints[commitIdx]
@@ -209,12 +250,33 @@ class PilotPlanner(
             }
             if (hypot(vn.toDouble(), ve.toDouble()) > backup.maxSafeSpeed(grid, pc.north, pc.east, pc.down, state.yawDeg, nowMs)) { rejSpeed++; continue }
 
+            // FIX 2: a commit clears the stall clock only when it witnesses progress on the
+            // goal (forward-dominant) or on the world-fixed route anchor. See field docs.
+            val lateralDominant = abs(c.spec.right) > abs(c.spec.fwd)
+            val progressed = !hasStallRefs ||
+                (!lateralDominant && distGoalNow <= stallRefGoalM - STALL_PROGRESS_M) ||
+                (distAnchorNow != Float.MAX_VALUE &&
+                    (distAnchorNow <= stallRefAnchorM - STALL_PROGRESS_M || distAnchorNow <= CARROT_REACH_M))
+            if (progressed) {
+                hasStallRefs = true
+                stallRefGoalM = distGoalNow
+                if (carrotAnchor == null || distAnchorNow <= CARROT_REACH_M) carrotAnchor = nextAnchor(route, current)
+                stallRefAnchorM = if (carrotAnchor != null) horizDist(current, carrotAnchor!!) else Float.MAX_VALUE
+                behavior = Behavior.CRUISE
+                stallSinceMs = null; lookSinceMs = null
+            } else {
+                if (stallSinceMs == null) { // opening the window re-snapshots at the CURRENT pose
+                    stallRefGoalM = distGoalNow
+                    stallRefAnchorM = distAnchorNow
+                }
+                advanceStall(nowMs)
+                if (behavior == Behavior.STUCK) { stuckVeto = true; continue }
+            }
+
             val (bf, br, bd) = Geo.nedToBody(vn, ve, vD, state.yawDeg)
             val cmd = VelCmd(bf, br, bd, c.spec.yawRate)
             lastSpec = c.spec
             // committed candidates always exceed stallEps (filtered above): real motion.
-            behavior = Behavior.CRUISE
-            stallSinceMs = null; lookSinceMs = null
             return PlanOutput(
                 cmd = cmd,
                 behavior = behavior,
@@ -222,13 +284,23 @@ class PilotPlanner(
                 backup = backupLine(pc, vn, ve),
                 candidates = loggedCandidates,
                 tag = "cruise: primitive#" + c.index +
-                    " v=" + "%.2f".format(hypot(vn.toDouble(), ve.toDouble())) + " m/s",
+                    " v=" + "%.2f".format(hypot(vn.toDouble(), ve.toDouble())) + " m/s" +
+                    (if (progressed) "" else " (no-progress: stall clock aging)"),
             )
         }
 
-        // nothing committable: brake to hover, run the behaviour state machine, honest tag.
-        advanceStall(nowMs)
-        val noSafe = "no-committable-candidate: brake to hover"
+        // nothing committable (or every motion survivor was STUCK-vetoed, FIX 2): brake to
+        // hover, run the behaviour state machine, honest tag.
+        if (!stuckVeto) {
+            if (stallSinceMs == null) { // opening the window re-snapshots at the CURRENT pose
+                stallRefGoalM = distGoalNow
+                stallRefAnchorM = distAnchorNow
+            }
+            advanceStall(nowMs)
+        }
+        val noSafe = if (stuckVeto)
+            "stuck-veto: motion committable but no goal/carrot progress for look+stuck windows"
+        else "no-committable-candidate: brake to hover"
         return when (behavior) {
             Behavior.LOOK -> PlanOutput(VelCmd(0f, 0f, 0f, cfg.lookYawRateDps), Behavior.LOOK, null, null,
                 loggedCandidates, "look: yaw-scan +${cfg.lookYawRateDps} deg/s, $noSafe")
@@ -257,6 +329,16 @@ class PilotPlanner(
                 behavior = Behavior.STUCK
             }
         }
+    }
+
+    /**
+     * FIX 2: the world-fixed stall-progress anchor for this route — the first route waypoint
+     * further than [CARROT_REACH_M] from the pose (route.last() when the route end is nearer,
+     * null for an empty route). Re-armed only when the anchor is reached.
+     */
+    private fun nextAnchor(route: List<RoutePoint>, current: RoutePoint): RoutePoint? {
+        for (p in route) if (horizDist(current, p) > CARROT_REACH_M) return p
+        return route.lastOrNull()
     }
 
     /** Centre of the fine cell containing the given world point (matches the cell-list frame). */
@@ -299,6 +381,10 @@ class PilotPlanner(
     private companion object {
         /** Round-6 start-bubble backstop: past-commit-slice samples keep this from OCC space. */
         const val BUBBLE_MIN_CLEAR_M = 0.30f
+        /** FIX 2: a stall reset needs this much goal/carrot improvement (m). */
+        const val STALL_PROGRESS_M = 0.3f
+        /** FIX 2: within this of the carrot anchor counts as reaching it (re-anchor + reset). */
+        const val CARROT_REACH_M = 0.75f
         /**
          * Round-6 envelope gate: every motion survivor is envelope-checked until one commits
          * (survivors <= 135 primitives, so this cap is never binding — measured worst case
