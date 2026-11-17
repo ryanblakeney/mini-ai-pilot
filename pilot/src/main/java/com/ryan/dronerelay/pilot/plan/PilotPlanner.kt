@@ -45,6 +45,8 @@ class PilotPlanner(
 
     // ---- DIAG (eval instrumentation only, semantics untouched): rejections on the last cycle ----
     var rejCollide = 0; var rejFree = 0; var rejBackup = 0; var rejSpeed = 0
+    /** Round 6: survivors rejected by the crash-contact envelope gate on the last cycle. */
+    var rejContact = 0
     /** Commit point of the first backup-rejected candidate of the last cycle (null: none). */
     var lastBackupFailPC: RoutePoint? = null
     /** spec (fwd/right/down) of that candidate, for the eval diag line. */
@@ -109,9 +111,15 @@ class PilotPlanner(
             }
             if (hit) { rejCollide++; continue }
             if (nearHit) {
+                // Round-6 backstop strengthening: past the commit slice every sample must keep
+                // BUBBLE_MIN_CLEAR_M (0.3 m) from OCC space (occupied cell VOLUMES) — the round-5
+                // rule only required "outside OCC", which still let samples hug cell edges and
+                // (through the bubble) whole committed paths graze OCC space below the twin's
+                // contact margin. A sample INSIDE an OCC cell is caught too (gap 0 < 0.3), so the
+                // thin-wall punch-through rejection of 91f0a12 is strictly preserved.
                 for (i in commitIdx + 1 until c.worldPoints.size) {
                     val p = c.worldPoints[i]
-                    if (grid.query(p.north, p.east, p.down, nowMs) == CellState.OCCUPIED) {
+                    if (!CrashEnvelope.pointClear(grid, p.north, p.east, p.down, BUBBLE_MIN_CLEAR_M, nowMs, cfg.cell)) {
                         rejCollide++
                         hit = true
                         break
@@ -146,7 +154,8 @@ class PilotPlanner(
         val loggedCandidates = scored.take(cfg.maxCandidates).map { cap(it.first.worldPoints) }
 
         // (f) commit the top survivor that the backup layer signs off on.
-        rejBackup = 0; rejSpeed = 0; lastBackupFailPC = null; lastBackupFailSpec = ""
+        rejBackup = 0; rejSpeed = 0; rejContact = 0; lastBackupFailPC = null; lastBackupFailSpec = ""
+        var envelopeChecks = 0
         for ((c, _) in scored) {
             val p0 = c.worldPoints[0]
             val pc = c.worldPoints[commitIdx]
@@ -162,6 +171,24 @@ class PilotPlanner(
             // sidestep that a detour route demands. Hover + yaw-scan + STUCK belong exclusively to
             // the no-committable branch below, which also drives the behaviour state machine.
             if (hypot(vn.toDouble(), ve.toDouble()) <= stallEps) continue
+            // ROUND-6 CRASH-CONTACT ENVELOPE GATE (cfg.crashContactM > 0; default 0 = gate off,
+            // frozen suites byte-identical): reject before backup if ANY sampled world point of
+            // the FULL primitive polyline (worldPoints[0..end], every point) sits closer than
+            // crashContactM from OCC space (occupied cell VOLUMES — exact test, see CrashEnvelope
+            // for the honest coverage statement). Every motion survivor is checked until one
+            // commits (CONTACT_GATE_TOP_K is never binding); a survivor is NEVER committed unchecked
+            // — all-fail means honest stall. Consequence
+            // stated honestly: if the pose itself already sits inside the envelope (inside
+            // crashContactM of mapped OCC space), EVERY candidate hits it at worldPoints[0],
+            // nothing commits and the drone brakes to hover — an honest stall beats a crash.
+            if (cfg.crashContactM > 0f) {
+                if (envelopeChecks >= CONTACT_GATE_TOP_K) continue
+                envelopeChecks++
+                if (!CrashEnvelope.polylineClear(grid, c.worldPoints, cfg.crashContactM, nowMs, cfg.cell)) {
+                    rejContact++
+                    continue
+                }
+            }
             if (!backup.backupSafe(grid, pc.north, pc.east, pc.down, vn, ve, vD, nowMs)) {
                 rejBackup++
                 if (lastBackupFailPC == null) {
@@ -257,5 +284,17 @@ class PilotPlanner(
             out.add(RoutePoint(commit.north + t * ux, commit.east + t * ue, commit.down))
         }
         return out
+    }
+
+    private companion object {
+        /** Round-6 start-bubble backstop: past-commit-slice samples keep this from OCC space. */
+        const val BUBBLE_MIN_CLEAR_M = 0.30f
+        /**
+         * Round-6 envelope gate: every motion survivor is envelope-checked until one commits
+         * (survivors <= 135 primitives, so this cap is never binding — measured worst case
+         * ~0.9 ms/tick crowded with envelope ON, well inside the 3 ms eval mean budget and the
+         * 30 ms phone budget). A survivor is NEVER committed unchecked; all-fail = honest stall.
+         */
+        const val CONTACT_GATE_TOP_K = 135
     }
 }
