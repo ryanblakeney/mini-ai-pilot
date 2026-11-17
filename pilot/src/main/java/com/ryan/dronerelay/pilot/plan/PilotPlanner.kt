@@ -254,11 +254,11 @@ class PilotPlanner(
                 // into fog hugging mapped obstacles was never certifiable. Open fog elsewhere
                 // stays passable (admissible-fog design, dead-end escapes) — see CrashEnvelope
                 // .pointHostileFogClear for the exact rule and RyanAstar (semantics untouched).
-                if (!CrashEnvelope.polylineHostileFogClear(grid, c.worldPoints, cfg.crashContactM, nowMs, cfg.cell)) {
+                if (!CrashEnvelope.polylineHostileFogClear(grid, c.worldPoints, cfg.crashContactM, nowMs, cfg.cell, cfg.crashContactM)) {
                     rejFog++
                     continue
                 }
-                if (!CrashEnvelope.polylineHostileFogClear(grid, backupLine(pc, vn, ve), cfg.crashContactM, nowMs, cfg.cell)) {
+                if (!CrashEnvelope.polylineHostileFogClear(grid, backupLine(pc, vn, ve), cfg.crashContactM, nowMs, cfg.cell, cfg.crashContactM)) {
                     rejFog++
                     continue
                 }

@@ -105,15 +105,27 @@ object CrashEnvelope {
      * the 8-neighbour fan-out only runs on cells that actually read OCCUPIED (sparse), only for
      * candidates the CrashEnvelope gate already let through.
      */
-    fun polylineHostileFogClear(grid: GridView, pts: List<RoutePoint>, radius: Float, nowMs: Long, cell: Float): Boolean {
-        for (p in pts) if (!pointHostileFogClear(grid, p.north, p.east, p.down, radius, nowMs, cell)) return false
+    fun polylineHostileFogClear(grid: GridView, pts: List<RoutePoint>, radius: Float, nowMs: Long, cell: Float, certifiedClearFromOcc: Float = -1f): Boolean {
+        for (p in pts) if (!pointHostileFogClear(grid, p.north, p.east, p.down, radius, nowMs, cell, certifiedClearFromOcc)) return false
         return true
     }
 
-    /** True when the point keeps [radius] metres from every UNKNOWN cell that is 8-adjacent to an OCCUPIED cell. */
-    fun pointHostileFogClear(grid: GridView, n: Float, e: Float, d: Float, radius: Float, nowMs: Long, cell: Float): Boolean {
+    /**
+     * True when the point keeps [radius] metres from every UNKNOWN cell that is 8-adjacent to
+     * an OCCUPIED cell.
+     *
+     * `certifiedClearFromOcc` fast path: when the caller has JUST proven the point keeps that
+     * radius from OCC space (PilotPlanner runs CrashEnvelope.pointClear/polylineClear on the
+     * same points, same grid tick, immediately before), no OCCUPIED cell volume can lie within
+     * it, so the scan skips querying the inner sphere entirely and only sweeps the annulus
+     * (certifiedClearFromOcc, radius + cell*sqrt2]. Identical result to the full scan whenever
+     * the certificate holds (that is exactly the commit-gate order); default -1 = no certificate,
+     * scan everything.
+     */
+    fun pointHostileFogClear(grid: GridView, n: Float, e: Float, d: Float, radius: Float, nowMs: Long, cell: Float, certifiedClearFromOcc: Float = -1f): Boolean {
         if (radius <= 0f) return true
         val r2 = radius * radius + 1e-5f                  // inclusive, same convention as pointClear
+        val ci2 = if (certifiedClearFromOcc > 0f) certifiedClearFromOcc * certifiedClearFromOcc + 1e-5f else -1f
         val rx = radius + cell * 1.4142135f               // horizontal reach to the OCCUPIED owner of a hostile fog cell
         val rx2 = rx * rx + 1e-5f
         val qn = n / cell; val qe = e / cell; val qd = d / cell
@@ -135,7 +147,7 @@ object CrashEnvelope {
                         val c0 = (id0 + k) * cell; val gd = max(max(c0 - d, d - (c0 + cell)), 0f); val gd2 = gd * gd
                         if (gd2 <= r2) {
                             val ccN = a0 + cell / 2f; val ccE = b0 + cell / 2f; val ccD = c0 + cell / 2f
-                            if (grid.query(ccN, ccE, ccD, nowMs) == CellState.OCCUPIED) {
+                            if (h2 + gd2 > ci2 && grid.query(ccN, ccE, ccD, nowMs) == CellState.OCCUPIED) {
                                 var di = -1
                                 while (di <= 1) {
                                     var dj = -1

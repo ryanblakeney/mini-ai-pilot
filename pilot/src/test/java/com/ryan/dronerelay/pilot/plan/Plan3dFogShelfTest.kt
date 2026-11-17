@@ -48,6 +48,8 @@ class Plan3dFogShelfTest {
             CrashEnvelope.pointClear(g, 1.25f, 0.125f, -1f, margin, 0L, 0.25f))
         assertFalse("UNKNOWN cell adjacent to OCCUPIED within margin must veto commitment",
             CrashEnvelope.pointHostileFogClear(g, 1.25f, 0.125f, -1f, margin, 0L, 0.25f))
+        assertFalse("the annulus fast path (OCC certificate valid here: nearest OCC at 1.0 m) must agree",
+            CrashEnvelope.pointHostileFogClear(g, 1.25f, 0.125f, -1f, margin, 0L, 0.25f, margin))
     }
 
     /** The same fog cell on the FAR side of the obstacle cannot reach the probe (radius rule). */
