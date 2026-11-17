@@ -19,6 +19,7 @@ import com.ryan.dronerelay.pilot.plan3d.VerdictMonitor
 import com.ryan.dronerelay.pilot.plan3d.boxesFromJsonArray
 import com.ryan.dronerelay.pilot.plan3d.horizDist
 import com.ryan.dronerelay.pilot.plan3d.minBoxClearance
+import com.ryan.dronerelay.pilot.plan3d.pointBoxDistance
 import com.ryan.dronerelay.pilot.plan3d.parseDepthJson
 import com.ryan.dronerelay.pilot.plan3d.parsePoseTrue
 import com.ryan.dronerelay.pilot.predict.LatencyPredictor
@@ -43,6 +44,7 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.hypot
+import kotlin.math.min
 import kotlin.math.sin
 import kotlin.system.exitProcess
 
@@ -379,6 +381,11 @@ private fun runSeed(
     var lastTag: String?
     var planSamples = ArrayList<Long>()
     var minClr = Float.MAX_VALUE
+    // ---- E: ground-truth measurement state (see gtPolylineMinClearanceM below) ----
+    var gtMin = Double.POSITIVE_INFINITY
+    var gtViol = 0
+    var occSettlePrinted = false
+    val gtMargin = CRASH_MARGIN_M.toDouble()
     var reachedErr = Double.NaN
     var verdict = "lost"; var reason = "link_lost"; var crashed = false
 
@@ -411,12 +418,36 @@ private fun runSeed(
             // own cell is trivially free evidence (the robot is flying inside it): insert one FREE
             // mark per depth frame through the public store API.
             grid.updateCell(VoxelKeys.keyOf(grid.cfg, p.north, p.east, p.down), grid.cfg.lFree, now)
+            // ---- E: settle-moment occ print near the pole. The grid is created at settle and only
+            // has a belief after the FIRST depth ingest, so the first ingest IS the settle snapshot.
+            if (!occSettlePrinted) {
+                occSettlePrinted = true
+                println("[seed $seed] occ_near_pole cells=" + occNearPole(grid, now)); System.out.flush()
+            }
             if (now - lastPlanMs >= 150) {     // >=5 Hz cap on planning
                 lastPlanMs = now
                 val t0 = System.nanoTime()
                 val outp = planner.planDetailed(pred, goalN, goalE, goalD, now)
                 planSamples.add((System.nanoTime() - t0) / 1_000_000)
                 lastBehavior = outp.behavior; lastTag = outp.tag
+                // ---- E: GT violation detector — TRUE clearances of the COMMITTED polylines
+                // (chosen + backup, FULL extent, not just the commit slice) vs the TRUE boxes.
+                // A violation tick = either polyline has a point with true clearance <= 0.65 m.
+                if (outp.chosen != null) {
+                    val cm = gtMinOf(outp.chosen, boxes)
+                    val bm = gtMinOf(outp.backup, boxes)
+                    val tickMin = min(cm, bm)
+                    if (tickMin < gtMin) gtMin = tickMin
+                    if (tickMin <= gtMargin) {
+                        gtViol++
+                        if (gtViol == 1) {
+                            val wp = gtWorstPoint(listOf(outp.chosen, outp.backup), boxes)
+                            println("[seed $seed] GT_VIOLATION t=%.1fs chosen_min=%s bk_min=%s worst_pt=(%.3f,%.3f,%.3f)".format(
+                                (now - flightStart) / 1000.0, fmtM(cm), fmtM(bm), wp[0], wp[1], wp[2]))
+                            System.out.flush()
+                        }
+                    }
+                }
                 // ---- diag line: grid visibility along vel (or north when ~hover) + lateral sides ----
                 planTicks++
                 if (outp.tag?.contains("no-committable") == true || planTicks % 10 == 1) {
@@ -514,6 +545,12 @@ private fun runSeed(
     }
     writer.close()
 
+    // ---- E: end-of-seed grid belief vs truth: pole-neighbourhood printout + full OCC dump file.
+    // Uses the CURRENT clock so the decayed state is exactly what the planner would see right now.
+    val tOccEnd = System.currentTimeMillis()
+    println("[seed $seed] occ_near_pole cells=" + occNearPole(grid, tOccEnd)); System.out.flush()
+    writeOccDump(outDir, seed, grid, tOccEnd)
+
     // ---- verdict wrap-up: zero (crash), land, wait down ----
     if (crashed) repeat(3) { sink.sendVel(VelCmd.ZERO); Thread.sleep(20) }
     sink.land { _, _ -> }
@@ -534,7 +571,8 @@ private fun runSeed(
     val tS = (System.currentTimeMillis() - flightStart) / 1000.0
     println("[seed $seed] verdict=$verdict reason=$reason t=%.1fs".format(tS) +
         (if (!reachedErr.isNaN()) " reached_err=%.2fm".format(reachedErr) else "") +
-        (if (minClr != Float.MAX_VALUE) " min_clr=%.2fm".format(minClr) else ""))
+        (if (minClr != Float.MAX_VALUE) " min_clr=%.2fm".format(minClr) else "") +
+        " gt_min=%s gt_viol=%d".format(fmtM(gtMin), gtViol))
     System.out.flush()   // one flushed one-liner per seed so progress tails live
 
     val mean = if (planSamples.isEmpty()) 0.0 else planSamples.sum().toDouble() / planSamples.size
@@ -543,6 +581,8 @@ private fun runSeed(
         .put("t_s", round2(tS))
         .put("planner_mean_ms", round2(mean)).put("planner_max_ms", round2(mx))
         .put("min_clearance_m", num(if (minClr == Float.MAX_VALUE) Double.NaN else minClr.toDouble()))
+        .put("gt_min_clearance_m", num3(if (gtMin.isInfinite()) Double.NaN else gtMin))
+        .put("gt_viol_ticks", gtViol)
         .put("reached_err_m", num(reachedErr))
         .put("final_n", num(fin?.north?.toDouble() ?: Double.NaN))
         .put("final_e", num(fin?.east?.toDouble() ?: Double.NaN))
@@ -553,8 +593,13 @@ private fun runSeed(
 
 private fun round2(x: Double): Double = Math.round(x * 100) / 100.0
 
+private fun round3(x: Double): Double = Math.round(x * 1000) / 1000.0
+
 /** JSONObject rejects non-finite doubles — non-finite numbers serialize as null. */
 private fun num(x: Double): Any = if (x.isFinite()) round2(x) else JSONObject.NULL
+
+/** Like [num] but 3 decimals: the smoke's culprit clearance is 0.017 m — round2 would erase it. */
+private fun num3(x: Double): Any = if (x.isFinite()) round3(x) else JSONObject.NULL
 
 /** Downsample planner polylines to <= 32 points (fpvlog cap) keeping the final point. */
 private fun fitPts(pts: List<RoutePoint>): List<DoubleArray> {
@@ -569,3 +614,71 @@ private fun fitPts(pts: List<RoutePoint>): List<DoubleArray> {
 }
 
 private fun pt(p: RoutePoint) = doubleArrayOf(p.north.toDouble(), p.east.toDouble(), p.down.toDouble())
+
+// ============================ E: ground-truth measurement ============================
+// Measurement only (t_bd5a3add smoke5): prove whether the depth-built grid misrepresents the
+// thin pole (grid-vs-truth geometry error) or the commit gate leaves deep polyline points
+// unchecked. Nothing here changes planner logic, gates or margins.
+
+/**
+ * Smallest TRUE clearance (point -> box surface, margin 0) over every point of a committed
+ * polyline, clamped at 0.0: inside an obstacle -> 0.0, clear -> > 0. +inf for an empty polyline.
+ */
+fun gtPolylineMinClearanceM(points: List<DoubleArray>, boxes: List<Box>): Double {
+    val raw = gtPolylineMinClearanceSignedM(points, boxes)
+    return if (raw < 0.0) 0.0 else raw
+}
+
+/** Signed variant (penetration visible as negatives) — used by the in-loop detector. */
+private fun gtPolylineMinClearanceSignedM(points: List<DoubleArray>, boxes: List<Box>): Double {
+    var best = Double.POSITIVE_INFINITY
+    for (p in points) for (b in boxes) {
+        val d = pointBoxDistance(p[0].toFloat(), p[1].toFloat(), p[2].toFloat(), b, 0f).toDouble()
+        if (d < best) best = d
+    }
+    return best
+}
+
+private fun gtMinOf(pts: List<RoutePoint>?, boxes: List<Box>): Double =
+    if (pts.isNullOrEmpty()) Double.POSITIVE_INFINITY
+    else gtPolylineMinClearanceSignedM(pts.map { pt(it) }, boxes)
+
+/** Worst (minimum-clearance) point over both committed polylines — for the violation print. */
+private fun gtWorstPoint(polylines: List<List<RoutePoint>?>, boxes: List<Box>): DoubleArray {
+    var best = Double.POSITIVE_INFINITY
+    var worst = doubleArrayOf(Double.NaN, Double.NaN, Double.NaN)
+    for (poly in polylines) { if (poly == null) continue
+        for (q in poly) for (b in boxes) {
+            val d = pointBoxDistance(q.north, q.east, q.down, b, 0f).toDouble()
+            if (d < best) { best = d; worst = doubleArrayOf(q.north.toDouble(), q.east.toDouble(), q.down.toDouble()) }
+        } }
+    return worst
+}
+
+/** Occupied grid cell CENTRES inside the seed-5000 pole neighbourhood, as [[n,e,d],...] text. */
+private fun occNearPole(grid: RollingGrid, nowMs: Long): String {
+    val sb = StringBuilder()
+    for ((key, _) in grid.occupancySnapshot(nowMs)) {
+        val c = VoxelKeys.centerOf(grid.cfg, key)
+        if (c[0] >= 0.5f && c[0] <= 3.0f && c[1] >= -0.5f && c[1] <= 2.5f) {
+            if (sb.isNotEmpty()) sb.append(",")
+            sb.append("[%.2f,%.2f,%.2f]".format(c[0].toDouble(), c[1].toDouble(), c[2].toDouble()))
+        }
+    }
+    return "[" + sb + "]"
+}
+
+/** End-of-seed OCC dump: every occupied cell the grid reports, quantized by cell centre, |n|/|e| <= 60 m. */
+private fun writeOccDump(outDir: File, seed: Int, grid: RollingGrid, nowMs: Long) {
+    val cells = JSONArray()
+    for ((key, _) in grid.occupancySnapshot(nowMs)) {
+        val c = VoxelKeys.centerOf(grid.cfg, key)
+        if (abs(c[0]) > 60f || abs(c[1]) > 60f) continue
+        cells.put(JSONArray().put(round3(c[0].toDouble())).put(round3(c[1].toDouble())).put(round3(c[2].toDouble())).put(1))
+    }
+    JSONObject().put("seed", seed).put("cell", grid.cfg.cell.toDouble())
+        .put("t_end", nowMs).put("cells", cells)
+        .let { File(outDir, "seed$seed.occ.json").writeText(it.toString(1) + "\n") }
+}
+
+private fun fmtM(x: Double): String = if (x.isFinite()) "%.3f".format(x) else "inf"

@@ -139,6 +139,22 @@ class RollingGrid(override val cfg: GridConfig = GridConfig()) : MemoryGrid {
         }
     }
 
+    /**
+     * Read-only occupancy dump for the PLAN-3D measurement harness: (packed key, effective
+     * log-odds) for every cell that is OCCUPIED at [nowMs] under the same state rule as
+     * [queryCell]. Pure inspection — mutates nothing. Not on the frozen MemoryGrid interface.
+     */
+    fun occupancySnapshot(nowMs: Long): List<Pair<Long, Float>> {
+        val out = ArrayList<Pair<Long, Float>>()
+        for (i in keys.indices) {
+            val k = keys[i]
+            if (k == EMPTY) continue
+            val e = eff(lo[i], ts[i], nowMs)
+            if (stateOf(e) == CellState.OCCUPIED) out.add(k to e)
+        }
+        return out
+    }
+
     override fun toPly(path: String, nowMs: Long) {
         val pts = ArrayList<FloatArray>()
         for (i in keys.indices) if (keys[i] != EMPTY && stateOf(eff(lo[i], ts[i], nowMs)) == CellState.OCCUPIED) pts.add(VoxelKeys.centerOf(cfg, keys[i]))
