@@ -1,5 +1,8 @@
 package com.ryan.dronerelay.pilot.runner
 
+import com.ryan.dronerelay.pilot.map.RollingGrid
+import com.ryan.dronerelay.pilot.map.VoxelKeys
+import com.ryan.dronerelay.pilot.plan.PlanConfig
 import kotlin.math.sqrt
 
 /**
@@ -89,3 +92,57 @@ private fun dist3(poseN: Float, poseE: Float, poseD: Float, c: DoubleArray): Dou
  */
 fun simStall(nowMs: Long, lastPoseChangeMs: Long, stallMs: Long = 10_000L): Boolean =
     nowMs - lastPoseChangeMs > stallMs
+
+// ============================ FIX I (t_bd5a3add): gate wiring + ground plane ============================
+
+/**
+ * FIX I BUG 1: the SINGLE source of truth for the eval planner config. The gate semantics in
+ * PilotPlanner (frozen, read-only) are exactly: `if (cfg.crashContactM > 0f)` (PilotPlanner.kt
+ * line 184) enables BOTH the crash-contact envelope on the committed primitive polyline and the
+ * same-envelope check on its backup braking line; crashContactM <= 0 skips both (the frozen
+ * default 0f means "gate OFF"). There is NO separate `clearanceMargin`/`groundElevationM` field
+ * in PlanConfig — PlanConfig.crashContactM > 0 IS the gate switch and the (non-zero) clearance
+ * margin at once; every other margin (pathMargin 0.5, brakingCheckRadius 0.3, speedRuleMargin
+ * 0.5) already ships non-zero in the frozen defaults. Constructing the config HERE (one call
+ * site, unit-tested) is what makes a later silent override to 0f impossible: the runner asserts
+ * at startup that the value it hands PilotPlanner is the value it asked for.
+ */
+fun plan3dPlanConfig(planContactM: Float = 0.35f): PlanConfig = PlanConfig(
+    lookTimeoutS = 4.0f, stuckTimeoutS = 16.0f, lookYawRateDps = 25.0f,
+    crashContactM = planContactM,
+)
+
+/**
+ * FIX I BUG 2: ground-plane veto removal, runner-only (no :pilot edit). Depth returns from the
+ * ground legitimately map OCCUPIED cells; when a ground cell lands in the drone's OWN column /
+ * z-band (smoke8/9: cell centre ~0.06 m from the hover pose) the crash envelope vetoes EVERY
+ * primitive at worldPoints[0] — no finite margin survives, all-reject forever. PilotConfig has
+ * no groundElevation field, so the runner encodes the scene's ground plane itself: every
+ * OCCUPIED cell whose CENTRE lies within one cell of [groundElevationDownM] (the surface band —
+ * the surface row, one row above, one row below in the down-positive NED frame) is pushed to
+ * FREE through the public store API (updateCell with a delta saturating the clamp at lMin,
+ * which stateOf() reads as FREE) — the ground provably is not free-flight obstacle space and the
+ * planner must not treat mapped ground returns as in-flight obstacles. Cells deeper than the
+ * band stay OCCUPIED (solid earth), so descent primitives remain honestly blocked a cell below
+ * the surface. Non-finite [groundElevationDownM] disables the clear (returns 0).
+ * Returns the number of cells cleared.
+ */
+fun clearGroundPlane(grid: RollingGrid, groundElevationDownM: Float, nowMs: Long): Int {
+    if (!groundElevationDownM.isFinite()) return 0
+    val c = grid.cfg.cell
+    val lo = groundElevationDownM - c
+    val hi = groundElevationDownM + c
+    // any delta <= lMin - lMax guarantees (base + delta) clamps to lMin for every stored base,
+    // and |lMin| > decayCutoff with lMin <= freeAt -> stateOf = FREE (never UNKNOWN, so the
+    // known-FREE commit/backup gates see the band as honestly clear).
+    val eraseDelta = grid.cfg.lMin - grid.cfg.lMax
+    var cleared = 0
+    for ((key, _) in grid.occupancySnapshot(nowMs)) {
+        val cd = VoxelKeys.centerOf(grid.cfg, key)[2]
+        if (cd >= lo && cd <= hi) {
+            grid.updateCell(key, eraseDelta, nowMs)
+            cleared++
+        }
+    }
+    return cleared
+}

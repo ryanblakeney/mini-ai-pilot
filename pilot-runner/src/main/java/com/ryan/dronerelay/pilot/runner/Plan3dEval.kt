@@ -7,7 +7,6 @@ import com.ryan.dronerelay.pilot.map.GridPose
 import com.ryan.dronerelay.pilot.map.VoxelKeys
 import com.ryan.dronerelay.pilot.plan.Behavior
 import com.ryan.dronerelay.pilot.plan.PilotPlanner
-import com.ryan.dronerelay.pilot.plan.PlanConfig
 import com.ryan.dronerelay.pilot.plan.RyanAstar
 import com.ryan.dronerelay.pilot.plan.RyanSafeCheck
 import com.ryan.dronerelay.pilot.plan.RoutePoint
@@ -54,7 +53,8 @@ import kotlin.system.exitProcess
  * socket. Verdicts per seed: arrived / crashed / stuck / lost (see VerdictMonitor).
  *
  * Usage: Plan3dEval [--seeds 5000-5031,6000-6002] [--sim-host h[:p]] [--scenes <json>]
- *                   [--out-dir plan3d_eval] [--max-s 180] [--plan-contact-m 0.35] [--dry]
+ *                   [--out-dir plan3d_eval] [--max-s 180] [--plan-contact-m 0.35]
+ *                   [--ground-elevation-m 0] [--dry]
  * Exit 0 even on seed failures (it is an eval); non-zero only for connect/infra failures.
  */
 
@@ -125,6 +125,13 @@ fun main(args: Array<String>) {
     // arrive WITH 0 violations. An OCC cell inside this plan margin at spawn is caught early by
     // the self-contact guard in runSeed (verdict spawn_invalid, never stuck).
     val planContactM = SimpleArgs.float(parsed, "plan-contact-m", 0.35f)
+    // FIX I (t_bd5a3add): ground-plane down-coordinate (runner NED frame, down POSITIVE). The
+    // scene convention (plan3d_scenes.json) is start alt = metres ABOVE the floor, so the floor
+    // sits at down 0 by default; --ground-elevation-m overrides for pits/ roofs. OCCUPIED cells
+    // in the surface band (one cell of this value, see clearGroundPlane) are pushed back to FREE
+    // on every ingest: mapped ground returns must never veto the flight envelope (smoke8/9 ground
+    // self-collision), while deeper cells stay OCCUPIED so descent stays honestly blocked.
+    val groundElevDownM = SimpleArgs.float(parsed, "ground-elevation-m", 0f)
     val dry = parsed["dry"] == "true"
     val seeds = try {
         if (parsed.containsKey("seeds")) parseSeedSpec(parsed["seeds"]!!) else (5000..5031).toList()
@@ -197,7 +204,7 @@ fun main(args: Array<String>) {
     for (seed in seeds) {
         val scene = scenes[seed]
         if (scene == null) { println("[seed $seed] SKIP no scene in $scenesPath"); continue }
-        val r = runSeed(seed, scene, send, sink, latestDepth, latestPose, sReplies, readerLost, outDir, maxMs, dry, planContactM)
+        val r = runSeed(seed, scene, send, sink, latestDepth, latestPose, sReplies, readerLost, outDir, maxMs, dry, planContactM, groundElevDownM)
         results.add(r)
         val v = r.getString("verdict")
         counts[v] = (counts[v] ?: 0) + 1
@@ -241,7 +248,7 @@ private fun runSeed(
     latestDepth: AtomicReference<Pair<com.ryan.dronerelay.pilot.map.DepthFrame, Long>?>,
     latestPose: AtomicReference<PoseTrue?>,
     sReplies: ConcurrentLinkedQueue<JSONObject>, readerLost: AtomicBoolean,
-    outDir: File, maxMs: Long, dry: Boolean, planContactM: Float,
+    outDir: File, maxMs: Long, dry: Boolean, planContactM: Float, groundElevDownM: Float,
 ): JSONObject {
     val row = JSONObject().put("seed", seed)
     fun done(verdict: String, reason: String, extra: JSONObject.() -> Unit = {}): JSONObject {
@@ -275,7 +282,7 @@ private fun runSeed(
         if (it.length() == 3) doubleArrayOf(it.getDouble(0), it.getDouble(1), it.getDouble(2)) else null
     }
     println("[seed $seed] scene loaded obstacles=${boxes.size} d_goal=${scene.dGoalM}" +
-        " plan_margin_m=%.2f verdict_margin_m=%.2f".format(planContactM, CRASH_MARGIN_M) +
+        " plan_margin_m=%.2f verdict_margin_m=%.2f ground_elev_down_m=%.2f".format(planContactM, CRASH_MARGIN_M, groundElevDownM) +
         (startNED?.let { " start=[%.1f,%.1f,%.1f]".format(it[0], it[1], it[2]) } ?: ""))
     if (dry) return done("dry", "dry")
 
@@ -369,6 +376,10 @@ private fun runSeed(
             val gYaw = Math.toRadians(p0.yawDeg.toDouble())
             grid.update(GridPose(gNow, p0.north + CAM_OFF_M * cos(gYaw).toFloat(),
                 p0.east + CAM_OFF_M * sin(gYaw).toFloat(), p0.down, p0.yawDeg, 0f), dep.first)
+            // FIX I: ground-plane band -> FREE BEFORE the probe and before the planner ever sees
+            // the grid (mapped ground returns are not in-flight obstacles; see clearGroundPlane).
+            val gCleared = clearGroundPlane(grid, groundElevDownM, gNow)
+            if (gCleared > 0) println("[seed $seed] ground_clear cells=$gCleared at_down=%.2f".format(groundElevDownM))
             // same own-cell FREE mark the loop applies (the robot provably flies in its own cell)
             grid.updateCell(VoxelKeys.keyOf(grid.cfg, p0.north, p0.east, p0.down), grid.cfg.lFree, gNow)
             val occ = grid.occupancySnapshot(gNow).map {
@@ -404,8 +415,14 @@ private fun runSeed(
     // worldPoints[0] (honest stall forever; see FIX H note in main()). The envelope GUARANTEE is
     // asserted OFFLINE by the GT monitor below (GT_VIOLATION + gt_viol_ticks vs the TRUE boxes at
     // CRASH_MARGIN_M 0.65, verdict margin unchanged): pass bar = arrive with 0 violations.
-    val planner = PilotPlanner(grid, PlanConfig(lookTimeoutS = 4.0f, stuckTimeoutS = 16.0f, lookYawRateDps = 25.0f, crashContactM = planContactM),
-        RyanAstar(), RyanSafeCheck()) { System.currentTimeMillis() }
+    // FIX I: the config is built by the single tested factory plan3dPlanConfig (BUG 1: the gate
+    // in PilotPlanner is exactly `crashContactM > 0f` — one construction site makes a silent
+    // later override to 0f impossible), and the ground-plane veto (BUG 2) is cleared on every
+    // ingest via clearGroundPlane (--ground-elevation-m), so own-column ground cells cannot
+    // veto every move at worldPoints[0].
+    require(planContactM > 0f) { "plan envelope disabled: crashContactM must be > 0 to keep the collision+backup gates ON (got $planContactM)" }
+    val planCfg = plan3dPlanConfig(planContactM)
+    val planner = PilotPlanner(grid, planCfg, RyanAstar(), RyanSafeCheck()) { System.currentTimeMillis() }
     // ---- diag instrumentation: own A* instance (scratch state independent of the planner's) ----
     val diagAstar = RyanAstar()
     var planTicks = 0
@@ -466,6 +483,9 @@ private fun runSeed(
             // own cell is trivially free evidence (the robot is flying inside it): insert one FREE
             // mark per depth frame through the public store API.
             grid.updateCell(VoxelKeys.keyOf(grid.cfg, p.north, p.east, p.down), grid.cfg.lFree, now)
+            // FIX I: keep the ground-plane band cleared on EVERY ingest (same rule as the settle
+            // guard above) — the envelope must never see mapped ground as an in-flight obstacle.
+            clearGroundPlane(grid, groundElevDownM, now)
             // ---- E: settle-moment occ print near the pole. The grid is created at settle and only
             // has a belief after the FIRST depth ingest, so the first ingest IS the settle snapshot.
             if (!occSettlePrinted) {
