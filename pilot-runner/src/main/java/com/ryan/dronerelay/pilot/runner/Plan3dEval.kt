@@ -310,7 +310,12 @@ private fun runSeed(
     // fits the 16 s LOOK window (= stuckTimeoutS, so STUCK never interrupts a scan); the initial
     // CRUISE stall before LOOK is lookTimeoutS = 4 s. Defaults stay frozen in PlanConfig; only
     // this eval runner overrides them. SafetyLayer maxYaw = 30 deg/s, so 25 passes unclipped.
-    val planner = PilotPlanner(grid, PlanConfig(lookTimeoutS = 4.0f, stuckTimeoutS = 16.0f, lookYawRateDps = 25.0f),
+    // crashContactM = 0.65 (round 6): committed primitives must keep the twin's DRONE_CONTACT_M
+    // from OCC cell centres — the eval verdict counts any true pose point within 0.65 m of a
+    // spawned box AABB as a crash, and pre-envelope paths grazged boxes at 0.1-0.7 m (seeds
+    // 5000-5003). Coverage caveat: cell-centre clearance overstates true-surface clearance by
+    // <= ~0.18 m at cell-tiled corners (see CrashEnvelope docs).
+    val planner = PilotPlanner(grid, PlanConfig(lookTimeoutS = 4.0f, stuckTimeoutS = 16.0f, lookYawRateDps = 25.0f, crashContactM = 0.65f),
         RyanAstar(), RyanSafeCheck()) { System.currentTimeMillis() }
     // ---- diag instrumentation: own A* instance (scratch state independent of the planner's) ----
     val diagAstar = RyanAstar()
@@ -411,10 +416,12 @@ private fun runSeed(
                         diskInfo = " failspec=${planner.lastBackupFailSpec} pc=(%.2f,%.2f) disk=%s".format(
                             failPC.north, failPC.east, sb)
                     }
-                    println("[seed $seed] diag t=%.1f occ=%d pose=%s line=[%s] rej=%d/%d/%d/%d vel=(%.2f,%.2f,%.2f) speed=%.2f goal_d=%.2f b=%s side=[%s] back=[%s]%s%s".format(
+                    println("[seed $seed] diag t=%.1f occ=%d pose=%s line=[%s] rej=%d/%d/%d/%d/%d vel=(%.2f,%.2f,%.2f) speed=%.2f goal_d=%.2f b=%s side=[%s] back=[%s]%s%s".format(
                         (now - flightStart) / 1000.0, grid.occupiedCount(now),
                         cellCh(grid.query(p.north, p.east, p.down, now)), ln,
-                        planner.rejCollide, planner.rejFree, planner.rejBackup, planner.rejSpeed,
+                        // collide/free/backup/speed/contact — the 5th field (round 6) is the
+                        // crash-envelope gate rejection count (planner.rejContact).
+                        planner.rejCollide, planner.rejFree, planner.rejBackup, planner.rejSpeed, planner.rejContact,
                         p.velN, p.velE, p.velD, spd,
                         horizDist(p.north, p.east, goalN, goalE).toDouble(), outp.behavior, sd, bk, diskInfo, astarInfo))
                 }
