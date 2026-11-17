@@ -253,16 +253,35 @@ private fun runSeed(
         return done("scene_fail", rep.getString("error"))
     }
     val boxes: List<Box> = rep.optJSONArray("obstacles")?.let { boxesFromJsonArray(it) } ?: scene.obstacles
-    println("[seed $seed] scene loaded obstacles=${boxes.size} d_goal=${scene.dGoalM}")
+    // FIX C (t_bd5a3add): the bridge now echoes the scene start it respawned the drone to.
+    val startNED = rep.optJSONArray("start_ned")?.let {
+        if (it.length() == 3) doubleArrayOf(it.getDouble(0), it.getDouble(1), it.getDouble(2)) else null
+    }
+    println("[seed $seed] scene loaded obstacles=${boxes.size} d_goal=${scene.dGoalM}" +
+        (startNED?.let { " start=[%.1f,%.1f,%.1f]".format(it[0], it[1], it[2]) } ?: ""))
     if (dry) return done("dry", "dry")
+
+    // FIX C: pose-freshness tracker. Every P parse allocates a NEW PoseTrue, so identity
+    // change == the pose clock advanced. A frozen Unity / silent bridge stops the clock;
+    // each phase below checks simStall() instead of burning its whole timeout budget
+    // (the 2026-11-17 smoke sat 60 s in climb during a 212 s freeze). The socket read is
+    // on the daemon reader thread, so the per-seed loop never blocks on the wire anyway.
+    var lastPoseSeen: PoseTrue? = null
+    var lastPoseChangeMs = System.currentTimeMillis()
+    fun freshPose(): PoseTrue? {
+        val p = latestPose.get()
+        if (p !== lastPoseSeen) { lastPoseSeen = p; lastPoseChangeMs = System.currentTimeMillis() }
+        return p
+    }
 
     // ---- takeoff: wait flying && alt >= 2 (60 s cap) ----
     sink.takeoff { _, m -> println("[seed $seed] takeoff $m") }
     val tFly = System.currentTimeMillis()
     while (true) {
-        val p = latestPose.get()
+        val p = freshPose()
         if (p != null && p.alt >= 2f) break
         if (readerLost.get()) return done("lost", "link_lost")
+        if (simStall(System.currentTimeMillis(), lastPoseChangeMs)) return done("lost", "sim_stall")
         if (System.currentTimeMillis() - tFly > 60_000) return done("lost", "takeoff_timeout")
         Thread.sleep(50)
     }
@@ -272,7 +291,7 @@ private fun runSeed(
     val tClimb = System.currentTimeMillis()
     var lastSend = 0L
     while (true) {
-        val p = latestPose.get() ?: break
+        val p = freshPose() ?: break
         if (abs(p.alt - CRUISE_ALT_M) <= 0.15f) break
         val now = System.currentTimeMillis()
         if (now - lastSend >= SEND_INTERVAL_MS) {
@@ -280,6 +299,7 @@ private fun runSeed(
             sink.sendVel(VelCmd(0f, 0f, downCmd, 0f)); lastSend = now
         }
         if (readerLost.get()) return done("lost", "link_lost")
+        if (simStall(now, lastPoseChangeMs)) return done("lost", "sim_stall")
         if (now - tClimb > 60_000) return done("lost", "climb_timeout")
         Thread.sleep(40)
     }
@@ -288,16 +308,27 @@ private fun runSeed(
     val tSettle = System.currentTimeMillis()
     var calmSince = -1L
     while (true) {
-        val p = latestPose.get() ?: break
+        val p = freshPose() ?: break
         val now = System.currentTimeMillis()
         if (VerdictMonitor.speed(p.velN, p.velE, p.velD) <= 0.15f) {
             if (calmSince < 0) calmSince = now else if (now - calmSince >= 1_500) break
         } else calmSince = -1L
         if (readerLost.get()) return done("lost", "link_lost")
+        if (simStall(now, lastPoseChangeMs)) return done("lost", "sim_stall")
         if (now - tSettle > 60_000) return done("lost", "settle_timeout")
         Thread.sleep(50)
     }
     val p0 = latestPose.get() ?: return done("lost", "link_lost")
+
+    // ---- FIX C tripwire: spawn_invalid (NEVER counted as crashed — rig fault, not policy) ----
+    val spawnClr = minBoxClearance(p0.north, p0.east, p0.down, boxes, CRASH_MARGIN_M)
+    val spawnBad = spawnInvalidReason(p0.north, p0.east, p0.alt, startNED, spawnClr)
+    if (spawnBad != null) {
+        println("[seed $seed] SPAWN_INVALID: $spawnBad")
+        System.out.flush()
+        return done("lost", "spawn_invalid")
+    }
+
     val goalN = p0.north + scene.dGoalM; val goalE = p0.east; val goalD = -CRUISE_ALT_M
     println("[seed $seed] settled P0=(%.2f,%.2f,%.2f) goal=(%.2f,%.2f,%.2f)".format(p0.north, p0.east, p0.alt, goalN, goalE, CRUISE_ALT_M))
 
@@ -345,7 +376,11 @@ private fun runSeed(
 
     while (true) {
         val now = System.currentTimeMillis()
-        val p = latestPose.get()
+        // FIX C sim_stall watchdog: pose clock not advancing for >10 s while airborne
+        // (frozen Unity / silent bridge) — end the seed NOW, skip the land-wait that
+        // made every 2026-11-17 failure look like t=20.1 s. Never counted as crashed.
+        if (simStall(now, lastPoseChangeMs)) { verdict = "lost"; reason = "sim_stall"; break }
+        val p = freshPose()
         if (p != null && p !== lastPoseRef) {
             lastPoseRef = p
             val robot = RobotState(p.tMs, p.north, p.east, p.down, p.velN, p.velE, p.velD, p.yawDeg)
@@ -474,14 +509,18 @@ private fun runSeed(
     // ---- verdict wrap-up: zero (crash), land, wait down ----
     if (crashed) repeat(3) { sink.sendVel(VelCmd.ZERO); Thread.sleep(20) }
     sink.land { _, _ -> }
-    // Land wait capped at 20 s: the Blocks land often stalls with the drone clamped at low alt,
-    // and the next seed's scene_load + takeoff re-handles the drone anyway — waiting longer
-    // only idles the eval (60 s x 32 seeds of dead time).
-    val tLand = System.currentTimeMillis()
-    while (true) {
-        val p = latestPose.get()
-        if ((p != null && p.alt <= 0.3f) || readerLost.get() || System.currentTimeMillis() - tLand > 20_000) break
-        Thread.sleep(100)
+    // sim_stall: the bridge/sim is frozen — a land cannot complete anyway and the 20 s
+    // land-wait only inflates the t_s column (FIX C: skip the wait, keep the command).
+    if (reason != "sim_stall") {
+        // Land wait capped at 20 s: the Blocks land often stalls with the drone clamped at low alt,
+        // and the next seed's scene_load + takeoff re-handles the drone anyway — waiting longer
+        // only idles the eval (60 s x 32 seeds of dead time).
+        val tLand = System.currentTimeMillis()
+        while (true) {
+            val p = latestPose.get()
+            if ((p != null && p.alt <= 0.3f) || readerLost.get() || System.currentTimeMillis() - tLand > 20_000) break
+            Thread.sleep(100)
+        }
     }
     val fin = latestPose.get()
     val tS = (System.currentTimeMillis() - flightStart) / 1000.0
