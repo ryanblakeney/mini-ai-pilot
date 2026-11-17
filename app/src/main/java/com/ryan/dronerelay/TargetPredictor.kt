@@ -4,11 +4,14 @@ package com.ryan.dronerelay
 data class Target3D(val x: Double, val y: Double, val z: Double, val horizonMs: Long)
 
 /**
- * Contract for predicting where the followed target will be. update() feeds world fixes (currently none — the
- * placeholder stores nothing real; a real estimator consumes bearing/range/range-rate fixes); predict() asks for
- * the state [horizonMs] ahead; lost = the fix stream has gone stale (the caller decides what stale means).
- * Ryan's RYAN-KF card replaces [HoldPositionPredictor]; nothing else is wired to this interface yet (TRK-1 spec:
- * the interface is the contract, no behaviour rewiring).
+ * Contract for predicting where the followed target will be. update() feeds
+ * world fixes (3-D metres in the fixed anchor frame, with the fix's timestamp);
+ * predict() asks for the state [horizonMs] ahead of *now*; lost = the fix
+ * stream has gone stale. Semantics (KF_GUIDE.md): predict() returns null ONLY
+ * before the first fix and after reset(); lost clears on a fresh fix.
+ *
+ * [CvTargetPredictor] is the implementation (RYAN-KF card); the placeholder
+ * HoldPositionPredictor is deleted as part of that handoff.
  */
 interface TargetStatePredictor {
     fun update(px: Double, py: Double, pz: Double, nowMs: Long)
@@ -17,13 +20,23 @@ interface TargetStatePredictor {
     val lost: Boolean
 }
 
-/** Placeholder: holds the last fix forever until [timeoutMs] of silence marks it lost. */
-class HoldPositionPredictor(private val timeoutMs: Long = 5000) : TargetStatePredictor {
-    private var x = Double.NaN; private var y = Double.NaN; private var z = Double.NaN
-    private var lastMs = 0L
-    override fun update(px: Double, py: Double, pz: Double, nowMs: Long) { x = px; y = py; z = pz; lastMs = nowMs }
+/**
+ * RYAN-KF handoff: the 6-state constant-velocity Kalman predictor behind the
+ * app interface. Delegates to [com.ryan.dronerelay.kf.CvKalmanPredictor] and
+ * maps the kf-frame Target3D to the app Target3D (identical fields).
+ * Production clock = System.currentTimeMillis; KfConfig holds the tuning
+ * knobs (sigmaAccelMps2, sigmaFixM, lostTimeoutMs).
+ */
+class CvTargetPredictor(
+    config: com.ryan.dronerelay.kf.KfConfig = com.ryan.dronerelay.kf.KfConfig(),
+    clock: () -> Long = System::currentTimeMillis,
+) : TargetStatePredictor {
+    private val kf = com.ryan.dronerelay.kf.CvKalmanPredictor(config, clock)
+    override fun update(px: Double, py: Double, pz: Double, nowMs: Long) =
+        kf.update(px, py, pz, nowMs)
     override fun predict(horizonMs: Long): Target3D? =
-        if (lastMs == 0L) null else Target3D(x, y, z, horizonMs)
-    override fun reset() { x = Double.NaN; y = Double.NaN; z = Double.NaN; lastMs = 0L }
-    override val lost: Boolean get() = lastMs == 0L
+        kf.predict(horizonMs)?.let { Target3D(it.x, it.y, it.z, it.horizonMs) }
+    override fun reset() = kf.reset()
+    override val lost: Boolean
+        get() = kf.lost
 }
