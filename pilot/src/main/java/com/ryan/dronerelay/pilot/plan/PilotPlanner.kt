@@ -81,6 +81,8 @@ class PilotPlanner(
     var rejCollide = 0; var rejFree = 0; var rejBackup = 0; var rejSpeed = 0
     /** Round 6: survivors rejected by the crash-contact envelope gate on the last cycle. */
     var rejContact = 0
+    /** FIX 3: survivors rejected by the hostile-fog veto (fog touching known obstacles) on the last cycle. */
+    var rejFog = 0
     /** Commit point of the first backup-rejected candidate of the last cycle (null: none). */
     var lastBackupFailPC: RoutePoint? = null
     /** spec (fwd/right/down) of that candidate, for the eval diag line. */
@@ -198,7 +200,7 @@ class PilotPlanner(
         val loggedCandidates = scored.take(cfg.maxCandidates).map { cap(it.first.worldPoints) }
 
         // (f) commit the top survivor that the backup layer signs off on.
-        rejBackup = 0; rejSpeed = 0; rejContact = 0; lastBackupFailPC = null; lastBackupFailSpec = ""
+        rejBackup = 0; rejSpeed = 0; rejContact = 0; rejFog = 0; lastBackupFailPC = null; lastBackupFailSpec = ""
         var envelopeChecks = 0
         var stuckVeto = false
         for ((c, _) in scored) {
@@ -241,6 +243,23 @@ class PilotPlanner(
                 // (OCC cell VOLUMES), same sampling convention (polyline points), same counter.
                 if (!CrashEnvelope.polylineClear(grid, backupLine(pc, vn, ve), cfg.crashContactM, nowMs, cfg.cell)) {
                     rejContact++
+                    continue
+                }
+                // FIX 3 (t_bd5a3add smoke16 seed 5000, crash box_contact gt_min=0.411): fog that
+                // TOUCHES a known obstacle counts as hostile — no motion (nor its braking line)
+                // may commit within crashContactM of an UNKNOWN cell adjacent to an OCCUPIED one.
+                // The live seed A*-aimed at a ~0.75 m gap between partially-mapped pole columns
+                // that read UNKNOWN at planning time and materialized into the committed path
+                // after commitment; the envelope can only certify KNOWN occupancy, so committing
+                // into fog hugging mapped obstacles was never certifiable. Open fog elsewhere
+                // stays passable (admissible-fog design, dead-end escapes) — see CrashEnvelope
+                // .pointHostileFogClear for the exact rule and RyanAstar (semantics untouched).
+                if (!CrashEnvelope.polylineHostileFogClear(grid, c.worldPoints, cfg.crashContactM, nowMs, cfg.cell)) {
+                    rejFog++
+                    continue
+                }
+                if (!CrashEnvelope.polylineHostileFogClear(grid, backupLine(pc, vn, ve), cfg.crashContactM, nowMs, cfg.cell)) {
+                    rejFog++
                     continue
                 }
             }

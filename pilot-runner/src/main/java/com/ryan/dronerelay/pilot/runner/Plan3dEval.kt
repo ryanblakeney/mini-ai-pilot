@@ -611,12 +611,14 @@ private fun runSeed(
                         diskInfo = " failspec=${planner.lastBackupFailSpec} pc=(%.2f,%.2f) disk=%s".format(
                             failPC.north, failPC.east, sb)
                     }
-                    println("[seed $seed] diag t=%.1f occ=%d pose=%s line=[%s] rej=%d/%d/%d/%d/%d vel=(%.2f,%.2f,%.2f) speed=%.2f goal_d=%.2f b=%s side=[%s] back=[%s]%s%s g=%s".format(
+                    println("[seed $seed] diag t=%.1f occ=%d pose=%s line=[%s] rej=%d/%d/%d/%d/%d/%d vel=(%.2f,%.2f,%.2f) speed=%.2f goal_d=%.2f b=%s side=[%s] back=[%s]%s%s g=%s".format(
                         (now - flightStart) / 1000.0, grid.occupiedCount(now),
                         cellCh(grid.query(p.north, p.east, p.down, now)), ln,
-                        // collide/free/backup/speed/contact — the 5th field (round 6) is the
-                        // crash-envelope gate rejection count (planner.rejContact).
-                        planner.rejCollide, planner.rejFree, planner.rejBackup, planner.rejSpeed, planner.rejContact,
+                        // collide/free/backup/speed/contact/fog — the 5th field (round 6) is the
+                        // crash-envelope gate rejection count (planner.rejContact), the 6th (FIX 3)
+                        // the hostile-fog veto count (planner.rejFog): commits rejected for passing
+                        // within crashContactM of UNKNOWN cells adjacent to OCCUPIED ones.
+                        planner.rejCollide, planner.rejFree, planner.rejBackup, planner.rejSpeed, planner.rejContact, planner.rejFog,
                         p.velN, p.velE, p.velD, spd,
                         horizDist(p.north, p.east, goalN, goalE).toDouble(), outp.behavior, sd, bk, diskInfo, astarInfo,
                         // DIAG: live crash-contact gate flag read from the planner's own config

@@ -83,6 +83,86 @@ object CrashEnvelope {
         return true
     }
 
+    /**
+     * FIX 3 (t_bd5a3add, smoke16 seed 5000): "fog touching a known obstacle" is NOT committable.
+     *
+     * WHY: A* passes UNKNOWN fog at unknownCostFactor 3.0 (admissible-fog design) and live seed
+     * 5000 aimed at a ~0.75 m gap that read UNKNOWN at plan time between partially-mapped pole
+     * columns; the gap materialized (6 UNKNOWN-cycle rejections visible after commitment) only
+     * AFTER the commit and the swept box clipped a pole axis (crash box_contact gt_min=0.411).
+     * CrashEnvelope can only certify KNOWN occupancy, so motion committed into fog that touches
+     * mapped obstacles was never certifiable in the first place.
+     *
+     * RULE: a point is blocked when it sits within [radius] of an UNKNOWN cell whose 8 horizontal
+     * neighbours (same down-layer, +/-1 cell in north/east, including diagonals) contain at least
+     * one OCCUPIED cell. UNKNOWN far from any mapped obstacle (open fog) stays passable by
+     * design — dead-end escapes across open fog must keep working (see the fogBlock/fogLane
+     * fixtures). The check is EXACT w.r.t. that rule: scanning OCCUPIED cells within
+     * radius + cell*sqrt2 horizontally suffices because any hostile UNKNOWN U within radius of
+     * the point shares its layer with an OCCUPIED 8-neighbour at most cell*sqrt2 further.
+     *
+     * COST: same window order as pointClear (the horizontal radius grows by ~1.4 cells), and
+     * the 8-neighbour fan-out only runs on cells that actually read OCCUPIED (sparse), only for
+     * candidates the CrashEnvelope gate already let through.
+     */
+    fun polylineHostileFogClear(grid: GridView, pts: List<RoutePoint>, radius: Float, nowMs: Long, cell: Float): Boolean {
+        for (p in pts) if (!pointHostileFogClear(grid, p.north, p.east, p.down, radius, nowMs, cell)) return false
+        return true
+    }
+
+    /** True when the point keeps [radius] metres from every UNKNOWN cell that is 8-adjacent to an OCCUPIED cell. */
+    fun pointHostileFogClear(grid: GridView, n: Float, e: Float, d: Float, radius: Float, nowMs: Long, cell: Float): Boolean {
+        if (radius <= 0f) return true
+        val r2 = radius * radius + 1e-5f                  // inclusive, same convention as pointClear
+        val rx = radius + cell * 1.4142135f               // horizontal reach to the OCCUPIED owner of a hostile fog cell
+        val rx2 = rx * rx + 1e-5f
+        val qn = n / cell; val qe = e / cell; val qd = d / cell
+        val in0 = floor(qn).toInt(); val ie0 = floor(qe).toInt(); val id0 = floor(qd).toInt()
+        val rcx = rx / cell
+        val rcz = radius / cell                           // the hostile UNKNOWN shares its layer with its OCCUPIED neighbour
+        val nLo = ceilI(qn - in0 - rcx - 1f); val nHi = floorI(qn - in0 + rcx)
+        val eLo = ceilI(qe - ie0 - rcx - 1f); val eHi = floorI(qe - ie0 + rcx)
+        val dLo = ceilI(qd - id0 - rcz - 1f); val dHi = floorI(qd - id0 + rcz)
+        var i = nLo
+        while (i <= nHi) {
+            val a0 = (in0 + i) * cell; val gn = max(max(a0 - n, n - (a0 + cell)), 0f); val gn2 = gn * gn
+            var j = eLo
+            while (j <= eHi) {
+                val b0 = (ie0 + j) * cell; val ge = max(max(b0 - e, e - (b0 + cell)), 0f); val h2 = gn2 + ge * ge
+                if (h2 <= rx2) {
+                    var k = dLo
+                    while (k <= dHi) {
+                        val c0 = (id0 + k) * cell; val gd = max(max(c0 - d, d - (c0 + cell)), 0f); val gd2 = gd * gd
+                        if (gd2 <= r2) {
+                            val ccN = a0 + cell / 2f; val ccE = b0 + cell / 2f; val ccD = c0 + cell / 2f
+                            if (grid.query(ccN, ccE, ccD, nowMs) == CellState.OCCUPIED) {
+                                var di = -1
+                                while (di <= 1) {
+                                    var dj = -1
+                                    while (dj <= 1) {
+                                        if (di != 0 || dj != 0) {
+                                            val un = ccN + di * cell; val ue = ccE + dj * cell
+                                            val ugn = max(max((un - cell / 2f) - n, n - (un + cell / 2f)), 0f)
+                                            val uge = max(max((ue - cell / 2f) - e, e - (ue + cell / 2f)), 0f)
+                                            if (ugn * ugn + uge * uge + gd2 <= r2 &&
+                                                grid.query(un, ue, ccD, nowMs) == CellState.UNKNOWN) return false
+                                        }
+                                        dj++
+                                    }
+                                    di++
+                                }
+                            }
+                        }
+                        k++
+                    }
+                }
+                j++
+            }
+            i++
+        }
+        return true
+    }
+
     // Window bounds carry a 1e-3-cell slack so boundary-touching cells are never dropped by float noise.
     private fun ceilI(v: Float): Int = kotlin.math.ceil(v - 1e-3f).toInt()
     private fun floorI(v: Float): Int = floor(v + 1e-3f).toInt()
