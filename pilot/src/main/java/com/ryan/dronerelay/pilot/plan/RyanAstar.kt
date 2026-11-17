@@ -1,0 +1,312 @@
+package com.ryan.dronerelay.pilot.plan
+
+import com.ryan.dronerelay.pilot.map.CellState
+import com.ryan.dronerelay.pilot.map.GridView
+import com.ryan.dronerelay.pilot.ports.RobotState
+import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.floor
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.sqrt
+
+/**
+ * RYAN-ASTAR (ASTAR_GUIDE.md steps 1-4): 2-D A* on the coarse grid (PlanConfig.coarseCell =
+ * 2x2 fine cells) over the horizontal (north, east) plane at the drone's current altitude
+ * (down is held fixed; the goal-down only shapes the final point).
+ *
+ * Classification (precomputed per coarse cell, memoised for the whole search by stamp):
+ *  - BLOCKED: some fine-cell centre within Euclidean routeMargin of the coarse centre
+ *    queries OCCUPIED in the fine grid (inflate-by-radius+margin, checked at down);
+ *  - FREE: all four fine cells of this coarse cell's 2x2 block query FREE;
+ *  - UNKNOWN otherwise — fog: passable, but entering costs PlanConfig.unknownCostFactor x.
+ *
+ * Search: 8-connected moves (stepLen coarseCell or coarseCell*sqrt2), octile heuristic
+ * (never scaled by unknownCostFactor — admissibility), f = g + h with smaller-h tie-break,
+ * g updated on strict improvement only, closed set never re-expanded. The box is the
+ * axis-aligned bbox of start/goal coarse cells padded by 8 m (dead-end escapes cross
+ * UNKNOWN beyond the painted walls — the pad is what makes step 2 reachable); span clamped
+ * to 220 m. Start and goal coarse cells are forced passable whatever the inflation says
+ * (the deadEnd stub start cell is inflated-blocked and MUST expand).
+ *
+ * ROUTE INFLATION (FIX 1, t_bd5a3add smoke15 deadlock at --plan-contact-m 0.9): the blocked
+ * radius is routeMargin = max(cfg.pathMargin, cfg.crashContactM). The commit gate on the
+ * primitive side (PilotPlanner's CrashEnvelope at cfg.crashContactM) demands at least
+ * crashContactM from OCC space; a route inflated by pathMargin ONLY threaded lanes whose
+ * forward primitives the gate could never commit (0/108 committable at margins 0.9-1.1,
+ * permanent stuck: A* threaded, the envelope vetoed, every cycle). Deriving the effective
+ * inflation HERE (where cfg is read) keeps every route-planning margin in one place: with the
+ * frozen default crashContactM = 0 routeMargin == pathMargin, so all contract behaviour and
+ * the five RyanAstarStep* tests are byte-identical; the eval config's non-zero crashContactM
+ * automatically inflates the search to the distance the gate will actually accept.
+ *
+ * RyanAstar is reused across replans: all search state is per-instance primitive scratch
+ * arrays sized to the largest box seen, revalidated by a generation stamp instead of being
+ * re-zeroed, plus a custom binary heap over primitive arrays (step 4: 50 replans on the
+ * 100 m field, mean <= 10 ms).
+ */
+class RyanAstar(private val cfg: PlanConfig = PlanConfig()) : RoutePlanner {
+    private val coarse = cfg.coarseCell
+    private val sqrt2 = sqrt(2.0).toFloat()
+
+    // Search-box padding around the start/goal bbox, and the per-axis span clamp (m).
+    private val padM = 8.0f
+    private val maxSpanM = 220.0f
+
+    // cellClass codes
+    private val blocked = 0.toByte()
+    private val free = 1.toByte()
+    private val unknown = 2.toByte()
+
+    // Fine-cell-centre query offsets (di,dj spanning the whole routeMargin radius) whose
+    // Euclidean distance to the coarse centre is <= routeMargin; at the locked defaults
+    // (margin 0.5, cell 0.25) the span is di,dj in -1..2 and the four corners fall outside
+    // the margin (1.5*cell*sqrt2 > 0.5). "own" marks the +/-cell/2 offsets = this coarse
+    // cell's own 2x2 fine block. The span scales with the margin so a crashContactM-sized
+    // inflation (FIX 1) actually queries out to the radius it claims (the old hard-coded
+    // -1..2 saw only 0.53 m — silently under-inflating any margin above that).
+    private val qN: FloatArray
+    private val qE: FloatArray
+    private val qOwn: BooleanArray
+
+    init {
+        val f = cfg.cell
+        val margin = max(cfg.pathMargin, cfg.crashContactM)
+        val m2 = margin * margin
+        val lo = kotlin.math.ceil(0.5f - margin / f).toInt()
+        val hi = kotlin.math.floor(margin / f + 0.5f).toInt()
+        val ns = ArrayList<Float>()
+        val es = ArrayList<Float>()
+        val own = ArrayList<Boolean>()
+        for (di in lo..hi) for (dj in lo..hi) {
+            val dn = (di - 0.5f) * f
+            val de = (dj - 0.5f) * f
+            if (dn * dn + de * de <= m2 + 1e-6f) {
+                ns.add(dn); es.add(de); own.add(abs(dn) == f / 2f && abs(de) == f / 2f)
+            }
+        }
+        qN = FloatArray(ns.size) { ns[it] }
+        qE = FloatArray(es.size) { es[it] }
+        qOwn = BooleanArray(own.size) { own[it] }
+    }
+
+    // --- per-instance scratch, reused across replans (generation-stamped) ---
+    private var cap = 0
+    private var gScores = FloatArray(0)
+    private var cameFrom = IntArray(0)
+    private var searchStamp = IntArray(0)
+    private var closedStamp = IntArray(0)
+    private var classStamp = IntArray(0)
+    private var cellClass = ByteArray(0)
+    private var gen = 0
+
+    // search box (per search): coarse index of the south-west corner + width in columns
+    private var loN = 0
+    private var loE = 0
+    private var wCols = 1
+
+    // --- custom binary heap on primitives; orders by f = g + h, ties broken by smaller h ---
+    private var heapId = IntArray(4096)
+    private var heapF = FloatArray(4096)
+    private var heapH = FloatArray(4096)
+    private var heapSize = 0
+
+    // 8 directions: cardinal first (k < 4), then diagonal.
+    private val dirN = intArrayOf(1, -1, 0, 0, 1, 1, -1, -1)
+    private val dirE = intArrayOf(0, 0, 1, -1, 1, -1, 1, -1)
+
+    override fun route(
+        grid: GridView,
+        from: RobotState,
+        goalNorth: Float,
+        goalEast: Float,
+        goalDown: Float,
+        nowMs: Long,
+    ): List<RoutePoint> {
+        val down = from.down
+        val sN = floor(from.north / coarse).toInt()
+        val sE = floor(from.east / coarse).toInt()
+        val gN = floor(goalNorth / coarse).toInt()
+        val gE = floor(goalEast / coarse).toInt()
+
+        val startPt = RoutePoint(from.north, from.east, from.down)
+        val goalPt = RoutePoint(goalNorth, goalEast, goalDown)
+        if (sN == gN && sE == gE) return listOf(startPt, goalPt)
+
+        // Box: bbox(start, goal) padded by padM each side, span clamped to maxSpanM.
+        var loNi = min(sN, gN)
+        var hiNi = max(sN, gN)
+        var loEi = min(sE, gE)
+        var hiEi = max(sE, gE)
+        val maxCells = ceil((maxSpanM / coarse).toDouble()).toInt()
+        var padN = ceil((padM / coarse).toDouble()).toInt()
+        var padE = padN
+        if (hiNi - loNi + 1 + 2L * padN > maxCells) padN = max(0, (maxCells - (hiNi - loNi + 1)) / 2)
+        if (hiEi - loEi + 1 + 2L * padE > maxCells) padE = max(0, (maxCells - (hiEi - loEi + 1)) / 2)
+        loNi -= padN; hiNi += padN
+        loEi -= padE; hiEi += padE
+        loN = loNi
+        loE = loEi
+        val rows = hiNi - loNi + 1
+        wCols = hiEi - loEi + 1
+
+        val size = rows.toLong() * wCols
+        if (size > cap) {
+            val s = size.toInt()
+            cap = s
+            gScores = FloatArray(s)
+            cameFrom = IntArray(s)
+            searchStamp = IntArray(s)
+            closedStamp = IntArray(s)
+            classStamp = IntArray(s)
+            cellClass = ByteArray(s)
+        }
+        if (++gen == Int.MAX_VALUE) { // stamp exhaustion: stale entries can't alias anymore
+            searchStamp.fill(0); closedStamp.fill(0); classStamp.fill(0); gen = 1
+        }
+
+        heapSize = 0
+        val startId = id(sN, sE)
+        val goalId = id(gN, gE)
+        val h0 = heuristic(sN, sE, gN, gE)
+        searchStamp[startId] = gen
+        gScores[startId] = 0f
+        cameFrom[startId] = -1
+        heapPush(startId, h0, h0)
+
+        val stepCard = coarse
+        val stepDiag = coarse * sqrt2
+        var found = false
+        while (heapSize > 0) {
+            val cur = heapPop()
+            if (closedStamp[cur] == gen) continue
+            closedStamp[cur] = gen
+            if (cur == goalId) { found = true; break }
+            val ci = loN + cur / wCols
+            val cj = loE + cur - (cur / wCols) * wCols
+            val g = gScores[cur]
+            for (k in 0 until 8) {
+                val ni = ci + dirN[k]
+                val nj = cj + dirE[k]
+                if (ni < loN || ni > hiNi || nj < loE || nj > hiEi) continue
+                val nid = id(ni, nj)
+                var cls = classify(grid, nid, ni, nj, down, nowMs)
+                if (cls == blocked && nid != goalId) continue
+                val step = if (k < 4) stepCard else stepDiag
+                // Goal cell is forced passable and priced as FREE (may be inflation-blocked).
+                val cost = if (cls == unknown && nid != goalId) step * cfg.unknownCostFactor else step
+                val ng = g + cost
+                if (searchStamp[nid] != gen) {
+                    searchStamp[nid] = gen
+                    gScores[nid] = ng
+                    cameFrom[nid] = cur
+                    val h = heuristic(ni, nj, gN, gE)
+                    heapPush(nid, ng + h, h)
+                } else if (ng < gScores[nid]) { // strict improvement only
+                    gScores[nid] = ng
+                    cameFrom[nid] = cur
+                    val h = heuristic(ni, nj, gN, gE)
+                    heapPush(nid, ng + h, h)
+                }
+            }
+        }
+        if (!found) return emptyList()
+
+        // Reconstruct: exact start, coarse centres (skipped if equal to start), exact goal.
+        val rev = ArrayList<Int>()
+        var c = goalId
+        while (c != startId) {
+            rev.add(c)
+            c = cameFrom[c]
+        }
+        val pts = ArrayList<RoutePoint>(rev.size + 2)
+        pts.add(startPt)
+        for (i in rev.indices.reversed()) {
+            val cid = rev[i]
+            val cn = (loN + cid / wCols + 0.5f) * coarse
+            val ce = (loE + cid - (cid / wCols) * wCols + 0.5f) * coarse
+            if (cn == from.north && ce == from.east) continue
+            pts.add(RoutePoint(cn, ce, down))
+        }
+        pts.add(goalPt)
+        return pts
+    }
+
+    private fun id(ci: Int, cj: Int): Int = (ci - loN) * wCols + (cj - loE)
+
+    /** Octile heuristic in metres; admissible — NEVER multiplied by unknownCostFactor. */
+    private fun heuristic(ci: Int, cj: Int, gi: Int, gj: Int): Float {
+        val dx = abs(ci - gi)
+        val dy = abs(cj - gj)
+        return (dx + dy + (sqrt2 - 2f) * min(dx, dy)) * coarse
+    }
+
+    /** Three-state class of a coarse cell, memoised for this search (stamp = gen). */
+    private fun classify(grid: GridView, cellId: Int, ci: Int, cj: Int, down: Float, nowMs: Long): Byte {
+        if (classStamp[cellId] == gen) return cellClass[cellId]
+        val cc = (ci + 0.5f) * coarse
+        val ce = (cj + 0.5f) * coarse
+        var allFree = true
+        for (q in qN.indices) {
+            val st = grid.query(cc + qN[q], ce + qE[q], down, nowMs)
+            if (st == CellState.OCCUPIED) {
+                cellClass[cellId] = blocked
+                classStamp[cellId] = gen
+                return blocked
+            }
+            if (qOwn[q] && st != CellState.FREE) allFree = false
+        }
+        val cls = if (allFree) free else unknown
+        cellClass[cellId] = cls
+        classStamp[cellId] = gen
+        return cls
+    }
+
+    // --- binary heap: min on f, ties broken toward smaller h (prefer known-free toward goal) ---
+    private fun heapLess(a: Int, b: Int): Boolean =
+        heapF[a] < heapF[b] || (heapF[a] == heapF[b] && heapH[a] < heapH[b])
+
+    private fun heapSwap(a: Int, b: Int) {
+        val ti = heapId[a]; heapId[a] = heapId[b]; heapId[b] = ti
+        val tf = heapF[a]; heapF[a] = heapF[b]; heapF[b] = tf
+        val th = heapH[a]; heapH[a] = heapH[b]; heapH[b] = th
+    }
+
+    private fun heapPush(id: Int, f: Float, h: Float) {
+        if (heapSize == heapId.size) {
+            val s = heapSize * 2
+            heapId = heapId.copyOf(s)
+            heapF = heapF.copyOf(s)
+            heapH = heapH.copyOf(s)
+        }
+        var i = heapSize++
+        heapId[i] = id; heapF[i] = f; heapH[i] = h
+        while (i > 0) {
+            val p = (i - 1) / 2
+            if (!heapLess(i, p)) break
+            heapSwap(i, p)
+            i = p
+        }
+    }
+
+    private fun heapPop(): Int {
+        val top = heapId[0]
+        heapSize--
+        if (heapSize > 0) {
+            heapId[0] = heapId[heapSize]
+            heapF[0] = heapF[heapSize]
+            heapH[0] = heapH[heapSize]
+            var i = 0
+            while (true) {
+                val l = 2 * i + 1
+                if (l >= heapSize) break
+                val r = l + 1
+                val m = if (r < heapSize && heapLess(r, l)) r else l
+                if (!heapLess(m, i)) break
+                heapSwap(m, i)
+                i = m
+            }
+        }
+        return top
+    }
+}

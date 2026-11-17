@@ -1,0 +1,11 @@
+{
+  "fx": 853.951,
+  "fy": 905.581,
+  "cx": 639.5,
+  "cy": 360.98,
+  "width": 1280,
+  "height": 720,
+  "pitch_deg": -27.5,
+  "note": "CAM-O refit intrinsics (camera-parity FINDINGS s2). pitch_deg = FPV gimbal tilt, negative = down; the camera frame follows the parallax.py convention.",
+  "pitchDeg": -27.5
+}

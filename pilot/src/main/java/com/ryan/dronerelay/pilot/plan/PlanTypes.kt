@@ -1,0 +1,80 @@
+package com.ryan.dronerelay.pilot.plan
+
+import com.ryan.dronerelay.pilot.core.VelCmd
+
+/**
+ * PLAN-3Da shared types (PLAN3DA_DECISIONS_20261116 — these shapes are CONTRACTUAL:
+ * guides, tests and follow-up workers compile against them; do not rename).
+ * World frame is NED: x = north, y = east, z = DOWN positive, yaw clockwise from north
+ * (same convention as pilot.map.GridPose / pilot.ports.RobotState).
+ */
+
+/** One world point on a planned route (metres, NED). */
+data class RoutePoint(val north: Float, val east: Float, val down: Float)
+
+/** Top-level behaviour state machine of the pilot (see PLAN-3Da decisions). */
+enum class Behavior { CRUISE, LOOK, STUCK, ARRIVE }
+
+/**
+ * Every locked constant from PLAN3DA_DECISIONS_20261116 in one place, with the locked
+ * defaults. Downstream code must read thresholds from here, never hard-code them.
+ */
+data class PlanConfig(
+    // --- grid / geometry ---
+    val cell: Float = 0.25f,                     // fine cell edge (GridConfig default)
+    val droneRadius: Float = 0.30f,              // physical drone radius
+    val inflationMargin: Float = 0.20f,          // planning slack on top of the radius
+    val pathMargin: Float = 0.50f,               // inflate obstacles by droneRadius + inflationMargin
+    val coarseCell: Float = 0.50f,               // A* search cell = 2x2 fine cells
+    val unknownCostFactor: Float = 3.0f,         // UNKNOWN cells passable at ~3x cost
+    // --- braking / latency ---
+    val brakeAccel: Float = 2.0f,                // a in the braking rule, m/s^2
+    val latencyS: Float = 0.4f,                  // L in the braking rule (total latency), s
+    val speedRuleMargin: Float = 0.5f,           // v*L + v^2/(2a) <= freeDistance - margin
+    val brakingCheckRadius: Float = 0.3f,        // drone-radius margin swept around the braking line
+    // --- planning horizons ---
+    val carrotM: Float = 5.0f,                   // carrot distance along the route
+    val commitSliceS: Float = 0.5f,              // known-free hard rule window
+    val horizonS: Float = 4.0f,                  // primitive horizon
+    val dtS: Float = 0.1f,                       // primitive sample dt
+    val speedCap: Float = 1.5f,                  // horiz speed cap, m/s
+    val lateralCap: Float = 0.4f,                // right/left cap, m/s
+    val verticalCap: Float = 0.4f,               // up/down cap, m/s
+    val horizAccelCap: Float = 1.5f,             // constant-accel ramp cap, horiz m/s^2
+    val vertAccelCap: Float = 1.0f,              // constant-accel ramp cap, vert m/s^2
+    val fwdSpeeds: List<Float> = listOf(0f, 0.4f, 0.8f, 1.2f, 1.5f),
+    val rightSpeeds: List<Float> = listOf(-0.4f, 0f, 0.4f),
+    val downRates: List<Float> = listOf(-0.4f, 0f, 0.4f),
+    val yawRates: List<Float> = listOf(-15f, 0f, 15f),   // deg/s
+    // --- yaw bins ---
+    val yawBins: Int = 24,                       // 24 bins of 15 deg, round-to-nearest
+    val yawBinDeg: Float = 15.0f,
+    // --- crash-contact envelope (round 6; ADDITIVE, default 0 = gate OFF so frozen tests
+    //     keep byte-identical behaviour; the PLAN-3D eval runner sets 0.65 = twin DRONE_CONTACT_M) ---
+    val crashContactM: Float = 0f,             // committed primitive polylines AND their backup braking lines must keep this much clearance from OCCUPIED cell volumes (CrashEnvelope)
+    // --- behaviour timeouts / gates ---
+    val lookTimeoutS: Float = 3.0f,              // LOOK after 3 s stalled
+    val stuckTimeoutS: Float = 3.0f,             // STUCK after 3 s with no valid candidate
+    val lookYawRateDps: Float = 15.0f,           // in-place yaw-scan rate during LOOK, deg/s (runner may raise so a full 360 deg sweep fits one LOOK window)
+    val arriveGateM: Float = 1.0f,               // ARRIVE gate (RouteLimits.REACH_M)
+    // --- scoring weights ---
+    val wProgress: Float = 1.0f,
+    val wClearance: Float = 0.3f,
+    val wLookWhereYouFly: Float = 0.5f,
+    val wSmoothness: Float = 0.2f,
+    val wInformation: Float = 0.0f,
+    val wVisibility: Float = 0.0f,
+    // --- logging / limits ---
+    val maxCandidates: Int = 8,                  // fpvlog 'c' list cap
+    val maxPathPoints: Int = 32                  // fpvlog polyline cap
+)
+
+/** One planning cycle result (PlanOutput maps onto the frozen fpvlog `paths` record). */
+data class PlanOutput(
+    val cmd: VelCmd,
+    val behavior: Behavior,
+    val chosen: List<RoutePoint>?,           // planned path world points (<= 32 for fpvlog)
+    val backup: List<RoutePoint>?,           // backup stop path or null
+    val candidates: List<List<RoutePoint>>,  // up to 8 top candidates for logging
+    val tag: String?,
+)
