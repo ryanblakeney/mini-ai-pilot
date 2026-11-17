@@ -31,9 +31,10 @@ fun parsePoseTrue(js: String, recvMs: Long): PoseTrue {
  * Parse a bridge `D` depth payload into the MAP-1 [DepthFrame] for the w x h grid.
  * Intrinsics arrive in FULL-frame pixels (fw x fh, e.g. 960x540) and are SCALED to the grid:
  * fx*w/fw, fy*h/fh, cx*w/fw, cy*h/fh. Invalid cells (<= 0, all-invalid blocks emit -1.0) map to
- * Float.NaN — the MAP-1 "no return" contract. meters is row-major.
- * FIX F: "d" is now the bridge's 10th-percentile block pool (thin-obstacle survival); the legacy
- * per-block median arrives alongside as "dmed" with "dmode":"p10", but ONLY "d" feeds the grid.
+ * Float.NaN — the MAP-1 "no return" contract. meters is row-major. Parsing is generic in w/h.
+ * FIX G: "d" is now the bridge's 192x108 5x5px-block MEDIAN pool (dmode "median-4x4"); the
+ * obsolete "dmed" channel was dropped from the wire. sx = w/fw = 192/960 = 0.2, sy = 0.2 —
+ * see DepthParse192x108Test in :pilot-runner for the pinned contract.
  */
 fun parseDepthJson(js: String, recvMs: Long): DepthFrame {
     val j = JSONObject(js)
