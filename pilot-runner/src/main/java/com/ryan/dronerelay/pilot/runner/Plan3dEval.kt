@@ -57,7 +57,7 @@ import kotlin.system.exitProcess
  *
  * Usage: Plan3dEval [--seeds 5000-5031,6000-6002] [--sim-host h[:p]] [--scenes <json>]
  *                   [--out-dir plan3d_eval] [--max-s 180] [--plan-contact-m 0.35]
- *                   [--ground-elevation-m 0] [--dry]
+ *                   [--ground-elevation-m 0] [--rays 192] [--lead 0.3] [--dry]
  * Exit 0 even on seed failures (it is an eval); non-zero only for connect/infra failures.
  */
 
@@ -78,6 +78,19 @@ fun parseSeedSpec(spec: String): List<Int> {
         } else out.add(tok.toIntOrNull() ?: throw IllegalArgumentException("bad seed '$tok'"))
     }
     return out.toList()
+}
+
+/**
+ * `--rays N` -> GridConfig (t_bd5a3add): raysX = N, raysY = N*9/16 — the 16:9 aspect of the
+ * bridge capture, integer-exact at every size the bridge ships: 192->108 (the D frame's native
+ * w x h, ray-per-pixel — the DEFAULT: 64 rays across a 192-wide frame subsamples the angles 3x
+ * and lets thin 12 cm poles fall BETWEEN rays, a verified crash root cause), 96->54, 64->36.
+ * parseDepthJson already scales intrinsics to the D frame's own w/h generically, so at
+ * rays = 192 the DepthFrame and the grid share pixel space exactly (see DepthParse192x108Test).
+ */
+fun plan3dGridConfig(rays: Int): GridConfig {
+    require(rays > 0) { "--rays must be > 0 (got $rays)" }
+    return GridConfig(raysX = rays, raysY = rays * 9 / 16)
 }
 
 fun loadScenes(path: String): Map<Int, SceneDef> {
@@ -135,6 +148,15 @@ fun main(args: Array<String>) {
     // on every ingest: mapped ground returns must never veto the flight envelope (smoke8/9 ground
     // self-collision), while deeper cells stay OCCUPIED so descent stays honestly blocked.
     val groundElevDownM = SimpleArgs.float(parsed, "ground-elevation-m", 0f)
+    // --rays (t_bd5a3add): grid ray budget. DEFAULT 192 = the D frame's native width (192x108
+    // since FIX G) so every ray samples a distinct pixel — the old GridConfig() default of
+    // 64x36 mapped 64 rays onto the 192-wide frame (CameraRays.pixelOf), a 3x angular
+    // subsample that let thin 12 cm poles fall between rays (verified crash root cause).
+    // --lead: LatencyPredictor lead in seconds (planner plans from the state this far ahead).
+    val gridCfg = try { plan3dGridConfig(SimpleArgs.int(parsed, "rays", 192)) } catch (e: IllegalArgumentException) {
+        System.err.println("[plan3d] --rays: ${e.message}"); exitProcess(64)
+    }
+    val leadS = SimpleArgs.float(parsed, "lead", 0.3f)
     val dry = parsed["dry"] == "true"
     val seeds = try {
         if (parsed.containsKey("seeds")) parseSeedSpec(parsed["seeds"]!!) else (5000..5031).toList()
@@ -187,7 +209,7 @@ fun main(args: Array<String>) {
     }.apply { isDaemon = true; name = "plan3d-read" }.start()
 
     send('C', """{"cmd":"enable"}""")
-    println("[plan3d] connected ${sim.host}:${sim.port} seeds=${seeds.size} out=${outDir} dry=$dry")
+    println("[plan3d] connected ${sim.host}:${sim.port} seeds=${seeds.size} out=${outDir} dry=$dry rays=${gridCfg.raysX}x${gridCfg.raysY} lead_s=$leadS")
 
     // wait for a first P so infra problems surface once, not per seed
     val tConn = System.currentTimeMillis()
@@ -207,7 +229,7 @@ fun main(args: Array<String>) {
     for (seed in seeds) {
         val scene = scenes[seed]
         if (scene == null) { println("[seed $seed] SKIP no scene in $scenesPath"); continue }
-        val r = runSeed(seed, scene, send, sink, latestDepth, latestPose, sReplies, readerLost, outDir, maxMs, dry, planContactM, groundElevDownM)
+        val r = runSeed(seed, scene, send, sink, latestDepth, latestPose, sReplies, readerLost, outDir, maxMs, dry, planContactM, groundElevDownM, gridCfg, leadS)
         results.add(r)
         val v = r.getString("verdict")
         counts[v] = (counts[v] ?: 0) + 1
@@ -252,6 +274,7 @@ private fun runSeed(
     latestPose: AtomicReference<PoseTrue?>,
     sReplies: ConcurrentLinkedQueue<JSONObject>, readerLost: AtomicBoolean,
     outDir: File, maxMs: Long, dry: Boolean, planContactM: Float, groundElevDownM: Float,
+    gridCfg: GridConfig, leadS: Float,
 ): JSONObject {
     val row = JSONObject().put("seed", seed)
     fun done(verdict: String, reason: String, extra: JSONObject.() -> Unit = {}): JSONObject {
@@ -365,7 +388,7 @@ private fun runSeed(
     // the seed ends spawn_invalid — a rig/grid artifact (smoke8: ground returns mapped inside the
     // drone's own z-band at hover), the planner never got a fair field. UNKNOWN never counts; no
     // depth within 5 s skips the probe honestly (the loop's own watchdogs cover a silent bridge).
-    val grid = RollingGrid(GridConfig())
+    val grid = RollingGrid(gridCfg)   // --rays (--rays default 192 => 192x108, ray-per-pixel)
     run {
         val tGuard = System.currentTimeMillis()
         var dep = latestDepth.get()
@@ -407,7 +430,7 @@ private fun runSeed(
     val flightStart = System.currentTimeMillis()
     val writer = FpvlogWriter(File(outDir, "seed$seed.fpvlog.jsonl").path, "plan3d seed $seed", flightStart / 1000.0)
     // grid: created at the FIX H self-contact guard above (same instance, now with one ingest)
-    val predictor = LatencyPredictor(0.3f)
+    val predictor = LatencyPredictor(leadS)   // --lead seconds (default 0.3, PILOT_DESIGN §1)
     // Full-sweep LOOK config (cold-start deadlock experiment): 360 deg / 25 deg/s = 14.4 s sweep
     // fits the 16 s LOOK window (= stuckTimeoutS, so STUCK never interrupts a scan); the initial
     // CRUISE stall before LOOK is lookTimeoutS = 4 s. Defaults stay frozen in PlanConfig; only
@@ -447,7 +470,9 @@ private fun runSeed(
         println("[seed $seed] gatestamp cfg_crashContactM=${planCfg.crashContactM} plan_ms_gate_check=" +
             "pointClear=$gateClear nearest_occ_m=" + (if (nearestOccM.isInfinite()) "inf" else "%.3f".format(nearestOccM)) +
             " grid_runner=${System.identityHashCode(grid)} grid_planner=${System.identityHashCode(planner.grid)}" +
-            " cfg_hash=${System.identityHashCode(planCfg)}")
+            " cfg_hash=${System.identityHashCode(planCfg)}" +
+            // t_bd5a3add: pin the live grid ray budget + prediction lead per seed (append-only).
+            " rays=${gridCfg.raysX}x${gridCfg.raysY} lead_s=$leadS")
         System.out.flush()
     }
     val gateOn = planCfg.crashContactM > 0f    // exactly PilotPlanner.kt:184's live gate condition
@@ -596,7 +621,12 @@ private fun runSeed(
                         horizDist(p.north, p.east, goalN, goalE).toDouble(), outp.behavior, sd, bk, diskInfo, astarInfo,
                         // DIAG: live crash-contact gate flag read from the planner's own config
                         // instance every tick (always-cheap) — ON iff PilotPlanner.kt:184 passes.
-                        if (gateOn) "ON" else "OFF"))
+                        if (gateOn) "ON" else "OFF") +
+                        // LAG INSTRUMENTATION (t_bd5a3add): the command actually streamed at the
+                        // bridge between planner ticks (lastCmd from the PREVIOUS plan tick —
+                        // this tick's res.cmd is appended to the fpvlog tag below). Paired with
+                        // the achieved vel=(...) ahead of it, it prices the command->response lag.
+                        " cmd=(%.2f,%.2f,%.2f)".format(lastCmd.fwd, lastCmd.right, lastCmd.down))
                 }
                 val res = safety.filter(outp.cmd, SafetyInput(now, now, p.tMs, p.alt, p.north, p.east, p.yawDeg, 100, null, true))
                 if (res.action != SafetyAction.NONE) println("[seed $seed] safety ${res.action}: ${res.reasons}")
@@ -610,7 +640,11 @@ private fun runSeed(
                         (now - flightStart) / 1000.0,
                         doubleArrayOf(p.north.toDouble(), p.east.toDouble(), p.down.toDouble()), q,
                         doubleArrayOf(goalN.toDouble(), goalE.toDouble(), goalD.toDouble()),
-                        lastTag + " b=" + lastBehavior,
+                        // LAG INSTRUMENTATION (t_bd5a3add): this tick's COMMITTED command appended
+                        // to the tag — every planner tick (the 10 Hz sink re-sends exactly this
+                        // until the next plan), so fpvlog pairs cmd -> achieved vel for lag fits.
+                        lastTag + " b=" + lastBehavior +
+                            " cmd=(%.2f,%.2f,%.2f)".format(lastCmd.fwd, lastCmd.right, lastCmd.down),
                         outp.chosen?.let { fitPts(it) }, outp.backup?.let { fitPts(it) },
                         outp.candidates.take(8).map { fitPts(it) },
                     )
