@@ -6,6 +6,7 @@ import com.ryan.dronerelay.pilot.map.CellState
 import com.ryan.dronerelay.pilot.map.GridPose
 import com.ryan.dronerelay.pilot.map.VoxelKeys
 import com.ryan.dronerelay.pilot.plan.Behavior
+import com.ryan.dronerelay.pilot.plan.CrashEnvelope
 import com.ryan.dronerelay.pilot.plan.PilotPlanner
 import com.ryan.dronerelay.pilot.plan.RyanAstar
 import com.ryan.dronerelay.pilot.plan.RyanSafeCheck
@@ -43,8 +44,10 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.hypot
+import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
+import kotlin.math.sqrt
 import kotlin.system.exitProcess
 
 /**
@@ -423,6 +426,31 @@ private fun runSeed(
     require(planContactM > 0f) { "plan envelope disabled: crashContactM must be > 0 to keep the collision+backup gates ON (got $planContactM)" }
     val planCfg = plan3dPlanConfig(planContactM)
     val planner = PilotPlanner(grid, planCfg, RyanAstar(), RyanSafeCheck()) { System.currentTimeMillis() }
+    // ---- DIAG gatestamp (t_bd5a3add): pin whether the crash-contact gates are REALLY ON in the
+    // live path. cfg_crashContactM is read back from planCfg — the ACTUAL PlanConfig instance
+    // handed to PilotPlanner on the line above (PilotPlanner caches its cfg privately at
+    // PilotPlanner.kt:29; this is the same object reference, so the read-back IS the live value
+    // the gate at PilotPlanner.kt:184 tests). pointClear runs the SAME helper the commit gate at
+    // PilotPlanner.kt:187/197 uses (CrashEnvelope.pointClear / polylineClear share the per-point
+    // test), at the live settle pose p0, with that exact margin and cfg.cell, on the planner's
+    // OWN cached grid reference. grid_runner vs grid_planner identity hashes prove the runner's
+    // per-ingest updates hit the same RollingGrid the planner commit-checks (PilotPlanner caches
+    // grid at construction, PilotPlanner.kt:28 — the runner builds it once per seed at the FIX H
+    // guard and only mutates it, never rebuilds it, so these MUST match; a mismatch would mean the
+    // planner is planning against a stale map). nearest_occ_m is the true distance from the pose
+    // to the nearest OCCUPIED cell VOLUME (0.0 = inside). Diagnostics only: no behavior change.
+    run {
+        val tGate = System.currentTimeMillis()
+        val gateClear = CrashEnvelope.pointClear(
+            planner.grid, p0.north, p0.east, p0.down, planCfg.crashContactM, tGate, planCfg.cell)
+        val nearestOccM = nearestOccVolumeDistanceM(grid, p0.north, p0.east, p0.down, tGate)
+        println("[seed $seed] gatestamp cfg_crashContactM=${planCfg.crashContactM} plan_ms_gate_check=" +
+            "pointClear=$gateClear nearest_occ_m=" + (if (nearestOccM.isInfinite()) "inf" else "%.3f".format(nearestOccM)) +
+            " grid_runner=${System.identityHashCode(grid)} grid_planner=${System.identityHashCode(planner.grid)}" +
+            " cfg_hash=${System.identityHashCode(planCfg)}")
+        System.out.flush()
+    }
+    val gateOn = planCfg.crashContactM > 0f    // exactly PilotPlanner.kt:184's live gate condition
     // ---- diag instrumentation: own A* instance (scratch state independent of the planner's) ----
     val diagAstar = RyanAstar()
     var planTicks = 0
@@ -558,14 +586,17 @@ private fun runSeed(
                         diskInfo = " failspec=${planner.lastBackupFailSpec} pc=(%.2f,%.2f) disk=%s".format(
                             failPC.north, failPC.east, sb)
                     }
-                    println("[seed $seed] diag t=%.1f occ=%d pose=%s line=[%s] rej=%d/%d/%d/%d/%d vel=(%.2f,%.2f,%.2f) speed=%.2f goal_d=%.2f b=%s side=[%s] back=[%s]%s%s".format(
+                    println("[seed $seed] diag t=%.1f occ=%d pose=%s line=[%s] rej=%d/%d/%d/%d/%d vel=(%.2f,%.2f,%.2f) speed=%.2f goal_d=%.2f b=%s side=[%s] back=[%s]%s%s g=%s".format(
                         (now - flightStart) / 1000.0, grid.occupiedCount(now),
                         cellCh(grid.query(p.north, p.east, p.down, now)), ln,
                         // collide/free/backup/speed/contact — the 5th field (round 6) is the
                         // crash-envelope gate rejection count (planner.rejContact).
                         planner.rejCollide, planner.rejFree, planner.rejBackup, planner.rejSpeed, planner.rejContact,
                         p.velN, p.velE, p.velD, spd,
-                        horizDist(p.north, p.east, goalN, goalE).toDouble(), outp.behavior, sd, bk, diskInfo, astarInfo))
+                        horizDist(p.north, p.east, goalN, goalE).toDouble(), outp.behavior, sd, bk, diskInfo, astarInfo,
+                        // DIAG: live crash-contact gate flag read from the planner's own config
+                        // instance every tick (always-cheap) — ON iff PilotPlanner.kt:184 passes.
+                        if (gateOn) "ON" else "OFF"))
                 }
                 val res = safety.filter(outp.cmd, SafetyInput(now, now, p.tMs, p.alt, p.north, p.east, p.yawDeg, 100, null, true))
                 if (res.action != SafetyAction.NONE) println("[seed $seed] safety ${res.action}: ${res.reasons}")
@@ -750,3 +781,22 @@ private fun writeOccDump(outDir: File, seed: Int, grid: RollingGrid, nowMs: Long
 }
 
 private fun fmtM(x: Double): String = if (x.isFinite()) "%.3f".format(x) else "inf"
+
+/**
+ * DIAG (t_bd5a3add gatestamp): distance in metres from the pose to the nearest OCCUPIED cell
+ * VOLUME the grid reports at [nowMs] (gap to the cell's box, 0.0 when inside; +inf when nothing
+ * is occupied). Pure read-only over occupancySnapshot — no store mutation, no behavior change.
+ */
+private fun nearestOccVolumeDistanceM(grid: RollingGrid, n: Float, e: Float, d: Float, nowMs: Long): Double {
+    val half = grid.cfg.cell / 2f
+    var best = Double.POSITIVE_INFINITY
+    for ((key, _) in grid.occupancySnapshot(nowMs)) {
+        val c = VoxelKeys.centerOf(grid.cfg, key)
+        val gn = max(abs(c[0] - n) - half, 0f).toDouble()
+        val ge = max(abs(c[1] - e) - half, 0f).toDouble()
+        val gd = max(abs(c[2] - d) - half, 0f).toDouble()
+        val dist = sqrt(gn * gn + ge * ge + gd * gd)
+        if (dist < best) best = dist
+    }
+    return best
+}
