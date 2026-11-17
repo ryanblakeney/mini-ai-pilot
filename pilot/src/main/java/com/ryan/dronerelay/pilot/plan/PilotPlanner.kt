@@ -25,7 +25,7 @@ import kotlin.math.min
  * latency prediction — the caller pre-compensates its inputs.
  */
 class PilotPlanner(
-    private val grid: GridView,
+    val grid: GridView,
     private val cfg: PlanConfig,
     private val routePlanner: RoutePlanner,
     private val backup: BackupChecker,
@@ -42,6 +42,13 @@ class PilotPlanner(
     private var stallSinceMs: Long? = null
     private var lookSinceMs: Long? = null
     private var lastSpec: PrimitiveSpec? = null
+
+    // ---- DIAG (eval instrumentation only, semantics untouched): rejections on the last cycle ----
+    var rejCollide = 0; var rejFree = 0; var rejBackup = 0; var rejSpeed = 0
+    /** Commit point of the first backup-rejected candidate of the last cycle (null: none). */
+    var lastBackupFailPC: RoutePoint? = null
+    /** spec (fwd/right/down) of that candidate, for the eval diag line. */
+    var lastBackupFailSpec = ""
 
     override fun plan(state: RobotState, goalNorth: Float, goalEast: Float, goalDown: Float): VelCmd =
         planDetailed(state, goalNorth, goalEast, goalDown, clock()).cmd
@@ -72,6 +79,7 @@ class PilotPlanner(
 
         // (d) HARD rules + (e) score survivors.
         val startCentre = cellCentre(state.north, state.east, state.down)
+        rejCollide = 0; rejFree = 0
         val scored = ArrayList<Pair<PrimitiveCandidate, Float>>(cands.size)
         for (c in cands) {
             var hit = false
@@ -83,13 +91,13 @@ class PilotPlanner(
                 if (grid.query(n, e, d, nowMs) == CellState.OCCUPIED) { hit = true; break }
                 x += 3
             }
-            if (hit) continue
+            if (hit) { rejCollide++; continue }
             var freeOk = true
             for (i in 0..min(commitIdx, c.worldPoints.size - 1)) {
                 val p = c.worldPoints[i]
                 if (grid.query(p.north, p.east, p.down, nowMs) != CellState.FREE) { freeOk = false; break }
             }
-            if (!freeOk) continue
+            if (!freeOk) { rejFree++; continue }
             val s = cfg.wProgress * progress(c.worldPoints, current, carrot) +
                 cfg.wClearance * clearance(grid, c.worldPoints, state.yawDeg, nowMs) +
                 cfg.wLookWhereYouFly * lookWhereYouFly(c.spec, grid, current, state.yawDeg, nowMs) +
@@ -111,6 +119,7 @@ class PilotPlanner(
         val loggedCandidates = scored.take(cfg.maxCandidates).map { cap(it.first.worldPoints) }
 
         // (f) commit the top survivor that the backup layer signs off on.
+        rejBackup = 0; rejSpeed = 0; lastBackupFailPC = null; lastBackupFailSpec = ""
         for ((c, _) in scored) {
             val p0 = c.worldPoints[0]
             val pc = c.worldPoints[commitIdx]
@@ -118,8 +127,15 @@ class PilotPlanner(
             val vn = (pc.north - p0.north) / cfg.commitSliceS
             val ve = (pc.east - p0.east) / cfg.commitSliceS
             val vD = (pc.down - p0.down) / cfg.commitSliceS
-            if (!backup.backupSafe(grid, pc.north, pc.east, pc.down, vn, ve, vD, nowMs)) continue
-            if (hypot(vn.toDouble(), ve.toDouble()) > backup.maxSafeSpeed(grid, pc.north, pc.east, pc.down, state.yawDeg, nowMs)) continue
+            if (!backup.backupSafe(grid, pc.north, pc.east, pc.down, vn, ve, vD, nowMs)) {
+                rejBackup++
+                if (lastBackupFailPC == null) {
+                    lastBackupFailPC = pc
+                    lastBackupFailSpec = "%.1f/%.1f/%.1f".format(c.spec.fwd, c.spec.right, c.spec.down)
+                }
+                continue
+            }
+            if (hypot(vn.toDouble(), ve.toDouble()) > backup.maxSafeSpeed(grid, pc.north, pc.east, pc.down, state.yawDeg, nowMs)) { rejSpeed++; continue }
 
             val (bf, br, bd) = Geo.nedToBody(vn, ve, vD, state.yawDeg)
             val cmd = VelCmd(bf, br, bd, c.spec.yawRate)

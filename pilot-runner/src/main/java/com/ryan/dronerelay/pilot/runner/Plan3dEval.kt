@@ -2,7 +2,9 @@ package com.ryan.dronerelay.pilot.runner
 
 import com.ryan.dronerelay.pilot.core.VelCmd
 import com.ryan.dronerelay.pilot.log.FpvlogWriter
+import com.ryan.dronerelay.pilot.map.CellState
 import com.ryan.dronerelay.pilot.map.GridPose
+import com.ryan.dronerelay.pilot.map.VoxelKeys
 import com.ryan.dronerelay.pilot.plan.Behavior
 import com.ryan.dronerelay.pilot.plan.PilotPlanner
 import com.ryan.dronerelay.pilot.plan.PlanConfig
@@ -40,6 +42,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.hypot
 import kotlin.math.sin
 import kotlin.system.exitProcess
 
@@ -208,6 +211,13 @@ fun main(args: Array<String>) {
 private fun fmt(r: JSONObject, key: String): String =
     if (r.has(key) && !r.isNull(key)) "%.2f".format(r.getDouble(key)) else "-"
 
+/** One-char cell state for the compact diag line. */
+private fun cellCh(s: CellState): Char = when (s) {
+    CellState.OCCUPIED -> 'O'
+    CellState.FREE -> 'F'
+    CellState.UNKNOWN -> 'U'
+}
+
 private fun runSeed(
     seed: Int, scene: SceneDef,
     send: (Char, String) -> Boolean, sink: SimSink,
@@ -296,6 +306,10 @@ private fun runSeed(
     val grid = RollingGrid(GridConfig())
     val predictor = LatencyPredictor(0.3f)
     val planner = PilotPlanner(grid, PlanConfig(), RyanAstar(), RyanSafeCheck()) { System.currentTimeMillis() }
+    // ---- diag instrumentation: own A* instance (scratch state independent of the planner's) ----
+    val diagAstar = RyanAstar()
+    var planTicks = 0
+    var lastAstarMs = -10_000L
     val safety = SafetyLayer(SafetyConfig())
     val monitor = VerdictMonitor(VerdictConfig(timeoutMs = maxMs)).apply { start(flightStart, p0.north, p0.east, goalN, goalE) }
 
@@ -328,12 +342,71 @@ private fun runSeed(
             val yawRad = Math.toRadians(p.yawDeg.toDouble())
             grid.update(GridPose(now, p.north + CAM_OFF_M * cos(yawRad).toFloat(), p.east + CAM_OFF_M * sin(yawRad).toFloat(),
                 p.down, p.yawDeg, 0f), depth.first)
+            // INGEST FIX (deadlock at spawn): the depth viewpoint sits CAM_OFF_M=0.30 m AHEAD of
+            // the pose (SIM-1 calibration) and MAP-1 DDA walks are monotone, so the rays start a
+            // full cell in front of the drone and can NEVER mark the cell the drone occupies FREE.
+            // PilotPlanner's known-free commit gate probes the commit slice from worldPoints[0] =
+            // the pose cell, so with that cell permanently UNKNOWN nothing is ever committable,
+            // the drone never moves, and the cell stays unseen — a self-sustaining stall (verified
+            // live: rej=81/54/0/0 — 54 freeOk rejects, every one from the pose cell). The robot's
+            // own cell is trivially free evidence (the robot is flying inside it): insert one FREE
+            // mark per depth frame through the public store API.
+            grid.updateCell(VoxelKeys.keyOf(grid.cfg, p.north, p.east, p.down), grid.cfg.lFree, now)
             if (now - lastPlanMs >= 150) {     // >=5 Hz cap on planning
                 lastPlanMs = now
                 val t0 = System.nanoTime()
                 val outp = planner.planDetailed(pred, goalN, goalE, goalD, now)
                 planSamples.add((System.nanoTime() - t0) / 1_000_000)
                 lastBehavior = outp.behavior; lastTag = outp.tag
+                // ---- diag line: grid visibility along vel (or north when ~hover) + lateral sides ----
+                planTicks++
+                if (outp.tag?.contains("no-committable") == true || planTicks % 10 == 1) {
+                    val spd = hypot(hypot(p.velN.toDouble(), p.velE.toDouble()), p.velD.toDouble())
+                    val un: Double; val ue: Double; val ud: Double
+                    if (spd < 0.05) { un = 1.0; ue = 0.0; ud = 0.0 } else { un = p.velN / spd; ue = p.velE / spd; ud = p.velD / spd }
+                    val ln = StringBuilder()
+                    for (dm in doubleArrayOf(0.3, 0.6, 0.9, 1.2, 1.5)) {
+                        if (ln.isNotEmpty()) ln.append(' ')
+                        ln.append(cellCh(grid.query((p.north + dm * un).toFloat(), (p.east + dm * ue).toFloat(), p.down, now)))
+                    }
+                    // heading = (cos yaw, sin yaw) in (N,E); right = 90 deg clockwise = (-sin, cos); left = -right.
+                    val yr = Math.toRadians(p.yawDeg.toDouble())
+                    val rN = -sin(yr); val rE = cos(yr)
+                    val sd = StringBuilder()
+                    for ((dm, sgn) in listOf(1.0 to -1.0, 2.0 to -1.0, 1.0 to 1.0, 2.0 to 1.0)) {  // l1 l2 r1 r2
+                        if (sd.isNotEmpty()) sd.append(' ')
+                        sd.append(cellCh(grid.query((p.north + sgn * dm * rN).toFloat(), (p.east + sgn * dm * rE).toFloat(), p.down, now)))
+                    }
+                    var astarInfo = ""
+                    if (now - lastAstarMs >= 1000) {
+                        lastAstarMs = now
+                        val rt = diagAstar.route(grid, pred, goalN, goalE, goalD, now)
+                        astarInfo = " astar=" + rt.size +
+                            if (rt.isNotEmpty()) " astar_last_d=%.2f".format(horizDist(rt.last().north, rt.last().east, goalN, goalE).toDouble()) else ""
+                    }
+                    // back probe (braking can need cells BEHIND the pose) + 3x3 disc at the first
+                    // backup-rejected commit point (row-major along N then E, centred on pc).
+                    val bk = StringBuilder()
+                    for (dm in doubleArrayOf(0.3, 0.6)) {
+                        if (bk.isNotEmpty()) bk.append(' ')
+                        bk.append(cellCh(grid.query((p.north - dm).toFloat(), p.east, p.down, now)))
+                    }
+                    val failPC = planner.lastBackupFailPC
+                    var diskInfo = ""
+                    if (failPC != null) {
+                        val sb = StringBuilder()
+                        for (di in -1..1) for (dj in -1..1)
+                            sb.append(cellCh(grid.query(failPC.north + di * 0.25f, failPC.east + dj * 0.25f, failPC.down, now)))
+                        diskInfo = " failspec=${planner.lastBackupFailSpec} pc=(%.2f,%.2f) disk=%s".format(
+                            failPC.north, failPC.east, sb)
+                    }
+                    println("[seed $seed] diag t=%.1f occ=%d pose=%s line=[%s] rej=%d/%d/%d/%d vel=(%.2f,%.2f,%.2f) speed=%.2f goal_d=%.2f b=%s side=[%s] back=[%s]%s%s".format(
+                        (now - flightStart) / 1000.0, grid.occupiedCount(now),
+                        cellCh(grid.query(p.north, p.east, p.down, now)), ln,
+                        planner.rejCollide, planner.rejFree, planner.rejBackup, planner.rejSpeed,
+                        p.velN, p.velE, p.velD, spd,
+                        horizDist(p.north, p.east, goalN, goalE).toDouble(), outp.behavior, sd, bk, diskInfo, astarInfo))
+                }
                 val res = safety.filter(outp.cmd, SafetyInput(now, now, p.tMs, p.alt, p.north, p.east, p.yawDeg, 100, null, true))
                 if (res.action != SafetyAction.NONE) println("[seed $seed] safety ${res.action}: ${res.reasons}")
                 lastCmd = res.cmd
