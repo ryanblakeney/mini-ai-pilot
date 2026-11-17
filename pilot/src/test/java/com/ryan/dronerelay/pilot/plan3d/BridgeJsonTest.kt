@@ -3,6 +3,7 @@ package com.ryan.dronerelay.pilot.plan3d
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -46,6 +47,29 @@ class BridgeJsonTest {
         assertEquals(4.7f, p.alt, 1e-6f); assertEquals(-4.7f, p.down, 1e-6f)
         assertEquals(0.5f, p.velN, 1e-6f); assertEquals(-0.1f, p.velD, 1e-6f)
         assertEquals(1.5f, p.yawDeg, 1e-6f)
+    }
+
+    /** FIX F: the bridge now sends "d" as the p10 block pool (thin obstacles survive) plus the
+     *  legacy median as "dmed"; the DepthFrame that feeds the grid MUST carry the "d" values. */
+    @Test fun depthGridUsesDPoolNotDmed() {
+        val d = doubleArrayOf(2.10, -1.0, 2.25, 7.10, 0.0, 1.20, 15.00, 4.00)
+        val dmed = doubleArrayOf(9.90, 8.80, 7.70, 6.60, 5.50, 4.40, 3.30, 2.20)
+        val dj = JSONArray(); val mj = JSONArray()
+        for (i in d.indices) { dj.put(d[i]); mj.put(dmed[i]) }
+        val js = JSONObject().put("w", 4).put("h", 2).put("fw", 960).put("fh", 540)
+            .put("fx", 480.0).put("fy", 270.0).put("cx", 480.0).put("cy", 270.0)
+            .put("d", dj).put("dmed", mj).put("dmode", "p10").toString()
+        val f = parseDepthJson(js, recvMs = 9L)
+        assertEquals(8, f.meters.size)
+        for (i in d.indices) {
+            val v = f.meters[i]
+            if (d[i] <= 0.0) {
+                assertTrue("cell $i from d=${d[i]} must be NaN (dmed must not rescue it)", v.isNaN())
+            } else {
+                assertEquals("cell $i must be the d value, not dmed", d[i].toFloat(), v, 1e-6f)
+            }
+            if (!v.isNaN()) assertNotEquals("cell $i must not equal its dmed value", dmed[i].toFloat(), v, 1e-6f)
+        }
     }
 
     @Test fun fullFrame64GridScale() {
