@@ -41,11 +41,12 @@ class RealFlightGate {
         const val MIN_SATS_FLY = 8
         const val MIN_BATT_ARM = 40
         const val MIN_BATT_FLY = 25          // strictly below this -> disarm
-        const val MIN_ARM_ALT_M = 2.0        // airborne at least this high to arm
-        const val ALT_MIN_M = 2.0            // in-flight floor: below this -> release (aircraft hovers on its own)
+        const val MIN_ARM_ALT_M = 1.5        // airborne at least this high to arm (0.13.19-field; was 2.0)
+        const val ALT_MIN_M = 1.0            // in-flight floor: below this for FLOOR_SUSTAIN_MS -> release (0.13.19-field; was 2.0, instant)
+        const val FLOOR_SUSTAIN_MS = 500L    // baro noise around the floor must not release control
         // 0.13.18-field (Ryan): NO horizontal fence, NO waypoint distance check, NO in-flight ceiling. DJI's own max distance /
         // max height settings on the aircraft are the backstop. Waypoint heights come from RouteLimits (clamped, never refused).
-        const val REAL_WP_MIN_H = 3f         // real routes: waypoint heights are lifted to at least this (keeps clear of the 2 m floor)
+        const val REAL_WP_MIN_H = 1.5f       // real routes: only waypoints below this are lifted to it (Ryan flies at 2-3 m; floor release is < 1.0 m)
         const val LINK_LOSS_MS = 1000L       // telemetry older than this = link lost
         const val ARM_EXPIRY_MS = 60_000L    // armed but never took control for this long -> disarm
 
@@ -80,6 +81,7 @@ class RealFlightGate {
     /** Why the gate last closed (shown on the HUD). Cleared by a successful arm. */
     @Volatile var lastDisarmReason = ""; private set
     private var everControlled = false
+    private var belowFloorSinceMs = 0L
 
     /** Same decision as the companion, for the current armed state. */
     fun permitStick(simConfirmed: Boolean, controlOn: Boolean) = permitStick(simConfirmed, armed, controlOn)
@@ -96,7 +98,7 @@ class RealFlightGate {
             if (i.batteryPct < 0) why += "Battery level unknown"
             else if (i.batteryPct < MIN_BATT_ARM) why += "Battery ${i.batteryPct}% - need $MIN_BATT_ARM%"
             if (!i.flying) why += "Aircraft is not flying - take off by remote first"
-            if (!finite(i.altM) || i.altM < MIN_ARM_ALT_M) why += "Aircraft is below ${MIN_ARM_ALT_M.toInt()} m - climb to about 5 m by remote"
+            if (!finite(i.altM) || i.altM < MIN_ARM_ALT_M) why += "Aircraft is below ${MIN_ARM_ALT_M} m - climb a little higher by remote (about 3-5 m)"
             if (!validPos(i.lat, i.lon)) why += "No valid GPS position"
         } catch (t: Throwable) { why += "internal error: ${t.javaClass.simpleName}" }
         return why
@@ -107,7 +109,7 @@ class RealFlightGate {
         val b = blockers(i)
         if (b.isNotEmpty()) return ArmResult(false, b)
         engageLat = i.lat; engageLon = i.lon; fenceLat = i.homeLat; fenceLon = i.homeLon; armedAtMs = i.nowMs; everControlled = i.controlOn
-        lastDisarmReason = ""; armed = true
+        lastDisarmReason = ""; belowFloorSinceMs = 0L; armed = true
         return ArmResult(true, emptyList())
     }
 
@@ -125,6 +127,8 @@ class RealFlightGate {
         if (!armed) return null
         val reason: String? = try {
             if (i.controlOn) everControlled = true
+            val low = finite(i.altM) && i.altM < ALT_MIN_M
+            if (!low) belowFloorSinceMs = 0L else if (belowFloorSinceMs == 0L) belowFloorSinceMs = i.nowMs
             when {
                 i.simConfirmed -> "FC simulator started"
                 !i.linkUp -> "link lost"
@@ -135,7 +139,7 @@ class RealFlightGate {
                 !i.flying -> "aircraft not flying"
                 !validPos(i.lat, i.lon) -> "GPS position lost"
                 !finite(i.altM) -> "altitude unknown"
-                i.altM < ALT_MIN_M -> "altitude %.1f m (below %d m)".format(i.altM, ALT_MIN_M.toInt())
+                low && i.nowMs - belowFloorSinceMs >= FLOOR_SUSTAIN_MS -> "altitude %.1f m (below %.1f m for %.1f s)".format(i.altM, ALT_MIN_M, (i.nowMs - belowFloorSinceMs) / 1000.0)
                 !everControlled && i.nowMs - armedAtMs > ARM_EXPIRY_MS -> "armed ${ARM_EXPIRY_MS / 1000} s without taking control (expired)"
                 else -> null
             }

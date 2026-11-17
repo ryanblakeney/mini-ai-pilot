@@ -137,9 +137,22 @@ class DjiLink(private val ctx: Context) : FlightLink {
         } catch (e: Exception) { log("attach error: ${e.javaClass.simpleName}: ${e.message}") }
     }
 
+    private var offscreen: SurfaceTexture? = null
+    /** 0.13.19-field: decode into an offscreen SurfaceTexture (no view) so the YUV callback keeps feeding recording + vision with the
+     *  app in the background. Replaced again by [setPreviewSurface] when the preview comes back. */
+    fun useOffscreenSurface(w: Int = 1280, h: Int = 720) {
+        runCatching {
+            val st = SurfaceTexture(false).apply { setDefaultBufferSize(w, h) }
+            setPreviewSurface(st, w, h)
+            offscreen = st
+            log("video decoder moved offscreen (app in background): recording + vision continue")
+        }.onFailure { log("offscreen decoder failed: ${it.javaClass.simpleName}: ${it.message}") }
+    }
+
     /** Give the SDK decoder a surface to draw the live video on (preview only; frame extraction for the AI is a later card). */
     fun setPreviewSurface(st: SurfaceTexture, w: Int, h: Int) {
         codec?.let { old -> runCatching { old.cleanSurface() }; runCatching { old.destroyCodec() } }   // never leave a second decoder running
+        offscreen?.let { o -> if (o !== st) { runCatching { o.release() }; offscreen = null } }
         codec = DJICodecManager(ctx, st, w, h).also { cm ->
             cm.enabledYuvData(true)
             cm.setYuvDataCallback { fmt, buf, size, fw, fh -> onYuv?.invoke(fmt, buf, fw, fh) }

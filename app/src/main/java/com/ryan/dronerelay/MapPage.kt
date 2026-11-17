@@ -662,7 +662,7 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
 
     /** Checklist passed -> the Check button becomes the HOLD-TO-FLY button. */
     fun enterHoldToFly() {
-        if (running) return
+        if (running || realMode) return
         checkBtn.visibility = GONE
         holdBtn.visibility = VISIBLE
         resetHoldVisual()
@@ -709,13 +709,22 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
     // ---------------------------------------------------------------- edit freeze while the route runs
 
     /** MainActivity's poll drives this from pilot.mode. true = ROUTE running: editor frozen, Pause/Skip live. */
+    /** 0.13.19-field: on the REAL aircraft the Check/hold-to-fly path is replaced by the one-tap AUTOPILOT chooser (same button, relabelled). */
+    @Volatile private var realMode = false
+    fun setRealAircraft(real: Boolean) {
+        if (real == realMode) return
+        realMode = real
+        if (real) exitHoldToFly()
+        if (!running) checkBtn.text = if (real) "Autopilot" else "Check"
+    }
+
     fun setRunning(r: Boolean, force: Boolean = false) {
         if (running == r && !force) return
         running = r
         val en = !r
         for (b in listOf(addWpBtn, undoBtn, clearBtn, saveBtn, openBtn)) b.isEnabled = en
         checkBtn.isEnabled = en
-        checkBtn.text = if (r) "route running" else "Check"
+        checkBtn.text = if (r) "route running" else if (realMode) "Autopilot" else "Check"
         if (r) { selectedWp = -1; exitHoldToFly(); holdBtn.visibility = GONE } else if (checkBtn.visibility != VISIBLE) checkBtn.visibility = VISIBLE
         pauseBtn.visibility = if (r) VISIBLE else GONE
         skipBtn.visibility = if (r) VISIBLE else GONE

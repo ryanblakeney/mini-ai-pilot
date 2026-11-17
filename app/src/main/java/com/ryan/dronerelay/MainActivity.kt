@@ -85,11 +85,23 @@ class MainActivity : AppCompatActivity() {
             (if (android.os.Build.VERSION.SDK_INT >= 33) arrayOf(Manifest.permission.POST_NOTIFICATIONS) else emptyArray()), 1)   // notifications: background-flight STOP
         Range.c = prefs.getFloat("rangeC", Range.c)
         pilot = Pilot({ s -> Diag.d("pilot", s); runOnUiThread { log(s) } }, { refreshButtons() })
-        FlightService.active = { pilot.engaged || awaitingTakeoff }
+        // 0.13.19-field: the service runs whenever the aircraft is linked or anything is in progress (AppLifecycle), light when idle
+        FlightService.active = { AppLifecycle.serviceNeeded(lifeState()) || awaitingTakeoff }
+        FlightService.needsWake = { AppLifecycle.wakeLockNeeded(lifeState()) || awaitingTakeoff }
+        FlightService.onTaskGone = {
+            // swiped away / force stop: zero + release (the aircraft hovers on its own), close the recording; the queue is on disk
+            for (step in AppLifecycle.onTaskRemoved(lifeState())) when (step) {
+                AppLifecycle.Step.SEND_ZERO_AND_RELEASE -> runCatching { takeoffWaitToken++; pilot.stop("app swiped away"); pcLink?.stopAll("app swiped away") }
+                AppLifecycle.Step.STOP_RECORDING -> runCatching { recorder.stop() }
+                AppLifecycle.Step.KICK_UPLOADS -> runCatching { Uploads.kick(applicationContext) }
+            }
+        }
         FlightService.status = { if (awaitingTakeoff) "taking off…" else if (pilot.mode == Mode.ROUTE) "ROUTE wp ${pilot.routeIndex + 1}/${navPlan?.waypoints?.size ?: 0}" else "${pilot.mode}" }
         FlightService.stop = { runOnUiThread { takeoffWaitToken++; awaitingTakeoff = false; pilot.stop("STOP (notification)"); pcLink?.stopAll("STOP (notification)") } }
         recorder = Recorder(applicationContext, onLog = { s -> Diag.d("rec", s); runOnUiThread { log(s) } })
         recorder.framesWanted = prefs.getBoolean("recframes", false)   // REC-1: frames off by default
+        Uploads.onLog = { s -> runOnUiThread { log(s) } }    // 0.13.19-field: one persistent upload queue (logs + frames), process-wide
+        Uploads.kick(applicationContext)                      // resume whatever the server has not confirmed (survives app/process restarts)
         autoRecState = AutoRecordState(isRecording = { recorder.recording }, start = { recorder.start() }, stop = { recorder.stop() }, onLog = { s -> runOnUiThread { log(s) } })
         pilot.recorder = recorder
         pilot.followFt = prefs.getFloat("followFt", 15f)
@@ -183,7 +195,9 @@ class MainActivity : AppCompatActivity() {
             devSim = { devSimDialog() },
             tacHud = { toggleTacHud() },
             recFrames = { toggleRecFrames() },
-            autopilot = { autopilotTap() }
+            autopilot = { autopilotTap() },
+            framesMobile = { val v = !Uploads.framesOnMobile(this); prefs.edit().putBoolean("framesMobile", v).apply()
+                log("frame uploads on mobile data: " + if (v) "ON" else "off (Wi-Fi only)"); Uploads.kick(applicationContext); refreshButtons() }
         ))
         h.setVideo(video)
         // Wire the shared fields onto HUD widgets so every existing handler keeps working unchanged.
@@ -244,7 +258,11 @@ class MainActivity : AppCompatActivity() {
     // ---------------------------------------------------------------- NAV1 Step C: pre-flight, activation, runtime controls
 
     /** The Check dialog (NAV1 §5): one green/red line per auto item + the mandatory airspace tick. */
+    /** The REAL aircraft is linked (not the laptop sim, not the FC-sim bench): only the one-tap AUTOPILOT start exists. */
+    private val realAircraft get() = dji != null && link === dji && dji?.simGate?.simConfirmed != true
+
     private fun showChecklist() {
+        if (realAircraft) return autopilotTap()      // 0.13.19-field: map Check/hold-to-fly -> the same one-tap chooser
         val plan = navPlan ?: return log("plan: add waypoints (+ WP) or Open a saved plan first")
         if (plan.waypoints.isEmpty()) return log("plan is empty")
         if (pilot.mode == Mode.ROUTE) return log("route already running")
@@ -279,6 +297,7 @@ class MainActivity : AppCompatActivity() {
 
     /** Hold completed (1.2 s). Engage first when needed (the normal confirm runs), then start the plan. */
     private fun startAttempt() {
+        if (realAircraft) return autopilotTap()      // never the old confirm/hold path on the real aircraft
         val plan = navPlan ?: return log("no plan loaded")
         if (plan.waypoints.isEmpty()) return log("plan is empty")
         if (pilot.mode == Mode.ROUTE) return log("route already running")
@@ -581,6 +600,7 @@ class MainActivity : AppCompatActivity() {
         avoidBtn.text = "Avoid: " + if (pilot.avoid) "ON" else "off"
         recBtn.text = "Record: " + (if (recorder.recording) "ON" else "off") + (if (recorder.framesWanted) " (+f)" else "")   // (+f) = REC-1 frames armed
         recFramesBtn?.text = "Rec frames: " + if (recorder.framesWanted) "ON" else "off"
+        hud?.panelFramesMobileBtn?.text = "Upload frames on mobile data: " + if (Uploads.framesOnMobile(this)) "ON" else "off"
         boxesBtn.text = "Boxes: " + if (overlay.showBoxes) "ON" else "off"
         hud?.panelTacBtn?.text = "HUD: " + if (tac?.enabled_ == true) "ON" else "off"
         trackBtn.text = "Track: " + if (overlay.showTrack) "ON" else "off"
@@ -608,6 +628,7 @@ class MainActivity : AppCompatActivity() {
         val h = hud ?: return
         val g = dji?.realGate
         val t = pilot.tele
+        mapPage?.setRealAircraft(realAircraft)
         h.autopilotBtn.visibility = if (Autopilot.buttonVisible(dji != null && link === dji, t?.flying == true, dji?.simGate?.simConfirmed == true)) View.VISIBLE else View.GONE
         if (g != null && g.armed) {
             h.autopilotBtn.text = (if (pilot.mode == Mode.ROUTE) "ROUTE" else "HOVER") + " - " + (pilot.profile ?: apProfile).label
@@ -730,6 +751,7 @@ class MainActivity : AppCompatActivity() {
             tex.visibility = View.VISIBLE; simImg.visibility = View.GONE
             DjiLink(applicationContext).also { d ->
                 dji = d
+                FlightService.start(this)                         // 0.13.19-field: persistent notification + STOP whenever the aircraft is linked
                 pilot.realGate = d.realGate                       // NS-N0 field build: DISARMED at every start
                 pilot.onRealRouteDone = { runOnUiThread { FlightService.notifyInfo(this, "Route done - hovering, take the sticks", "Autopilot released the aircraft at the end of the route."); refreshButtons() } }
                 d.onRealDisarm = { why -> runOnUiThread { onRealDisarmed(why) } }
@@ -760,7 +782,9 @@ class MainActivity : AppCompatActivity() {
                 tex.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                     override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) { d.setPreviewSurface(st, w, h) }
                     override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {}
-                    override fun onSurfaceTextureDestroyed(st: SurfaceTexture) = true
+                    // 0.13.19-field: the preview surface dies when the app leaves the screen. Move the decoder to an offscreen
+                    // SurfaceTexture first, so the YUV callback (recording frames + vision + depth) keeps running in the background.
+                    override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean { d.useOffscreenSurface(); return true }
                     override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
                 }
             }
@@ -885,19 +909,25 @@ class MainActivity : AppCompatActivity() {
      *  camera modes (FOLLOW/SCAN/POLICY) drop to HOLD = hover in place, because vision is not reliable off-screen.
      *  FlightService keeps the process alive and puts STOP in the notification (volume keys do not work off-screen). */
     override fun onPause() {
+        // 0.13.19-field: leaving the screen stops NOTHING (flight, recording, vision via the offscreen decoder, PC link, uploads).
         super.onPause(); autoRecState.pause(); mapPage?.pauseMap()
+        val st = lifeState()
+        Diag.d("bg", "app left the screen: " + AppLifecycle.onLeaveScreen(st).joinToString())
+        val svcUp = if (AppLifecycle.serviceNeeded(st) || awaitingTakeoff) FlightService.start(this).isSuccess else true
         if (pilot.engaged || awaitingTakeoff) {
-            if (pilot.engaged && pilot.mode != Mode.ROUTE && pilot.mode != Mode.HOLD) { log("left the app: ${pilot.mode} needs the screen -> HOLD (hover)"); pilot.setMode(Mode.HOLD) }
             Diag.d("bg", "app left the screen while flying (${pilot.mode}) - continuing in background")
-            val svc = FlightService.start(this).isSuccess
+            val svc = svcUp
             if (dji?.realGate?.armed == true) when (Autopilot.onLeaveScreen(svc)) {
                 // the pilot thread + FlightService (wake lock) keep flying: real autopilot continues, the gate checks keep running at 20 Hz
                 Autopilot.LeaveAction.CONTINUE -> log("AUTOPILOT continues in the background (notification STOP available)")
                 Autopilot.LeaveAction.HOLD_KEEP_CONTROL -> { pilot.setMode(Mode.HOLD); FlightService.notifyInfo(this, "Autopilot holding - app in background", "Open Drone Relay or move a stick to take over.") }
             }
         }
-        pcLink?.stopAll("app left the screen")
+        // (0.13.19-field: the PC link is NOT stopped here any more; it keeps its own 1 s watchdog)
     }
-    override fun onResume() { super.onResume(); mapPage?.resumeMap(); FlightService.end(this) }
+    /** Back on screen: same Activity instance, so the UI simply reattaches to the running pilot/recorder/links. No re-arm, no restart. */
+    override fun onResume() { super.onResume(); mapPage?.resumeMap(); Diag.d("bg", "back on screen: " + AppLifecycle.onReturn(lifeState()).joinToString()); refreshButtons() }
+
+    private fun lifeState() = AppLifecycle.State(linked = dji != null && link === dji, engaged = pilot.engaged || pcLink?.engaged == true, recording = recorder.recording)
     override fun onDestroy() { takeoffWaitToken++; pilot.stop("app closing"); pcLink?.stop(); recorder.stop(); engine.stop(); mapPage?.cancelTileSave(); tone?.release(); if (android.os.Build.VERSION.SDK_INT >= 29) runCatching { thermalListener?.let { (getSystemService(POWER_SERVICE) as android.os.PowerManager).removeThermalStatusListener(it) } }; thermalListener = null; super.onDestroy(); link?.disconnect(); server.stop() }
 }

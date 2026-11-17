@@ -68,11 +68,12 @@ class RealFlightGateTest {
     @Test fun armAllowed_exactly40Battery() { assertTrue(RealFlightGate().arm(good().copy(batteryPct = 40)).ok) }
     @Test fun armRefused_unknownBattery() { refusedWith(good().copy(batteryPct = -1), "battery") }
     @Test fun armRefused_notFlying() { refusedWith(good().copy(flying = false), "not flying") }
-    @Test fun armRefused_tooLow() { refusedWith(good().copy(altM = 1.9), "below 2 m") }
-    @Test fun armAllowed_exactly2m() { assertTrue(RealFlightGate().arm(good().copy(altM = 2.0)).ok) }
+    @Test fun armRefused_tooLow() { refusedWith(good().copy(altM = 1.4), "below 1.5 m") }
+    @Test fun armAllowed_exactly1p5m() { assertTrue(RealFlightGate().arm(good().copy(altM = 1.5)).ok) }
+    @Test fun armAllowed_ryansHoverHeight2m() { assertTrue(RealFlightGate().arm(good().copy(altM = 2.0)).ok) }
     @Test fun armAllowed_high_noCeiling() { assertTrue(RealFlightGate().arm(good().copy(altM = 45.0)).ok) }   // 0.13.18: DJI max height is the backstop
     @Test fun armRefused_homeNotAPosition() { refusedWith(good().copy(homeLat = 0.0, homeLon = 0.0), "home") }
-    @Test fun armRefused_nanAltitude() { refusedWith(good().copy(altM = Double.NaN), "below 2 m") }
+    @Test fun armRefused_nanAltitude() { refusedWith(good().copy(altM = Double.NaN), "below 1.5 m") }
     @Test fun armRefused_simulatorRunning() { refusedWith(good().copy(simConfirmed = true), "simulator") }
     @Test fun armRefused_linkDown() { refusedWith(good().copy(linkUp = false), "link") }
     @Test fun armRefused_staleTelemetry() { refusedWith(good().copy(telemMs = T0 - 1500), "telemetry") }
@@ -105,10 +106,29 @@ class RealFlightGateTest {
     @Test fun disarm_batteryUnknown() { disarmsOn(good().copy(batteryPct = -1), "battery") }
     @Test fun disarm_satsBelow8() { disarmsOn(good().copy(sats = 7), "satellites") }
     @Test fun noDisarm_satsExactly8() { val g = armed(); assertNull(g.check(good().copy(sats = 8))); assertTrue(g.armed) }
-    @Test fun disarm_altitudeBelow2() { disarmsOn(good().copy(altM = 1.99), "altitude") }
+    @Test fun floor_briefDipBelow1mDoesNotRelease() {
+        val g = armed()
+        assertNull(g.check(good(now = 1_000_000L).copy(altM = 0.9)))
+        assertNull(g.check(good(now = 1_000_499L).copy(altM = 0.8)))       // 0.499 s below: still flying
+        assertNull(g.check(good(now = 1_000_550L).copy(altM = 1.2)))       // back up: timer resets
+        assertNull(g.check(good(now = 1_000_600L).copy(altM = 0.9)))
+        assertNull(g.check(good(now = 1_001_000L).copy(altM = 0.9)))       // 0.4 s since the NEW dip
+        assertTrue(g.armed)
+    }
+    @Test fun floor_sustainedHalfSecondBelow1mReleases() {
+        val g = armed()
+        assertNull(g.check(good(now = 1_000_000L).copy(altM = 0.9)))
+        val why = g.check(good(now = 1_000_500L).copy(altM = 0.9))
+        assertNotNull(why); assertTrue(why!!, why.contains("altitude")); assertFalse(g.armed)
+    }
+    @Test fun floor_2to2p8mHoverNeverReleases() {
+        val g = armed(); var t = 1_000_000L
+        for (a in listOf(2.0, 2.8, 2.1, 1.6, 2.4, 1.1, 2.0)) { t += 100; assertNull(g.check(good(now = t).copy(altM = a))) }
+        assertTrue(g.armed)
+    }
     @Test fun noDisarm_highAltitude_noCeiling() { val g = armed(); assertNull(g.check(good().copy(altM = 60.0))); assertTrue(g.armed) }
     @Test fun disarm_altitudeNaN() { disarmsOn(good().copy(altM = Double.NaN), "altitude") }
-    @Test fun noDisarm_altitudeExactlyAtFloor() { val g = armed(); assertNull(g.check(good().copy(altM = 2.0))); assertTrue(g.armed) }
+    @Test fun noDisarm_altitudeExactlyAtFloor() { val g = armed(); assertNull(g.check(good().copy(altM = 1.0))); assertTrue(g.armed) }
     @Test fun disarm_notFlying() { disarmsOn(good().copy(flying = false), "flying") }
     @Test fun disarm_simulatorStarted() { disarmsOn(good().copy(simConfirmed = true), "simulator") }
     @Test fun disarm_gpsPositionLost() { disarmsOn(good().copy(lat = 0.0, lon = 0.0), "GPS") }
@@ -208,6 +228,6 @@ class RealFlightGateTest {
     @Test fun constantsMatchTheDirective() {
         assertEquals(10, RealFlightGate.MIN_SATS_ARM); assertEquals(8, RealFlightGate.MIN_SATS_FLY)
         assertEquals(40, RealFlightGate.MIN_BATT_ARM); assertEquals(25, RealFlightGate.MIN_BATT_FLY)
-        assertEquals(2.0, RealFlightGate.ALT_MIN_M, 0.0); assertEquals(1000L, RealFlightGate.LINK_LOSS_MS)
+        assertEquals(1.0, RealFlightGate.ALT_MIN_M, 0.0); assertEquals(1.5, RealFlightGate.MIN_ARM_ALT_M, 0.0); assertEquals(500L, RealFlightGate.FLOOR_SUSTAIN_MS); assertEquals(1000L, RealFlightGate.LINK_LOSS_MS)
     }
 }

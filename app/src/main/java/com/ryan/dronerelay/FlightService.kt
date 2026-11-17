@@ -28,6 +28,10 @@ class FlightService : Service() {
         @Volatile var status: () -> String = { "" }
         /** Set by MainActivity: the same STOP as the red button. */
         @Volatile var stop: () -> Unit = {}
+        /** 0.13.19-field: does the CPU need to stay awake (flying / recording / uploading)? Light otherwise. */
+        @Volatile var needsWake: () -> Boolean = { true }
+        /** 0.13.19-field: app swiped away / task removed: leave the aircraft safe (zero + release), close the recording. */
+        @Volatile var onTaskGone: () -> Unit = {}
         fun start(ctx: Context) = runCatching {
             val i = Intent(ctx, FlightService::class.java)
             if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i) else ctx.startService(i)
@@ -61,15 +65,29 @@ class FlightService : Service() {
         if (Build.VERSION.SDK_INT >= 26 && nm.getNotificationChannel(CH) == null)
             nm.createNotificationChannel(NotificationChannel(CH, "Flight in progress", NotificationManager.IMPORTANCE_HIGH))
         startForeground(ID, build(status()))
-        if (wake == null) wake = (getSystemService(POWER_SERVICE) as PowerManager)
-            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "dronerelay:flight").apply { setReferenceCounted(false); acquire(60 * 60 * 1000L) }
+        updateWake()
         Diag.d("bg", "flight continues in the background (notification STOP available)")
         h.removeCallbacks(poll); h.postDelayed(poll, 1000)
         return START_NOT_STICKY
     }
 
+    /** Wake lock only while something must run with the screen off (keeps the service light otherwise). */
+    private fun updateWake() {
+        val need = runCatching { needsWake() }.getOrDefault(true)
+        if (need && wake == null) wake = (getSystemService(POWER_SERVICE) as PowerManager)
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "dronerelay:flight").apply { setReferenceCounted(false); acquire(60 * 60 * 1000L) }
+        else if (!need && wake != null) { runCatching { wake?.release() }; wake = null }
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        Diag.d("bg", "task removed (swiped away): leaving the aircraft safe")
+        runCatching { onTaskGone() }
+        super.onTaskRemoved(rootIntent)
+    }
+
     private val poll = object : Runnable { override fun run() {
-        if (!runCatching { active() }.getOrDefault(false)) { Diag.d("bg", "nothing flying - background service off"); stopSelf(); return }
+        if (!runCatching { active() }.getOrDefault(false)) { Diag.d("bg", "nothing linked or running - service off"); stopSelf(); return }
+        updateWake()
         val t = runCatching { status() }.getOrDefault("")
         if (t != lastText) { lastText = t; (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).notify(ID, build(t)) }
         h.postDelayed(this, 1000)
@@ -81,7 +99,7 @@ class FlightService : Service() {
         val stopPi = PendingIntent.getService(this, 1, Intent(this, FlightService::class.java).setAction(ACTION_STOP), flags)
         val b = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, CH) else @Suppress("DEPRECATION") Notification.Builder(this)
         return b.setSmallIcon(android.R.drawable.ic_menu_mylocation)
-            .setContentTitle("Drone Relay is flying")
+            .setContentTitle("Drone Relay is running")
             .setContentText(text.ifEmpty { "Tap to open. STOP gives control back to the remote." })
             .setOngoing(true).setContentIntent(open)
             .addAction(Notification.Action.Builder(null, "STOP - give control to remote", stopPi).build())

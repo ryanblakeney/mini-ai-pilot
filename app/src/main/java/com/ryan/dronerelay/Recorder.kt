@@ -24,7 +24,15 @@ class Recorder(private val ctx: Context, private val onLog: (String) -> Unit,
     /** REC-1 frames toggle (prefs "recframes"). The video callback pays exactly one volatile read when off. */
     @Volatile var framesWanted = false
     val frames = FrameRecorder(onLog = onLog, tele = { latestTele }, encoder = Jpeg80Encoder, uploader = { f, base -> httpUploadFrame(f, base) })
-    private var uploadThread: Thread? = null
+
+    // ---- 0.13.19-field: uploads go through ONE persistent queue owned by [Uploads] (outlives the Activity and this recording).
+    /** Test seam: network policy for the synchronous queue run. */
+    @Volatile var networkOk: () -> Boolean = { true }
+    /** Test seam: run the queue on the calling thread at stop() with THIS recorder's uploaders (Robolectric tests). */
+    @Volatile var syncUploads = false
+    private val flightsDir get() = File(ctx.getExternalFilesDir(null), "flights")
+    /** Queue view with this recorder's (injectable) uploaders: tests only; the app uses [Uploads]. */
+    val queue get() = UploadQueue(flightsDir, uploadFile, { f, base -> frames.uploader(f, base) }, { networkOk() }, onLog = onLog, sleep = {})
 
     @Synchronized fun start() {
         if (recording) return
@@ -32,11 +40,13 @@ class Recorder(private val ctx: Context, private val onLog: (String) -> Unit,
         val f = File(dir, "flight_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".jsonl")
         file = f; w = f.bufferedWriter(); recording = true
         onLog("recording to ${f.name}")
+        var base: String? = null
         if (framesWanted) {
-            val base = f.nameWithoutExtension
+            base = f.nameWithoutExtension
             frames.begin(File(dir, "frames/$base"), base) { s -> line(s); flushLine() }
             event("frames", "on")
         }
+        Uploads.active = UploadQueue.Active(f.name, base)    // the queue never touches files that are still being written
     }
 
     fun stop() {
@@ -49,17 +59,15 @@ class Recorder(private val ctx: Context, private val onLog: (String) -> Unit,
             recording = false
             try { w?.flush(); w?.close() } catch (_: Exception) {}
             val f = file ?: return
-            onLog("recording saved (${f.length() / 1024} KB), uploading")
-            val fin = summary != null
-            uploadThread = Thread {
-                onLog(if (uploadFile(f)) "flight file uploaded to the lab server" else "upload failed (file kept on the phone: ${f.absolutePath})")
-                if (fin) { val (n, m) = frames.uploadAll(); if (m > 0) onLog("frames uploaded $n/$m") }
-            }.also { it.isDaemon = true; it.start() }
+            onLog("recording saved (${f.length() / 1024} KB), queued for upload")
+            Uploads.active = UploadQueue.Active.NONE
+            // 0.13.19-field: the log and its frames join the persistent queue; nothing here can cancel an upload in progress.
+            if (syncUploads) queue.runOnce() else Uploads.kick(ctx)
         }
     }
 
     /** test seam: wait for the async upload thread (jsonl first, then frames ascending). */
-    fun awaitUploads() = uploadThread?.join(3000)
+    fun awaitUploads() = Unit   // uploads run in [Uploads]; tests use [syncUploads]
 
     private var lastFlush = 0L
     private fun line(s: String) { synchronized(this) { if (recording) try {
@@ -88,7 +96,7 @@ class Recorder(private val ctx: Context, private val onLog: (String) -> Unit,
     /** Dev bench FC-simulator lifecycle: start / start-fail / stop with SDK latency, for the plant model. */
     fun simEvent(kind: String, latencyMs: Long, detail: String) { line("""{"k":"sim","t":${System.currentTimeMillis()},"kind":"$kind","latencyMs":$latencyMs,"detail":"${detail.replace("\"", "'")}"}""") }
 
-    private companion object {
+    internal companion object {
         const val SINK = "http://100.115.127.16:8233/file"
         fun httpUpload(f: File): Boolean = post("$SINK?name=${f.name}", f)
         /** frames land under flights/<flightBase>/ on the sink (see tools/logsink.py). */

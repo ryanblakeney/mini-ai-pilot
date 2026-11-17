@@ -1,4 +1,40 @@
-# Drone Relay 0.13.18-field (NS-N0 FIELD BUILD, one-button AUTOPILOT)
+# Drone Relay 0.13.19-field (NS-N0 FIELD BUILD, one-button AUTOPILOT, keeps working off-screen)
+
+## What 0.13.19-field changed (on top of 0.13.18-field, described below)
+1. **Altitude.** Arm at >= 1.5 m (was 2 m). Release only below **1.0 m sustained 0.5 s** (baro noise / a dip at Ryan's 2-2.8 m hover no
+   longer releases; NaN altitude still releases at once). Route waypoints are only lifted when below **1.5 m** (2-3 m routes fly as drawn).
+   Hover = zero velocity: the Mini holds the height it had.
+2. **One persistent upload queue** (`UploadQueue` + `Uploads`, process-wide, not the Activity, not a recording) for flight logs AND frames.
+   Queue state is the disk: a file is queued until the sink answered 200, recorded in a manifest (`flights/.uploaded_logs`,
+   `frames/<flight>/.uploaded`). Survives app switches, new recordings (which only ADD files), process death and reboots. Logs first,
+   then frames oldest flight first; the file being recorded is skipped; files added during a run go up in the same run. Retry 1 s / 4 s per
+   file, then the run stops and a **JobScheduler** job (platform API, no WorkManager dependency; network constraint per the toggle,
+   30 s .. 8 min backoff) resumes it, also after the app is closed. Nothing is ever deleted (`deletable()` is true only for confirmed files).
+   Progress: "upload queue: n files left" at most every 10 s. Sink unchanged (`tools/logsink.py` POST /file just rewrites the same bytes,
+   so re-sends are harmless; files uploaded by older builds have no manifest and are re-sent once). Today's 937 + 1,927 unsent frames
+   go up on the next start.
+   **Settings "Upload frames on mobile data": default ON** (Ryan OK); turn it off for Wi-Fi only. Logs always use any network.
+3. **Map -> Check / hold-to-fly** on the real aircraft is gone: the Check tile reads "Autopilot" and opens the same one-tap chooser.
+4. **Off-screen = keep going (Ryan's rule).** Lifecycle paths changed:
+   | Path | Before | Now |
+   |---|---|---|
+   | App launch / aircraft linked | service only when flying + backgrounded | `FlightService.start` as soon as the aircraft link exists (persistent notification with STOP) |
+   | `onPause` (app switch) | auto-recording stopped ("app backgrounded"), PC link `stopAll`, Follow/Scan/Policy -> Hold | nothing stops: same recording file, PC link keeps its own 1 s watchdog, current mode keeps flying, service started |
+   | Preview surface destroyed | decoder lost its surface -> frames + vision stopped | decoder moved to an offscreen `SurfaceTexture` (`DjiLink.useOffscreenSurface`); YUV callback keeps feeding recording, vision, depth; preview surface reattaches on return |
+   | `onResume` | `FlightService.end` | UI reattaches to the running pilot/recorder/links (same Activity instance): no restart, no re-arm |
+   | FlightService | wake lock always, ended when nothing flies | runs while linked / flying / recording; wake lock only while flying or recording |
+   | Swipe away (`onTaskRemoved`) | nothing | zero velocity + release (aircraft hovers), recording closed, uploads kicked (queue is on disk) |
+   | `onDestroy` | stops everything | unchanged: a real stop (only happens on swipe-away/finish; Android does not destroy it on a plain app switch) |
+   Real stops are only: STOP (screen, notification, volume keys on screen), stick takeover, the safety auto-releases, swipe-away/force stop.
+   Pure decisions in `AppLifecycle` (tested).
+
+## Tests + build (0.13.19-field)
+`./build.sh :app:testDebugUnitTest`: **329 tests, 0 failures** (new: UploadQueueTest 10, AppLifecycleTest 7; RealFlightGateTest 67,
+AutopilotProfileTest 26, RecorderFramesTest 3 updated). APK `apks/DroneRelay-0.13.19-field.apk` (versionCode 26111714, same as
+0.13.18-field: Android accepts an equal versionCode as an update; sha256 bd98744b...).
+
+---
+# 0.13.18-field (base of this build)
 
 Branch `ns-n0-realflight` (worktree `.worktrees/realflight`), local only. Not merged, not pushed, not installed.
 Base: master 0.13.16 (TRK-1) + `wt/rec1` (REC-1 frame recorder). 0.13.17-field (Settings arm + separate Engage) was replaced
@@ -19,7 +55,7 @@ after Ryan's field test on 2026-11-17: arm/engage/hold and the stick takeover wo
 
 ## Arm conditions (checked silently at the tap; reasons shown if any fail)
 FC simulator off; aircraft link up with telemetry fresher than 1 s; GPS >= 10 satellites; DJI home point recorded (valid position);
-battery >= 40 % (unknown = refuse); aircraft flying and >= 2 m up; valid GPS position; PC link not in control.
+battery >= 40 % (unknown = refuse); aircraft flying and >= 1.5 m up (0.13.19); valid GPS position; PC link not in control.
 
 ## Auto-release (gate closes, virtual stick released, aircraft hovers on its own GPS hold, remote has it)
 | Trigger | Threshold |
@@ -29,7 +65,7 @@ battery >= 40 % (unknown = refuse); aircraft flying and >= 2 m up; valid GPS pos
 | Link loss | link down or telemetry older than 1 s |
 | Battery | < 25 % (or unknown) |
 | GPS satellites | < 8 |
-| Altitude floor | < 2 m (or NaN) |
+| Altitude floor | < 1.0 m for 0.5 s (NaN: at once) - 0.13.19 |
 | GPS position lost / aircraft not flying / FC simulator started | any |
 | Armed but never took control | 60 s |
 | Any exception inside the gate | fail closed |
@@ -51,7 +87,7 @@ final clip in DjiLink. NaN/inf command = zero. The HUD shows the active profile 
 
 **Cruise rule (one rule, every profile):** the profile sets the cruise speed. A waypoint speed only lowers it when it was set
 BELOW the editor's drop-in default (0.7 m/s). Default (0.7) or higher -> the profile cap. Never refused, only clamped.
-Waypoint heights: RouteLimits clamp (1-30 m), then lifted to at least 3 m so a route never trips the 2 m floor.
+Waypoint heights: RouteLimits clamp (1-30 m), then only waypoints below 1.5 m are lifted to 1.5 m (0.13.19).
 
 **Approach / arrival:** speed toward a waypoint = min(cruise, 0.3 x distance, sqrt(2 x 2 m/s^2 x (distance - reach/2))), i.e. the
 aircraft brakes v^2/2a before the point (16 m at 8 m/s). Arrival radius = max(1 m, 0.25 m per m/s of cruise): Cinematic/Normal

@@ -37,7 +37,8 @@ class HudActions(
     val devSim: () -> Unit = {},   // S9b: props-off FC-simulator bench dialog (button in Settings + long-press Aircraft)
     val tacHud: () -> Unit = {},   // tactical HUD on/off (Settings > Display)
     val recFrames: () -> Unit = {},   // REC-1: record camera frames + synced pose (Settings > Display)
-    val autopilot: () -> Unit = {},   // 0.13.18-field: ONE big AUTOPILOT button (real aircraft, airborne) -> chooser -> arm + engage + mode
+    val autopilot: () -> Unit = {},
+    val framesMobile: () -> Unit = {}, // 0.13.19-field: "Upload frames on mobile data" toggle (Settings > Display)   // 0.13.18-field: ONE big AUTOPILOT button (real aircraft, airborne) -> chooser -> arm + engage + mode
 )
 
 /** Line icons drawn in code (no drawable resources in this project). All drawn in a 24-unit box. */
@@ -245,6 +246,7 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
     val realBannerTv: TextView
     /** 0.13.18-field: big AUTOPILOT button (lower right, above the dock; controller-safe zone). GONE unless the real aircraft is linked + airborne. */
     val autopilotBtn: Button
+    val panelFramesMobileBtn: Button
     // --- bottom dock ---
     val dock: LinearLayout
     val leftCol: LinearLayout            // flight group (kept under the old name for the tests)
@@ -460,6 +462,8 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
         col.addView(panelRow(panelTacBtn, panelBoxesBtn))
         col.addView(panelRow(panelAvoidBtn))
         col.addView(panelRow(panelRecFramesBtn))
+        panelFramesMobileBtn = flat("Upload frames on mobile data: off") { actions.framesMobile() }
+        col.addView(panelRow(panelFramesMobileBtn))
         col.addView(panelRow(flat("legacy layout") { actions.legacyLayout() }))
         col.addView(header("Diagnostics"))
         visionTv = shade(TextView(ctx), 10f, Color.LTGRAY)

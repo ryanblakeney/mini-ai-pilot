@@ -45,7 +45,7 @@ class AutopilotProfileTest {
     @Test fun hoverStartsWhenArmConditionsPass() { assertTrue(Autopilot.startBlockers(Autopilot.Choice.HOVER, RealFlightGate(), inputs(), null, false).isEmpty()) }
     @Test fun hoverBlockedShowsEveryArmReason() {
         val why = Autopilot.startBlockers(Autopilot.Choice.HOVER, RealFlightGate(), inputs(sats = 6, batt = 30, alt = 1.0), null, false)
-        assertTrue(why.any { it.contains("satellites") }); assertTrue(why.any { it.contains("Battery 30%") }); assertTrue(why.any { it.contains("below 2 m") })
+        assertTrue(why.any { it.contains("satellites") }); assertTrue(why.any { it.contains("Battery 30%") }); assertTrue(why.any { it.contains("below 1.5 m") })
     }
     @Test fun routeFarAndHighIsNotBlocked_noFence() {
         val far = RoutePlan("far", listOf(Waypoint(LAT + 0.01, LON, 30f, 0.7f)))   // ~1.1 km, 30 m
@@ -66,8 +66,16 @@ class AutopilotProfileTest {
     @Test fun realPlanLiftsLowWaypointsAndClampsHeights() {
         val p = RoutePlan("p", listOf(Waypoint(LAT, LON, 1f, 0.7f), Waypoint(LAT, LON, 99f, 0.7f), Waypoint(LAT, LON, 12f, 0.5f)))
         val r = Autopilot.realPlan(p).waypoints
-        assertEquals(3f, r[0].heightM, 0f); assertEquals(RouteLimits.HEIGHT_MAX, r[1].heightM, 0f); assertEquals(12f, r[2].heightM, 0f)
+        assertEquals(1.5f, r[0].heightM, 0f); assertEquals(RouteLimits.HEIGHT_MAX, r[1].heightM, 0f); assertEquals(12f, r[2].heightM, 0f)
+        val low = Autopilot.realPlan(RoutePlan("low", listOf(Waypoint(LAT, LON, 2f, 0.7f), Waypoint(LAT, LON, 1.5f, 0.7f)))).waypoints
+        assertEquals(2f, low[0].heightM, 0f); assertEquals(1.5f, low[1].heightM, 0f)   // 2-3 m routes fly as drawn
         assertEquals(0.5f, r[2].speedMps, 0f)
+    }
+
+    @Test fun hoverHoldsTheCurrentHeight_zeroVerticalCommand() {
+        // HOLD = zero velocity in every axis: the Mini's own baro/GPS hold keeps the height it had when Hover was chosen
+        val c = HoldBehavior.step(Observation(Telemetry(0L, "t", 0.0, 0.0, 0.0, LAT, LON, 2.3, 0.0, 0.0, 0.0, 80, 0.0, true, 12), 1L, null, null, 0f, 0f, 0f))
+        assertEquals(VelCmd.ZERO, c)
     }
 
     // ---------------------------------------------------------------- leaving the screen

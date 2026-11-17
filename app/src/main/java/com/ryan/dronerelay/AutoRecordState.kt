@@ -40,8 +40,8 @@ class AutoRecordState(
         if (autoRec && lastTelemWallMs > 0 && nowMs() - lastTelemWallMs > staleLinkMs) stopFlight("no telemetry")
     }
 
-    /** onPause hookup: never keep recording while the app is backgrounded. */
-    fun pause() { if (autoRec) stopFlight("app backgrounded") }
+    /** onPause hookup. 0.13.19-field (Ryan): an app switch must NOT stop or split the recording; it keeps the same file. */
+    fun pause() { /* intentionally nothing: recording continues in FlightService */ }
 
     /** Link swapped: stop what we own and forget everything so the next link starts clean. */
     fun reset() {
