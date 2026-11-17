@@ -11,12 +11,20 @@ import java.util.Locale
 /**
  * Flight recorder: one JSON line per telemetry sample, per command (proposed vs what the safety layer allowed) and per event.
  * On stop the file is sent to the lab server's log sink so the real-aircraft response can be analysed (card S2a).
+ * REC-1: camera frames ride along (FrameRecorder) — one k:'f' line per saved frame in the SAME file.
  */
-class Recorder(private val ctx: Context, private val onLog: (String) -> Unit) {
+class Recorder(private val ctx: Context, private val onLog: (String) -> Unit,
+               private val uploadFile: (File) -> Boolean = { f -> httpUpload(f) }) {
     private var file: File? = null
     private var w: java.io.BufferedWriter? = null
     @Volatile var recording = false; private set
     private var lastTele = 0L
+    /** REC-1 pose snapshot for frames: updated on EVERY telemetry call, not just the ~10 Hz logged ones. */
+    @Volatile var latestTele: Telemetry? = null; private set
+    /** REC-1 frames toggle (prefs "recframes"). The video callback pays exactly one volatile read when off. */
+    @Volatile var framesWanted = false
+    val frames = FrameRecorder(onLog = onLog, tele = { latestTele }, encoder = Jpeg80Encoder, uploader = { f, base -> httpUploadFrame(f, base) })
+    private var uploadThread: Thread? = null
 
     @Synchronized fun start() {
         if (recording) return
@@ -24,16 +32,34 @@ class Recorder(private val ctx: Context, private val onLog: (String) -> Unit) {
         val f = File(dir, "flight_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".jsonl")
         file = f; w = f.bufferedWriter(); recording = true
         onLog("recording to ${f.name}")
+        if (framesWanted) {
+            val base = f.nameWithoutExtension
+            frames.begin(File(dir, "frames/$base"), base) { s -> line(s); flushLine() }
+            event("frames", "on")
+        }
     }
 
-    @Synchronized fun stop() {
-        if (!recording) return
-        recording = false
-        try { w?.flush(); w?.close() } catch (_: Exception) {}
-        val f = file ?: return
-        onLog("recording saved (${f.length() / 1024} KB), uploading")
-        Thread { onLog(if (upload(f)) "flight file uploaded to the lab server" else "upload failed (file kept on the phone: ${f.absolutePath})") }.start()
+    fun stop() {
+        // Drain the frame worker FIRST (outside the Recorder lock: its lines come back through line(),
+        // which takes this same lock) so its counters are final before the summary line.
+        val summary = frames.finish()
+        synchronized(this) {
+            if (!recording) return
+            if (summary != null) event("frames-summary", summary)   // while still recording: line() drops otherwise
+            recording = false
+            try { w?.flush(); w?.close() } catch (_: Exception) {}
+            val f = file ?: return
+            onLog("recording saved (${f.length() / 1024} KB), uploading")
+            val fin = summary != null
+            uploadThread = Thread {
+                onLog(if (uploadFile(f)) "flight file uploaded to the lab server" else "upload failed (file kept on the phone: ${f.absolutePath})")
+                if (fin) { val (n, m) = frames.uploadAll(); if (m > 0) onLog("frames uploaded $n/$m") }
+            }.also { it.isDaemon = true; it.start() }
+        }
     }
+
+    /** test seam: wait for the async upload thread (jsonl first, then frames ascending). */
+    fun awaitUploads() = uploadThread?.join(3000)
 
     private var lastFlush = 0L
     private fun line(s: String) { synchronized(this) { if (recording) try {
@@ -41,8 +67,11 @@ class Recorder(private val ctx: Context, private val onLog: (String) -> Unit) {
         val now = System.currentTimeMillis()
         if (now - lastFlush >= 2000) { lastFlush = now; w?.flush() }   // a crash or a pulled battery loses at most 2 s of the flight log
     } catch (_: Exception) {} } }
+    /** Frame lines (k:'f') are flushed immediately: their jpgs hit the disk the same moment. */
+    private fun flushLine() { synchronized(this) { try { w?.flush() } catch (_: Exception) {} } }
 
     fun telemetry(t: Telemetry) {
+        latestTele = t   // REC-1: frames always sync to the LATEST sample, even sub-90 ms ones
         if (!recording || t.tMs - lastTele < 90) return   // ~10 Hz is plenty
         lastTele = t.tMs
         line("""{"k":"t","t":${t.tMs},"pitch":${t.pitch},"roll":${t.roll},"yaw":${t.yaw},"lat":${t.lat},"lon":${t.lon},"alt":${t.altM},"vn":${t.velN},"ve":${t.velE},"vd":${t.velD},"batt":${t.batteryPct},"gimbal":${t.gimbalPitch},"flying":${t.flying},"sats":${t.sats},"mode":"${t.flightMode}"}""")
@@ -59,10 +88,16 @@ class Recorder(private val ctx: Context, private val onLog: (String) -> Unit) {
     /** Dev bench FC-simulator lifecycle: start / start-fail / stop with SDK latency, for the plant model. */
     fun simEvent(kind: String, latencyMs: Long, detail: String) { line("""{"k":"sim","t":${System.currentTimeMillis()},"kind":"$kind","latencyMs":$latencyMs,"detail":"${detail.replace("\"", "'")}"}""") }
 
-    private fun upload(f: File): Boolean = try {
-        val c = URL("http://100.115.127.16:8233/file?name=${f.name}").openConnection() as HttpURLConnection
-        c.connectTimeout = 4000; c.readTimeout = 8000; c.requestMethod = "POST"; c.doOutput = true
-        c.outputStream.use { it.write(f.readBytes()) }
-        val ok = c.responseCode == 200; c.disconnect(); ok
-    } catch (e: Exception) { false }
+    private companion object {
+        const val SINK = "http://100.115.127.16:8233/file"
+        fun httpUpload(f: File): Boolean = post("$SINK?name=${f.name}", f)
+        /** frames land under flights/<flightBase>/ on the sink (see tools/logsink.py). */
+        fun httpUploadFrame(f: File, base: String): Boolean = post("$SINK?name=${f.name}&flight=$base", f)
+        private fun post(url: String, f: File): Boolean = try {
+            val c = URL(url).openConnection() as HttpURLConnection
+            c.connectTimeout = 4000; c.readTimeout = 8000; c.requestMethod = "POST"; c.doOutput = true
+            c.outputStream.use { it.write(f.readBytes()) }
+            val ok = c.responseCode == 200; c.disconnect(); ok
+        } catch (e: Exception) { false }
+    }
 }

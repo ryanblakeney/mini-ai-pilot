@@ -45,6 +45,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var recBtn: Button
     private lateinit var boxesBtn: Button
     private lateinit var trackBtn: Button
+    private var recFramesBtn: Button? = null   // REC-1 "Rec frames" toggle — Settings panel (fly layout) only
     private lateinit var distTv: TextView
     private lateinit var fenceTv: TextView
     private var hud: FlyHud? = null
@@ -87,7 +88,8 @@ class MainActivity : AppCompatActivity() {
         FlightService.active = { pilot.engaged || awaitingTakeoff }
         FlightService.status = { if (awaitingTakeoff) "taking off…" else if (pilot.mode == Mode.ROUTE) "ROUTE wp ${pilot.routeIndex + 1}/${navPlan?.waypoints?.size ?: 0}" else "${pilot.mode}" }
         FlightService.stop = { runOnUiThread { takeoffWaitToken++; awaitingTakeoff = false; pilot.stop("STOP (notification)"); pcLink?.stopAll("STOP (notification)") } }
-        recorder = Recorder(applicationContext) { s -> Diag.d("rec", s); runOnUiThread { log(s) } }
+        recorder = Recorder(applicationContext, onLog = { s -> Diag.d("rec", s); runOnUiThread { log(s) } })
+        recorder.framesWanted = prefs.getBoolean("recframes", false)   // REC-1: frames off by default
         autoRecState = AutoRecordState(isRecording = { recorder.recording }, start = { recorder.start() }, stop = { recorder.stop() }, onLog = { s -> runOnUiThread { log(s) } })
         pilot.recorder = recorder
         pilot.followFt = prefs.getFloat("followFt", 15f)
@@ -179,7 +181,8 @@ class MainActivity : AppCompatActivity() {
             map = { showMap() },
             legacyLayout = { prefs.edit().putString("layout", "legacy").apply(); recreate() },
             devSim = { devSimDialog() },
-            tacHud = { toggleTacHud() }
+            tacHud = { toggleTacHud() },
+            recFrames = { toggleRecFrames() }
         ))
         h.setVideo(video)
         // Wire the shared fields onto HUD widgets so every existing handler keeps working unchanged.
@@ -192,6 +195,7 @@ class MainActivity : AppCompatActivity() {
         simHost = h.simHost.also { it.setText(prefs.getString("simHost", DEFAULT_SIM_HOST)) }
         engageBtn = h.engageBtn; rthBtn = h.rthBtn; recBtn = h.recBtn; trackBtn = h.trackBtn
         avoidBtn = h.panelAvoidBtn; boxesBtn = h.panelBoxesBtn; distTv = h.panelDistTv; fenceTv = h.panelFenceTv
+        recFramesBtn = h.panelRecFramesBtn
         // NAV1 §1: root stacks [FlyHud, MapPage]. No setContentView swap — video surface and links stay alive under the map.
         val mp = MapPage(this, MapActions(
             video = { showHud() },
@@ -506,6 +510,10 @@ class MainActivity : AppCompatActivity() {
         prefs.edit().putBoolean("tachud", th.enabled_).apply(); th.invalidate(); refreshButtons()
     }
     private fun toggleBoxes() { overlay.showBoxes = !overlay.showBoxes; prefs.edit().putBoolean("boxes", overlay.showBoxes).apply(); refreshButtons() }
+    private fun toggleRecFrames() {
+        val v = !prefs.getBoolean("recframes", false)
+        prefs.edit().putBoolean("recframes", v).apply(); recorder.framesWanted = v; refreshButtons()
+    }
     /** Stand the selected target at a measured distance, enter it, and the range estimate is scaled to match. */
     private fun calibrateRange() {
         val t = overlay.tracks.firstOrNull { it.id == pilot.targetId } ?: return log("Tap a target first, with it at a distance you know")
@@ -567,7 +575,8 @@ class MainActivity : AppCompatActivity() {
         if (!::engageBtn.isInitialized || !::rthBtn.isInitialized || !::fenceTv.isInitialized) return@runOnUiThread
         engageBtn.text = if (pilot.engaged) "ENGAGED: ${pilot.mode}" else "ENGAGE (hover)"
         avoidBtn.text = "Avoid: " + if (pilot.avoid) "ON" else "off"
-        recBtn.text = "Record: " + if (recorder.recording) "ON" else "off"
+        recBtn.text = "Record: " + (if (recorder.recording) "ON" else "off") + (if (recorder.framesWanted) " (+f)" else "")   // (+f) = REC-1 frames armed
+        recFramesBtn?.text = "Rec frames: " + if (recorder.framesWanted) "ON" else "off"
         boxesBtn.text = "Boxes: " + if (overlay.showBoxes) "ON" else "off"
         hud?.panelTacBtn?.text = "HUD: " + if (tac?.enabled_ == true) "ON" else "off"
         trackBtn.text = "Track: " + if (overlay.showTrack) "ON" else "off"
@@ -610,6 +619,13 @@ class MainActivity : AppCompatActivity() {
                 }
                 d.onYuv = yuv@{ fmt, buf, w, h ->
                     if (isFinishing || isDestroyed) return@yuv
+                    // REC-1: frame capture sits BEFORE the preview thermal skip so recording keeps its 5 Hz even when
+                    // preview is throttled. frameMs is stamped at arrival (the SDK YUV callback carries no timestamp).
+                    if (recorder.framesWanted && recorder.frames.gate()) {
+                        val fMs = System.currentTimeMillis()
+                        val ff = YuvConverter.toRgb(fmt, buf, w, h, 960, 540) { s -> Diag.d("vision", s) }
+                        if (ff != null) recorder.frames.offer(ff, fMs)
+                    }
                     val now = System.currentTimeMillis()
                     // preview/vision up to ~20 fps; eased off automatically when the phone reports heat (PowerManager thermal status)
                     if (now - lastFrameMs < (if (thermal >= 3) 140 else if (thermal >= 2) 90 else 50)) return@yuv
@@ -666,6 +682,8 @@ class MainActivity : AppCompatActivity() {
         }
         l.onFrame = frame@{ bmp ->
             if (isFinishing || isDestroyed) return@frame
+            // REC-1: sim frames arrive already decoded — record the Bitmap as-is at arrival time (same 5 Hz gate).
+            if (recorder.framesWanted && recorder.frames.gate()) recorder.frames.offer(bmp, System.currentTimeMillis())
             runOnUiThread { simImg.setImageBitmap(bmp) }
             val now = System.currentTimeMillis()
             if (now - lastFrameMs >= 90) { lastFrameMs = now; engine.submit(YuvConverter.fromBitmap(bmp, 640, 360)) }
