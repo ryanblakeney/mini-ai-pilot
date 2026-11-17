@@ -231,6 +231,7 @@ private fun runSeed(
         row.put("verdict", verdict).put("reason", reason); extra(row); return row
     }
     println("[seed $seed] scene_load")
+    System.out.flush()   // per-seed one-liners, tail-able as the eval walks the seed list
     send('C', """{"cmd":"scene_load","seed":$seed}""")
     var reply: JSONObject? = null
     val tWait = System.currentTimeMillis()
@@ -466,10 +467,13 @@ private fun runSeed(
     // ---- verdict wrap-up: zero (crash), land, wait down ----
     if (crashed) repeat(3) { sink.sendVel(VelCmd.ZERO); Thread.sleep(20) }
     sink.land { _, _ -> }
+    // Land wait capped at 20 s: the Blocks land often stalls with the drone clamped at low alt,
+    // and the next seed's scene_load + takeoff re-handles the drone anyway — waiting longer
+    // only idles the eval (60 s x 32 seeds of dead time).
     val tLand = System.currentTimeMillis()
     while (true) {
         val p = latestPose.get()
-        if ((p != null && p.alt <= 0.3f) || readerLost.get() || System.currentTimeMillis() - tLand > 60_000) break
+        if ((p != null && p.alt <= 0.3f) || readerLost.get() || System.currentTimeMillis() - tLand > 20_000) break
         Thread.sleep(100)
     }
     val fin = latestPose.get()
@@ -477,6 +481,7 @@ private fun runSeed(
     println("[seed $seed] verdict=$verdict reason=$reason t=%.1fs".format(tS) +
         (if (!reachedErr.isNaN()) " reached_err=%.2fm".format(reachedErr) else "") +
         (if (minClr != Float.MAX_VALUE) " min_clr=%.2fm".format(minClr) else ""))
+    System.out.flush()   // one flushed one-liner per seed so progress tails live
 
     val mean = if (planSamples.isEmpty()) 0.0 else planSamples.sum().toDouble() / planSamples.size
     val mx = if (planSamples.isEmpty()) 0.0 else planSamples.max().toDouble()
