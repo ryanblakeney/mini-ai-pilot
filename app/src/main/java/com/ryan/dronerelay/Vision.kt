@@ -85,13 +85,16 @@ object Range {
 }
 
 class Track(val id: Int, var cls: Int, var box: Det, var firstMs: Long, var lastSeenMs: Long) {
-    var vx = 0f; var vy = 0f          // box-centre velocity, normalised units per second
+    var vx = 0f; var vy = 0f          // box-centre velocity RELATIVE TO THE BACKGROUND, normalised units per second
     var rangeM = Float.NaN            // smoothed range estimate, NaN until a usable (not edge-cut) box has been seen
     var embedding: FloatArray? = null // appearance fingerprint of the last-seen box ([ReID]), refreshed by PerceptionEngine for persons
     var embMs = 0L                    // when [embedding] was last computed (0 = unknown); identity streaks count DISTINCT embeddings
     var idScore = Float.NaN           // last similarity of this track to the followed person's gallery ([TargetIdentity]); NaN = not scored
     var lostMs = 0L                   // ms since lastSeenMs, refreshed on every Tracker.update
     var exitSide = 0f                 // set when the track loses its last match: +1 leaving right, -1 leaving left
+    // global camera pose (CameraMotion accumulator snapshot) at this track's last match: predictions and velocity
+    // learning subtract it so a panning camera does not move the expected position or pollute vx/vy
+    var camX = 0.0; var camY = 0.0; var camSin = 0.0; var camCos = 1.0; var camLogS = 0.0
     fun updateRange() {
         if (Range.touchesEdge(box)) return
         val r = Range.estimate(cls, box.h)
@@ -103,48 +106,125 @@ class Track(val id: Int, var cls: Int, var box: Det, var firstMs: Long, var last
         val dt = ((nowMs - lastSeenMs).coerceIn(0L, 2000L)) / 1000f
         return Det(box.cls, box.score, box.x1 + vx * dt, box.y1 + vy * dt, box.x2 + vx * dt, box.y2 + vy * dt)
     }
+    /** Predicted box carried by the camera: [cam] maps previous-frame image points to this frame (centre + size). */
+    fun predicted(nowMs: Long, cam: CamMotion): Det {
+        val p = predicted(nowMs)
+        if (cam.source == CamMotion.Source.None) return p
+        val c = cam.mapPoint(p.cx.toDouble(), p.cy.toDouble())
+        val w = (p.w * cam.scale).toFloat(); val h = (p.h * cam.scale).toFloat()
+        return Det(p.cls, p.score, (c.first - w / 2).toFloat(), (c.second - h / 2).toFloat(), (c.first + w / 2).toFloat(), (c.second + h / 2).toFloat())
+    }
+}
+
+/**
+ * Answer to "is this detection the same person as this long-lost track's embedding?" The engine wires ReIdNet
+ * ([ReIdAppearanceGate]); tests inject an oracle. Must be cheap and side-effect free. When appearance is unknown
+ * or cannot be computed, return FALSE: a long-gap id stays lost and the detection gets a fresh id — a miss costs
+ * one re-lock cycle, a false pass is exactly the wrong-person bug this gate exists to prevent.
+ */
+interface AppearanceGate {
+    fun sameAsLost(trackEmb: FloatArray?, det: Det): Boolean
 }
 
 /**
  * ByteTrack-style tracker (the idea: match high-score boxes first, then use low-score boxes to keep existing tracks alive through
- * partial occlusion). Boxes only for association, so identity can swap when two same-class objects cross — [ReID] re-checks appearance
- * before a re-lock. Tracks are KEPT LONG after loss (keepLostMs) so the same id can be resumed (update() itself returns only tracks
- * seen on this frame). maxLostMs is IGNORED, kept only so old callers still compile.
- * PERF NOTE: with keepLostMs = 25 s the kept-track list can grow in busy scenes, and associate() costs O(tracks x dets) twice per
- * update; an age guard in association (only re-associate tracks lost for less than some window) could bound that if frame rate matters.
+ * partial occlusion). Tracks are KEPT LONG after loss (keepLostMs, default 25 s >= the 10 s requirement) so the same id can be
+ * resumed; update() itself returns only tracks seen on this frame. maxLostMs is IGNORED, kept only so old callers still compile.
+ *
+ * TRK-1 (camera motion + long-gap appearance gate):
+ *  - With a [CamMotion] passed to update(), predicted boxes are carried by the camera (a lost track's expected position moves
+ *    with the background) and the learned vx/vy are BACKGROUND-RELATIVE (the camera shift since the track's last match is
+ *    subtracted before the EMA), so a panning camera neither fragments the id nor bakes the pan into the person's velocity.
+ *  - LONG-GAP RULE: a track lost for more than longGapMs (default 700 ms) may NOT be re-associated by IoU at all. Its id only
+ *    continues through appearance re-acquisition: an unmatched detection within IoU ~0.2 of its camera-carried predicted box
+ *    whose appearance passes [AppearanceGate.sameAsLost]. gate = null (no appearance available) means long-gap tracks simply
+ *    never re-acquire — that is the point: IoU alone re-locking after a long gap is the wrong-person bug.
+ * PERF NOTE: with keepLostMs = 25 s the kept-track list can grow in busy scenes, and associate() costs O(tracks x dets) per
+ * update; the long-gap skip bounds the IoU part to recently-lost tracks.
  */
 class Tracker(private val highScore: Float = 0.5f, private val lowScore: Float = 0.15f,
               @Deprecated("ignored, kept for API compat; expiry uses keepLostMs")
               private val maxLostMs: Long = 1500,
-              private val keepLostMs: Long = 25000) {    // a track may re-acquire until this long after its last sighting
+              private val keepLostMs: Long = 25000,    // a track may re-acquire until this long after its last sighting
+              private val longGapMs: Long = 700) {    // beyond this gap IoU association stops; only appearance re-acquisition continues the id
     private var nextId = 1
     val tracks = ArrayList<Track>()
 
-    fun update(dets: List<Det>, nowMs: Long): List<Track> {
+    // accumulated global camera pose since tracker start (per-frame CamMotion composed here)
+    private var camX = 0.0; private var camY = 0.0
+    private var camSin = 0.0; private var camCos = 1.0; private var camLogS = 0.0
+
+    /** Camera motion from a track's last-match frame to now (translation sums; rot/scale compose exactly). */
+    private fun relCam(t: Track): CamMotion {
+        val s = camSin; val c = camCos
+        val sinRel = s * t.camCos - c * t.camSin
+        val cosRel = c * t.camCos + s * t.camSin
+        return CamMotion(camX - t.camX, camY - t.camY, sinRel, cosRel, Math.exp(camLogS - t.camLogS), 0, CamMotion.Source.Flow)
+    }
+
+    fun update(dets: List<Det>, nowMs: Long, cam: CamMotion = CamMotion.NONE, gate: AppearanceGate? = null): List<Track> {
+        camX += cam.dx; camY += cam.dy
+        if (cam.source != CamMotion.Source.None) {
+            val nc = camCos * cam.cosRot - camSin * cam.sinRot
+            val ns = camSin * cam.cosRot + camCos * cam.sinRot
+            val r = Math.hypot(nc, ns)
+            if (r > 1e-9) { camCos = nc / r; camSin = ns / r }
+            if (cam.scale != 1.0 && cam.scale > 0.0) camLogS += kotlin.math.ln(cam.scale)
+        }
         val high = dets.filter { it.score >= highScore }.toMutableList()
         val low = dets.filter { it.score in lowScore..highScore }.toMutableList()
         val unmatched = tracks.toMutableList()
         val aliveBefore = HashSet<Track>()
         for (t in tracks) if (t.lostMs == 0L) aliveBefore += t
 
+        fun match(t: Track, d: Det) {
+            val dt = ((nowMs - t.lastSeenMs).coerceAtLeast(1L)) / 1000f
+            // velocity EXCLUDING the camera shift since this track's last match: what the PERSON did, not what the pan did
+            val nvx = ((d.cx - t.box.cx).toDouble() - (camX - t.camX)) / dt
+            val nvy = ((d.cy - t.box.cy).toDouble() - (camY - t.camY)) / dt
+            t.vx = 0.6f * t.vx + 0.4f * nvx.coerceIn(-2.0, 2.0).toFloat(); t.vy = 0.6f * t.vy + 0.4f * nvy.coerceIn(-2.0, 2.0).toFloat()
+            t.box = d; t.lastSeenMs = nowMs; t.hits++; t.updateRange()
+            t.camX = camX; t.camY = camY; t.camSin = camSin; t.camCos = camCos; t.camLogS = camLogS
+        }
+
         fun associate(pool: MutableList<Det>, minIou: Float) {
             val pairs = ArrayList<Triple<Float, Track, Det>>()
-            for (t in unmatched) { val p = t.predicted(nowMs); for (d in pool) if (d.cls == t.cls) { val i = Yolox.iou(p, d); if (i >= minIou) pairs += Triple(i, t, d) } }
+            for (t in unmatched) {
+                if (nowMs - t.lastSeenMs > longGapMs) continue      // LONG-GAP RULE: no IoU re-association past longGapMs
+                val p = t.predicted(nowMs, relCam(t))
+                for (d in pool) if (d.cls == t.cls) { val i = Yolox.iou(p, d); if (i >= minIou) pairs += Triple(i, t, d) }
+            }
             pairs.sortByDescending { it.first }
             val usedT = HashSet<Track>(); val usedD = HashSet<Det>()
             for ((_, t, d) in pairs) {
                 if (t in usedT || d in usedD) continue
                 usedT += t; usedD += d
-                val dt = ((nowMs - t.lastSeenMs).coerceAtLeast(1L)) / 1000f
-                val nvx = (d.cx - t.box.cx) / dt; val nvy = (d.cy - t.box.cy) / dt
-                t.vx = 0.6f * t.vx + 0.4f * nvx.coerceIn(-2f, 2f); t.vy = 0.6f * t.vy + 0.4f * nvy.coerceIn(-2f, 2f)
-                t.box = d; t.lastSeenMs = nowMs; t.hits++; t.updateRange()
+                match(t, d)
             }
             unmatched.removeAll(usedT); pool.removeAll(usedD)
         }
         associate(high, 0.3f)
         associate(low, 0.5f)
-        for (d in high) tracks += Track(nextId++, d.cls, d, nowMs, nowMs).also { it.updateRange() }
+
+        // appearance re-acquisition for long-gap tracks only: a still-unmatched detection near the camera-carried
+        // predicted box continues the SAME id iff the gate vouches for it; gate==null -> never re-acquire after longGapMs.
+        if (gate != null) for (t in unmatched) {
+            if (nowMs - t.lastSeenMs <= longGapMs) continue
+            val p = t.predicted(nowMs, relCam(t))
+            var bestD: Det? = null; var bestI = 0.0
+            for (d in high + low) if (d.cls == t.cls) {
+                val i = Yolox.iou(p, d).toDouble()
+                if (i >= 0.2 && i > bestI) { bestI = i; bestD = d }
+            }
+            val d = bestD ?: continue
+            if (!gate.sameAsLost(t.embedding, d)) continue
+            high.remove(d); low.remove(d)
+            match(t, d)
+        }
+
+        for (d in high) tracks += Track(nextId++, d.cls, d, nowMs, nowMs).also {
+            it.updateRange(); it.camX = camX; it.camY = camY; it.camSin = camSin; it.camCos = camCos; it.camLogS = camLogS
+        }
         for (t in tracks) {
             t.lostMs = nowMs - t.lastSeenMs
             // the update where a track goes from matched to unmatched: remember which way it left the frame

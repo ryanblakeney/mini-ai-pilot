@@ -79,11 +79,21 @@ class TrackerTest {
     }
     @Test fun twoObjectsTwoIds() { val r = Tracker().update(listOf(d(0.2f), d(0.8f)), 0); assertEquals(2, r.map { it.id }.toSet().size) }
     @Test fun expiresAfterKeepLost() { val t = Tracker(maxLostMs = 1000, keepLostMs = 1500); t.update(listOf(d(0.5f)), 0); t.update(emptyList(), 1000); assertFalse(t.tracks.isEmpty()); t.update(emptyList(), 2000); assertTrue(t.tracks.isEmpty()) }
-    @Test fun lostTrackSurvives20sAndReacquiresSameId() {
+    @Test fun shortGapReacquiresSameId() {
+        val t = Tracker(maxLostMs = 1000)
+        val id = t.update(listOf(d(0.5f)), 0)[0].id
+        t.update(emptyList(), 300); t.update(emptyList(), 600)                 // lost < longGapMs (700): IoU may bridge
+        assertEquals(id, t.update(listOf(d(0.5f)), 650)[0].id)                  // back at the predicted spot -> SAME id
+    }
+    @Test fun lostTrackSurvives20sButLongGapNeedsAppearance() {
         val t = Tracker(maxLostMs = 1000)                          // old semantics would have expired it at 1.5 s
         val id = t.update(listOf(d(0.5f)), 0)[0].id
         for (s in 1..20) { t.update(emptyList(), s * 1000L); assertEquals("alive at ${s}s", 1, t.tracks.size) }
-        assertEquals(id, t.update(listOf(d(0.5f)), 20_000L)[0].id)  // back at the predicted spot -> SAME id, not a new track
+        // TRK-1 LONG-GAP RULE: after 20 s IoU may NOT re-associate — the returning box gets a fresh id (wrong-person bug fix).
+        val back = t.update(listOf(d(0.5f)), 20_000L)
+        assertEquals("gateless return = new id", 2, t.tracks.size)
+        assertTrue(back[0].id != id)
+        // the vouching-gate case lives in TrackerReidGateTest (needs an AppearanceGate fixture)
     }
     @Test fun exitSideSetWhenTrackLosesItsLastMatch() {
         val t = Tracker()

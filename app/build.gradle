@@ -17,7 +17,7 @@ android {
         minSdk 26
         targetSdk 33
         versionCode Integer.parseInt(new Date().format('yyMMddHH'))
-        versionName "0.13.15"
+        versionName "0.13.16"
         ndk { abiFilters 'arm64-v8a' }
         manifestPlaceholders = [DJI_APP_KEY: appKey]
         multiDexEnabled true
@@ -63,5 +63,7 @@ dependencies {
     testImplementation 'junit:junit:4.13.2'
     testImplementation 'org.json:json:20240303'
     testImplementation 'org.robolectric:robolectric:4.13'
+    // TRK-1 replay harness ONLY (env-gated, never shipped): desktop ORT so a JVM test can run the real osnet ONNX.
+    testImplementation 'com.microsoft.onnxruntime:onnxruntime:1.20.0'
     compileOnly 'com.dji:dji-sdk-provided:4.18'
 }
