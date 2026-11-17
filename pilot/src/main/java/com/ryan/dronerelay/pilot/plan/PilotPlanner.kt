@@ -1,0 +1,214 @@
+package com.ryan.dronerelay.pilot.plan
+
+import com.ryan.dronerelay.pilot.core.Geo
+import com.ryan.dronerelay.pilot.core.VelCmd
+import com.ryan.dronerelay.pilot.map.CellState
+import com.ryan.dronerelay.pilot.map.GridView
+import com.ryan.dronerelay.pilot.ports.Planner
+import com.ryan.dronerelay.pilot.ports.RobotState
+import kotlin.math.abs
+import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.min
+
+/**
+ * PLAN-3Da Layer-2 pilot: tick-order per cycle (locked, PLAN3DA_DECISIONS_20261116):
+ *
+ *   ARRIVE gate -> route (1 Hz) -> carrot -> generate 135 candidates -> HARD rules
+ *   (collision on the precomputed inflated cell list; known-free through the commit slice)
+ *   -> score & sort -> commit the top survivor that passes the backup gates -> command.
+ *
+ * Behaviour state machine (injected clock, never System.currentTimeMillis): CRUISE normally;
+ * stall (nothing committed / ~zero committed speed) for lookTimeoutS -> LOOK (hover + yaw +15
+ * deg/s to see); still stuck stuckTimeoutS after LOOK began -> STUCK. Any committed candidate
+ * returns to CRUISE. PilotPlanner does NOT duplicate SafetyLayer slew limits and does NOT do
+ * latency prediction — the caller pre-compensates its inputs.
+ */
+class PilotPlanner(
+    private val grid: GridView,
+    private val cfg: PlanConfig,
+    private val routePlanner: RoutePlanner,
+    private val backup: BackupChecker,
+    private val clock: () -> Long,
+) : Planner {
+    override val name: String get() = "pilot-planner-3da"
+
+    private val lib = PrimitiveLibrary.shared(cfg)
+
+    // ---- inter-cycle state (driven ONLY by the injected clock) ----
+    private var route: List<RoutePoint> = emptyList()
+    private var routeMs: Long = Long.MIN_VALUE
+    private var behavior: Behavior = Behavior.CRUISE
+    private var stallSinceMs: Long? = null
+    private var lookSinceMs: Long? = null
+    private var lastSpec: PrimitiveSpec? = null
+
+    override fun plan(state: RobotState, goalNorth: Float, goalEast: Float, goalDown: Float): VelCmd =
+        planDetailed(state, goalNorth, goalEast, goalDown, clock()).cmd
+
+    /** The full-cycle entry point the caller uses when it wants PlanOutput (logging, behaviour). */
+    fun planDetailed(state: RobotState, goalN: Float, goalE: Float, goalD: Float, nowMs: Long): PlanOutput {
+        val current = RoutePoint(state.north, state.east, state.down)
+
+        // (a) ARRIVE gate first.
+        if (hypot((goalN - state.north).toDouble(), (goalE - state.east).toDouble()) <= cfg.arriveGateM) {
+            behavior = Behavior.ARRIVE
+            stallSinceMs = null; lookSinceMs = null
+            return PlanOutput(VelCmd.ZERO, Behavior.ARRIVE, null, null, emptyList(), "arrive: goal inside gate")
+        }
+
+        // (b) route at most 1 Hz; carrot walks the polyline as carrotAlong does (the StraightLine
+        //     placeholder returns only [goal], in which case the carrot is simply the goal).
+        if (routeMs == Long.MIN_VALUE || nowMs - routeMs >= 1000L || route.isEmpty()) {
+            route = routePlanner.route(grid, state, goalN, goalE, goalD, nowMs)
+            routeMs = nowMs
+        }
+        val carrot = carrotAlong(route, current, cfg.carrotM)
+
+        // (c) generate candidates from the TRUE yaw (cells come from the rounded 15 deg bin).
+        val cands = lib.forYaw(state.yawDeg, current)
+        val commitIdx = (cfg.commitSliceS / cfg.dtS).toInt()          // sample at 0.5 s
+        val stallEps = 0.05f
+
+        // (d) HARD rules + (e) score survivors.
+        val startCentre = cellCentre(state.north, state.east, state.down)
+        val scored = ArrayList<Pair<PrimitiveCandidate, Float>>(cands.size)
+        for (c in cands) {
+            var hit = false
+            var x = 0
+            while (x < c.cells.size) {
+                val n = startCentre[0] + c.cells[x] * cfg.cell
+                val e = startCentre[1] + c.cells[x + 1] * cfg.cell
+                val d = startCentre[2] + c.cells[x + 2] * cfg.cell
+                if (grid.query(n, e, d, nowMs) == CellState.OCCUPIED) { hit = true; break }
+                x += 3
+            }
+            if (hit) continue
+            var freeOk = true
+            for (i in 0..min(commitIdx, c.worldPoints.size - 1)) {
+                val p = c.worldPoints[i]
+                if (grid.query(p.north, p.east, p.down, nowMs) != CellState.FREE) { freeOk = false; break }
+            }
+            if (!freeOk) continue
+            val s = cfg.wProgress * progress(c.worldPoints, current, carrot) +
+                cfg.wClearance * clearance(grid, c.worldPoints, state.yawDeg, nowMs) +
+                cfg.wLookWhereYouFly * lookWhereYouFly(c.spec, grid, current, state.yawDeg, nowMs) +
+                cfg.wSmoothness * smoothness(c.spec, lastSpec, cfg) +
+                cfg.wInformation * information(grid, current, state.yawDeg, RoutePoint(goalN, goalE, goalD), nowMs) +
+                cfg.wVisibility * visibility(grid, current, state.yawDeg, RoutePoint(goalN, goalE, goalD), nowMs)
+            scored.add(c to s)
+        }
+
+        // sort: score desc; ties break to the SLOWER primitive, then the LOWER index (deterministic).
+        scored.sortWith(Comparator { a, b ->
+            val c = b.second.compareTo(a.second)
+            if (c != 0) return@Comparator c
+            val s = speed(a.first.spec).compareTo(speed(b.first.spec))
+            if (s != 0) return@Comparator s
+            a.first.index.compareTo(b.first.index)
+        })
+
+        val loggedCandidates = scored.take(cfg.maxCandidates).map { cap(it.first.worldPoints) }
+
+        // (f) commit the top survivor that the backup layer signs off on.
+        for ((c, _) in scored) {
+            val p0 = c.worldPoints[0]
+            val pc = c.worldPoints[commitIdx]
+            // world velocity sampled over the commit slice (average) — same number gates and commands.
+            val vn = (pc.north - p0.north) / cfg.commitSliceS
+            val ve = (pc.east - p0.east) / cfg.commitSliceS
+            val vD = (pc.down - p0.down) / cfg.commitSliceS
+            if (!backup.backupSafe(grid, pc.north, pc.east, pc.down, vn, ve, vD, nowMs)) continue
+            if (hypot(vn.toDouble(), ve.toDouble()) > backup.maxSafeSpeed(grid, pc.north, pc.east, pc.down, state.yawDeg, nowMs)) continue
+
+            val (bf, br, bd) = Geo.nedToBody(vn, ve, vD, state.yawDeg)
+            val cmd = VelCmd(bf, br, bd, c.spec.yawRate)
+            lastSpec = c.spec
+            if (hypot(vn.toDouble(), ve.toDouble()) > stallEps) {
+                behavior = Behavior.CRUISE
+                stallSinceMs = null; lookSinceMs = null
+            } else {
+                // committed but effectively hovering: counts as stalled for the state machine
+                advanceStall(nowMs)
+            }
+            return PlanOutput(
+                cmd = cmd,
+                behavior = behavior,
+                chosen = cap(c.worldPoints),
+                backup = backupLine(pc, vn, ve),
+                candidates = loggedCandidates,
+                tag = "cruise: primitive#" + c.index +
+                    " v=" + "%.2f".format(hypot(vn.toDouble(), ve.toDouble())) + " m/s",
+            )
+        }
+
+        // nothing committable: brake to hover, run the behaviour state machine, honest tag.
+        advanceStall(nowMs)
+        val noSafe = "no-committable-candidate: brake to hover"
+        return when (behavior) {
+            Behavior.LOOK -> PlanOutput(VelCmd(0f, 0f, 0f, 15f), Behavior.LOOK, null, null,
+                loggedCandidates, "look: yaw-scan +15 deg/s, $noSafe")
+            Behavior.STUCK -> PlanOutput(VelCmd.ZERO, Behavior.STUCK, null, null,
+                loggedCandidates, "stuck: $noSafe for > look+stuck timeouts")
+            else -> PlanOutput(VelCmd.ZERO, Behavior.CRUISE, null, null,
+                loggedCandidates, "stall: $noSafe")
+        }
+    }
+
+    /** Speed proxy used only for deterministic tie-breaks (slower wins a tie). */
+    private fun speed(spec: PrimitiveSpec): Float =
+        (hypot(spec.fwd.toDouble(), spec.right.toDouble()) + abs(spec.down) + abs(spec.yawRate) / 1000f).toFloat()
+
+    /** CRUISE -> LOOK after lookTimeoutS stalled -> STUCK stuckTimeoutS after LOOK began. */
+    private fun advanceStall(nowMs: Long) {
+        val stalled = stallSinceMs
+        if (stalled == null) {
+            stallSinceMs = nowMs
+        } else if (behavior == Behavior.CRUISE && nowMs - stalled >= (cfg.lookTimeoutS * 1000).toLong()) {
+            behavior = Behavior.LOOK
+            lookSinceMs = nowMs
+        } else {
+            val looked = lookSinceMs
+            if (behavior == Behavior.LOOK && looked != null && nowMs - looked >= (cfg.stuckTimeoutS * 1000).toLong()) {
+                behavior = Behavior.STUCK
+            }
+        }
+    }
+
+    /** Centre of the fine cell containing the given world point (matches the cell-list frame). */
+    private fun cellCentre(n: Float, e: Float, d: Float): FloatArray {
+        val c = cfg.cell
+        return floatArrayOf(
+            kotlin.math.floor(n / c) * c + c / 2f,
+            kotlin.math.floor(e / c) * c + c / 2f,
+            kotlin.math.floor(d / c) * c + c / 2f,
+        )
+    }
+
+    /** Downsample a path to at most cfg.maxPathPoints points, keeping the last point. */
+    private fun cap(points: List<RoutePoint>): List<RoutePoint> {
+        if (points.size <= cfg.maxPathPoints) return points
+        val stride = ((points.size + cfg.maxPathPoints - 1) / cfg.maxPathPoints)
+        val out = ArrayList<RoutePoint>(cfg.maxPathPoints + 1)
+        var i = 0
+        while (i < points.size) { out.add(points[i]); i += stride }
+        if (out.last() != points.last()) out.add(points.last())
+        return out
+    }
+
+    /** Braking line per the frozen contract: straight along the commit heading, d = v*L + v^2/(2a). */
+    private fun backupLine(commit: RoutePoint, velN: Float, velE: Float): List<RoutePoint> {
+        val v = hypot(velN.toDouble(), velE.toDouble()).toFloat()
+        val len = v * cfg.latencyS + v * v / (2f * cfg.brakeAccel)
+        if (len < 1e-4f) return listOf(commit, commit)
+        val ux = velN / v
+        val ue = velE / v
+        val n = min(32, max(2, (len / 0.25f).toInt() + 1))
+        val out = ArrayList<RoutePoint>(n)
+        for (i in 0 until n) {
+            val t = len * i / (n - 1)
+            out.add(RoutePoint(commit.north + t * ux, commit.east + t * ue, commit.down))
+        }
+        return out
+    }
+}
