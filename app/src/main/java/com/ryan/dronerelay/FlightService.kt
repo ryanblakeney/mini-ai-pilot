@@ -121,6 +121,10 @@ class FlightService : Service() {
         return b.setSmallIcon(android.R.drawable.ic_menu_mylocation)
             .setContentTitle(if (state().flight) "Drone Relay is running" else "Drone Relay is uploading")
             .setContentText(text.ifEmpty { "Tap to open. STOP gives control back to the remote." })
+            // 0.13.21-field: the poll re-notifies every time "Uploading n files" ticks down (Ryan 11-17:
+            // one buzz per photo — the text change on a HIGH channel re-triggers the alert each time).
+            // onlyAlertOnce keeps it ONE notification that updates silently, exactly as intended.
+            .setOnlyAlertOnce(true)
             .setOngoing(true).setContentIntent(open)
             .addAction(Notification.Action.Builder(null, "STOP - give control to remote", stopPi).build())
             .build()
