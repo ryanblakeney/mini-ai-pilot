@@ -30,7 +30,7 @@ object LiveMap {
     private var lastStageLog = 0L
 
     /** The depth thread should run for the live map whenever it can contribute (real aircraft, airborne, not overheating). */
-    fun wantsDepth(): Boolean = enabled && linked && flying && thermal < 3
+    fun wantsDepth(): Boolean = enabled && linked && flying && thermal < 4   // 0.15.4: slowed at 3 (DepthPacing), off only at critical
 
     fun reset() { mapper = LiveMapper(); dispSlot = null; Diag.d("live", "map reset (new link)") }
 
@@ -38,7 +38,7 @@ object LiveMap {
 
     /** Decoder YUV callback (any thread): grey frame at <= ~10 fps for parallax. Y plane only; cheap. */
     fun onYuv(buf: ByteBuffer, srcW: Int, srcH: Int) {
-        if (!(enabled && linked && flying) || thermal >= 3) return
+        if (!(enabled && linked && flying) || thermal >= 4) return
         val now = System.currentTimeMillis()
         if (now - lastGrayMs < 95) return
         lastGrayMs = now
@@ -77,7 +77,7 @@ object LiveMap {
         par = Thread({
             while (running) {
                 try { Thread.sleep(1000) } catch (_: InterruptedException) { break }
-                if (!(enabled && linked && flying) || thermal >= 3) continue
+                if (!(enabled && linked && flying) || thermal >= 4) continue
                 try {
                     val run = mapper.parallaxStep(System.currentTimeMillis())
                     if (run != null) { Diag.d("live", "parallax: ${run.points} points -> ${run.pairs} scale pairs in ${run.ms} ms"); recorder?.let { r -> if (r.recording) r.live("""{"k":"pr","t":${run.tMs},"pts":${run.points},"pairs":${run.pairs},"ms":${run.ms}}""") } }

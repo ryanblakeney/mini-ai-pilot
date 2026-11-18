@@ -257,6 +257,8 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
     val autopilotBtn: Button
     /** 0.15.2: PRE-FLIGHT checks button (lower left, mirror of AUTOPILOT; controller-safe zone). Green ALL CLEAR / amber / red. */
     val checksBtn: Button
+    /** 0.15.4: SCALE pass readout on the video (display only, lower left above CHECKS). */
+    val passTv: TextView
     val panelFramesMobileBtn: Button
     val panelBatteryBtn: Button
     val panelWorldBtn: Button
@@ -411,6 +413,12 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
             contentDescription = "Pre-flight checks"
         }
 
+        passTv = TextView(ctx).apply {
+            textSize = 14f; typeface = Typeface.DEFAULT_BOLD; setTextColor(Color.WHITE); isClickable = false; isFocusable = false; visibility = GONE
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            background = GradientDrawable().apply { cornerRadius = dcpf(10); setColor(Color.argb(150, 0, 0, 0)) }
+        }
+
         // ---------- bottom dock: every control lives here ----------
         mapBtn = tileBtn(HudIcon.MAP, "Map") { actions.map() }
         gearBtn = tileBtn(HudIcon.SETTINGS, "Settings") { togglePanel() }
@@ -447,6 +455,7 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
         run { val lp = LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL); lp.bottomMargin = dp(10); addView(dock, lp) }
         run { val lp = LayoutParams(dp(176), dp(64), Gravity.BOTTOM or Gravity.END); lp.bottomMargin = dp(10 + tile + 18); lp.rightMargin = dp(16); addView(autopilotBtn, lp) }
         run { val lp = LayoutParams(dp(176), dp(52), Gravity.BOTTOM or Gravity.START); lp.bottomMargin = dp(10 + tile + 18); lp.leftMargin = dp(16); addView(checksBtn, lp) }
+        run { val lp = LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.START); lp.bottomMargin = dp(10 + tile + 18 + 60); lp.leftMargin = dp(16); addView(passTv, lp) }
 
         // ---------- follow pop-out: chips just above the dock ----------
         followPopup = LinearLayout(ctx).apply {

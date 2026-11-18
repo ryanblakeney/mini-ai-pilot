@@ -19,7 +19,10 @@ class SegmentCheck(
     private val maxSpeed: Double = 4.0,
     private val yawTolDeg: Double = 10.0,
     private val maxDtSec: Double = 1.0,
+    /** 0.15.4: after a GOOD pass, the next pass starts by itself as soon as the drone slows below [minSpeed] (no button). */
+    private val autoAdvance: Boolean = false,
 ) {
+    var passCount: Int = 0; private set            // GOOD passes so far (auto-advance mode)
     var segmentName: String = "Segment 1"          // editable from the UI (event text uses it)
     var distanceM: Double = 0.0; private set       // since segment start (the displayed DISTANCE)
     var straightM: Double = 0.0; private set       // the current unbroken straight run
@@ -48,7 +51,10 @@ class SegmentCheck(
         if (dt > maxDtSec) { resetRun(); return null }        // jump: never integrated, run broken
         val d = speedMs * dt
         distanceM += d
-        if (good) return null                                 // once good stays good until New segment
+        if (good) {
+            if (autoAdvance && speedMs < minSpeed) autoNext()   // 0.15.4: slowed down after a good pass -> next pass armed
+            return null                                       // once good stays good until New segment (or auto-advance)
+        }
         if (speedMs !in minSpeed..maxSpeed) { resetRun(); return null }
         if (!runOpen) {
             runOpen = true; baseYaw = t.yaw; yawSumRel = 0.0; runN = 0; straightM = 0.0; runDurSec = 0.0
@@ -59,7 +65,7 @@ class SegmentCheck(
         yawSumRel += yawDiff(t.yaw, baseYaw); runN++
         straightM += d; runDurSec += dt
         if (straightM >= minDistM) {
-            good = true
+            good = true; passCount++
             val avg = if (runDurSec > 0) straightM / runDurSec else speedMs
             return "$segmentName dist=${"%.1f".format(straightM)} avg_speed=${"%.1f".format(avg)}"
         }
@@ -70,6 +76,12 @@ class SegmentCheck(
     @Synchronized
     fun newSegment() {
         resetRun(); distanceM = 0.0; speedMs = Double.NaN; good = false; lastTMs = null
+    }
+
+    private fun autoNext() {
+        val m = Regex("^(.*?)(\\d+)$").find(segmentName)
+        segmentName = if (m != null) m.groupValues[1] + (m.groupValues[2].toInt() + 1) else "$segmentName 2"
+        resetRun(); distanceM = 0.0; good = false
     }
 
     private fun resetRun() { runOpen = false; straightM = 0.0; yawSumRel = 0.0; runN = 0; runDurSec = 0.0 }

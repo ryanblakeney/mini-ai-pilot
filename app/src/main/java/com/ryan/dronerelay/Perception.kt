@@ -329,9 +329,22 @@ class PerceptionEngine(private val ctx: Context, private val onLog: (String) -> 
                 d.keepRaw = onDepthRaw != null
                 try { obstacle = d.run(f); lastDepthMs = d.lastMs; d.lastDisparity?.let { raw -> onDepthRaw?.invoke(raw, 448, 252, f.tMs, d.lastMs) } } catch (e: Throwable) { onLog("depth error: ${e.javaClass.simpleName}: ${e.message}"); Thread.sleep(500) }
                 val spent = System.currentTimeMillis() - t0
-                if (spent < 250) try { Thread.sleep(250 - spent) } catch (_: InterruptedException) {}
+                val period = DepthPacing.periodMs(thermalLevel)   // 0.15.4: depth is the main heat source -> slow it as Android reports heat
+                if (spent < period) try { Thread.sleep(period - spent) } catch (_: InterruptedException) {}
             }
             } finally { try { d.close() } catch (_: Throwable) {} }
         }, "depth").also { it.isDaemon = true; it.start() }
     }
+}
+
+
+/**
+ * 0.15.4: how often the depth model may run, by Android's thermal status (PowerManager: 0 none, 1 light, 2 moderate,
+ * 3 severe, 4+ critical). Depth (~450 ms of 4 CPU threads on the Fold 7) is the app's biggest heat source; at "severe"
+ * it used to switch the 3-D map off entirely. Now it slows down step by step and only stops at critical.
+ * Frame RECORDING is never slowed by this (it runs before any thermal skip).
+ */
+object DepthPacing {
+    fun periodMs(thermal: Int): Long = when {
+        thermal <= 0 -> 250L; thermal == 1 -> 500L; thermal == 2 -> 1000L; thermal == 3 -> 2500L; else -> Long.MAX_VALUE / 4 }
 }

@@ -26,7 +26,7 @@ class HudStateTest {
         assertTrue(HudState.alerts(null, null, null, 40f, 8, phoneBattPct = 55, thermal = 0).isEmpty())
         assertEquals(AlertLevel.WARN, HudState.alerts(null, null, null, 40f, 8, phoneBattPct = 18).single().level)
         assertEquals(AlertLevel.DANGER, HudState.alerts(null, null, null, 40f, 8, phoneBattPct = 9).single().level)
-        assertEquals("PHONE HOT · vision slowed", HudState.alerts(null, null, null, 40f, 8, thermal = 3).single().text)
+        assertEquals("PHONE CHIP HOT · 3-D slowed, rec OK", HudState.alerts(null, null, null, 40f, 8, thermal = 3).single().text)
         assertEquals(AlertLevel.DANGER, HudState.alerts(null, null, null, 40f, 8, thermal = 4).first().level)
     }
     @Test fun aspectFitKeepsThePictureSixteenByNineOnBothFoldScreens() {

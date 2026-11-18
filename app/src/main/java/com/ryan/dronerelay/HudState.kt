@@ -50,7 +50,7 @@ object HudState {
     fun alerts(t: Telemetry?, teleAgeMs: Long?, homeDistM: Double?, fenceM: Float, minSats: Int, phoneBattPct: Int? = null, thermal: Int = 0): List<HudAlert> {
         val out = mutableListOf<HudAlert>()
         if (thermal >= 4) out += HudAlert(AlertLevel.DANGER, "PHONE OVERHEATING · LAND")
-        else if (thermal >= 3) out += HudAlert(AlertLevel.WARN, "PHONE HOT · vision slowed")
+        else if (thermal >= 3) out += HudAlert(AlertLevel.WARN, "PHONE CHIP HOT · 3-D slowed, rec OK")
         if (phoneBattPct != null) {
             if (phoneBattPct <= PHONE_BATT_DANGER) out += HudAlert(AlertLevel.DANGER, "PHONE BATTERY $phoneBattPct%")
             else if (phoneBattPct <= PHONE_BATT_WARN) out += HudAlert(AlertLevel.WARN, "PHONE BATTERY $phoneBattPct%")

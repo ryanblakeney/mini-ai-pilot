@@ -156,7 +156,8 @@ class DjiLink(private val ctx: Context) : FlightLink {
                 if (changed) onDiagnostics?.invoke(d)
             } }.onFailure { log("diagnostics callback unavailable: ${it.message}") }
             runCatching { (p as? Aircraft)?.flightController?.compass?.setCalibrationStateCallback { st ->
-                compassCalState = st?.name ?: ""; onCompassCal?.invoke(compassCalState)
+                val n = st?.name ?: ""
+                if (n != compassCalState) { compassCalState = n; onCompassCal?.invoke(n) }   // 0.15.4: the SDK repeats the state ~10 Hz; forward changes only
             } }.onFailure { log("compass calibration callback unavailable: ${it.message}") }
             // attach() runs on EVERY component change (6-7 times per connect). The listener must be ONE object, removed before it
             // is added, or each video packet is counted and sent to the decoder once per copy (review 2026-11-13).

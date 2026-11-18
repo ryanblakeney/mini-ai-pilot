@@ -81,7 +81,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var recorder: Recorder
     private lateinit var autoRecState: AutoRecordState
     /** 0.15.0-scale: the capture-checklist brain (pure); fed from the telemetry callback while SCALE is armed. */
-    private val segCheck = SegmentCheck()
+    private val segCheck = SegmentCheck(autoAdvance = true)   // 0.15.4: passes advance by themselves
 
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
@@ -105,8 +105,11 @@ class MainActivity : AppCompatActivity() {
         FlightService.status = { if (awaitingTakeoff) "taking off…" else if (pilot.mode == Mode.ROUTE) "ROUTE wp ${pilot.routeIndex + 1}/${navPlan?.waypoints?.size ?: 0}" else "${pilot.mode}" }
         FlightService.stop = { runOnUiThread { takeoffWaitToken++; awaitingTakeoff = false; pilot.stop("STOP (notification)"); pcLink?.stopAll("STOP (notification)") } }
         recorder = Recorder(applicationContext, onLog = { s -> Diag.d("rec", s); runOnUiThread { log(s) } })
-        recorder.framesWanted = prefs.getBoolean("recframes", false)   // REC-1: frames off by default
-        recorder.scaleMode = prefs.getBoolean("recscale", false)       // 0.15.0-scale: SCALE capture (off by default)
+        // 0.15.4: SCALE is the default (Ryan's 11-18 flight ran on REC-1 by mistake -> 3.8 Hz). One-time switch on upgrade;
+        // Settings > Rec frames still cycles off -> REC-1 -> SCALE and is remembered after that.
+        if (!prefs.getBoolean("scaleDefault0154", false)) prefs.edit().putBoolean("recframes", true).putBoolean("recscale", true).putBoolean("scaleDefault0154", true).apply()
+        recorder.framesWanted = prefs.getBoolean("recframes", true)
+        recorder.scaleMode = prefs.getBoolean("recscale", true)
         Uploads.onLog = { s -> runOnUiThread { log(s) } }    // 0.13.19-field: one persistent upload queue (logs + frames), process-wide
         Uploads.kick(applicationContext)                      // resume whatever the server has not confirmed (survives app/process restarts)
         batteryPromptOnce()
@@ -580,6 +583,19 @@ class MainActivity : AppCompatActivity() {
         recorder.event("gimbal-preset", GimbalPresets.eventInfo(deg))
         dji!!.setGimbalPitch(deg) { ok, m -> runOnUiThread { log("gimbal $deg\u00b0: " + if (ok) "ok" else m); refreshButtons() } }
     }
+    /** 0.15.4: on-video pass line (no Settings needed): "SCALE  PASS 3: 12 m / 15  2.4 m/s  -15deg" or "... GOOD". */
+    private var lastPassUi = 0L
+    private fun now0154(t: Telemetry): Boolean { val n = System.currentTimeMillis(); if (n - lastPassUi < 300) return false; lastPassUi = n; return true }
+    private fun updatePassLine() {
+        val h = hud ?: return
+        if (!(recorder.scaleMode && recorder.framesWanted && recorder.recording)) { h.passTv.visibility = View.GONE; return }
+        h.passTv.visibility = View.VISIBLE
+        val sp = if (segCheck.speedMs.isFinite()) "%.1f m/s".format(segCheck.speedMs) else "-- m/s"
+        val tilt = if (segCheck.tiltDeg.isFinite()) "%.0f\u00b0".format(segCheck.tiltDeg) else "--\u00b0"
+        h.passTv.text = "REC SCALE \u00b7 ${segCheck.passCount} good passes\n" +
+            (if (segCheck.good) "${segCheck.segmentName}: GOOD \u2713  (slow down to start the next)" else "${segCheck.segmentName}: %.0f / 15 m straight".format(segCheck.straightM)) + "  $sp  $tilt"
+        h.passTv.setTextColor(if (segCheck.good) android.graphics.Color.rgb(90, 230, 120) else android.graphics.Color.WHITE)
+    }
     /** 0.15.0-scale: checklist "New segment": resets the run counters (the name stays for editing). */
     private fun newSegment() {
         segCheck.newSegment()
@@ -948,6 +964,7 @@ class MainActivity : AppCompatActivity() {
                 val segGood = segCheck.feed(t)
                 if (segGood != null) { recorder.event("segment-good", segGood); runOnUiThread { log("SEGMENT GOOD: $segGood"); updateSegmentUi() } }
             }
+            if (now0154(t)) runOnUiThread { updatePassLine() }
             server.publish(t)
             pcLink?.onTelemetry(t)
             val now = System.currentTimeMillis()
