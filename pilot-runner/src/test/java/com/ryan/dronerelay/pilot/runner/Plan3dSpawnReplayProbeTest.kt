@@ -250,9 +250,12 @@ class Plan3dSpawnReplayProbeTest {
         var sumCollide = 0L; var sumFree = 0L; var sumBackup = 0L; var sumSpeed = 0L
         var sumContact = 0L; var sumFog = 0L; var sumCorr = 0L; var sumAlt = 0L
         var brakes = 0; var cruiseTicks = 0
+        var commitsFirst5s = 0; var msTotal = 0L
         repeat(300) { tick ->
             val st = RobotState(now, n.toFloat(), e.toFloat(), p0[2], vn.toFloat(), ve.toFloat(), vD.toFloat(), yaw.toFloat())
+            val tPlan0 = System.nanoTime()
             val outp = planner.planDetailed(st, goal[0], goal[1], goal[2], now)
+            msTotal += (System.nanoTime() - tPlan0) / 1_000_000
             sumCollide += planner.rejCollide; sumFree += planner.rejFree; sumBackup += planner.rejBackup
             sumSpeed += planner.rejSpeed; sumContact += planner.rejContact; sumFog += planner.rejFog
             sumCorr += planner.rejCorridor; sumAlt += planner.rejAltern
@@ -260,7 +263,11 @@ class Plan3dSpawnReplayProbeTest {
             // (Plan3dEval ingest-fix comment); the loop must do the same or the slice gate starves
             // exactly like a never-repainted map.
             grid.updateCell(VoxelKeys.keyOf(grid.cfg, n.toFloat(), e.toFloat(), p0[2]), grid.cfg.lFree, now)
-            if (outp.tag?.startsWith("cruise") != true) brakes++ else cruiseTicks++
+            if (outp.tag?.startsWith("cruise") != true) brakes++ else {
+                cruiseTicks++
+                // FIX 11 metric: committable ticks in the first 5 s (25 ticks at 5 Hz).
+                if (tick < 25) commitsFirst5s++
+            }
             val cmd = outp.cmd
             val (cn, ce) = Geo.bodyToNe(cmd.fwd, cmd.right, yaw.toFloat())
             vn += (cn - vn) * minOf(1.0, dt / 0.5); ve += (ce - ve) * minOf(1.0, dt / 0.5)
@@ -272,6 +279,7 @@ class Plan3dSpawnReplayProbeTest {
         }
         val dGoal = hypot(n - goal[0], e - goal[1])
         println("[loop thin=$thinOn] commits=${commits.size} brakeTicks=$brakes cruiseTicks=$cruiseTicks net=(${"%.2f,%.2f".format(n - p0[0], e - p0[1])}) dist_goal_now=${"%.2f".format(dGoal)} (start ${"%.2f".format(hypot(goal[0] - p0[0], goal[1] - p0[1]))})")
+        println("[loop thin=$thinOn] FIX11 committable-first-5s=$commitsFirst5s/25 ticks (${"%.0f".format(commitsFirst5s * 100.0 / 25)}%) planDetailed mean=${msTotal / 300.0} ms")
         println("[loop thin=$thinOn] rej sums collide=$sumCollide free=$sumFree backup=$sumBackup speed=$sumSpeed contact+blob+thin=$sumContact fog=$sumFog corridor=$sumCorr altern=$sumAlt")
         for (c in commits.take(30)) println("[loop]  $c")
     }

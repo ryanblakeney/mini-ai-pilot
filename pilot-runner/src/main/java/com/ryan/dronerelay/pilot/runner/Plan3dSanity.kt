@@ -111,6 +111,10 @@ fun simStall(nowMs: Long, lastPoseChangeMs: Long, stallMs: Long = 10_000L): Bool
 fun plan3dPlanConfig(planContactM: Float = 0.35f): PlanConfig = PlanConfig(
     lookTimeoutS = 4.0f, stuckTimeoutS = 16.0f, lookYawRateDps = 25.0f,
     crashContactM = planContactM,
+    // FIX 11b (t_bd5a3add smoke23 D1): twin-actuation floor — Blocks deadzones sub-0.35 m/s
+    // commands and the v=0.4 primitive ramp commits ~0.33 m/s, so every twin/eval/replay path
+    // must floor committed motion to 0.4 m/s (see PlanConfig.commitSpeedFloorMps).
+    commitSpeedFloorMps = 0.4f,
 )
 
 /**

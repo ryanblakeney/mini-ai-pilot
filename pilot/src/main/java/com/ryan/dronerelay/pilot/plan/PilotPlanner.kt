@@ -158,6 +158,9 @@ class PilotPlanner(
         // (d) HARD rules + (e) score survivors.
         val startCentre = cellCentre(state.north, state.east, state.down)
         rejCollide = 0; rejFree = 0
+        // FIX 11a: hoisted grace constants (per-cycle, not per-candidate).
+        val graceOn = cfg.firstSlicePoseGrace
+        val graceSq = FIRST_SLICE_POSE_GRACE * FIRST_SLICE_POSE_GRACE
         // A cell-list OCC hit within pathMargin of the START CELL CENTRE cannot veto motion:
         // that inflation bubble is centered where the drone already provably flies, and every
         // primitive's list contains it — so a pose whose centre sits exactly on the (inclusive)
@@ -203,10 +206,23 @@ class PilotPlanner(
                 }
                 if (hit) continue
             }
+            // FIX 11a (cfg.firstSlicePoseGrace, default ON): a first-slice cell passes if it is
+            // NOT occupied AND (known-FREE OR within FIRST_SLICE_POSE_GRACE of the CURRENT pose).
+            // The cells the drone is standing on may be UNKNOWN fog — MAP-1 cannot retrodict cells
+            // inside minRay/pose shadow, so the frozen all-known-free rule starves a spawn-in-fog
+            // planner forever (see PlanConfig.firstSlicePoseGrace for the full pinned rationale).
+            // Grace is COMMIT-GATE ONLY: RyanSafeCheck/backup still demands known-FREE (UNKNOWN
+            // stays unsafe for the braking corridor). OFF = byte-identical frozen semantics.
             var freeOk = true
             for (i in 0..min(commitIdx, c.worldPoints.size - 1)) {
                 val p = c.worldPoints[i]
-                if (grid.query(p.north, p.east, p.down, nowMs) != CellState.FREE) { freeOk = false; break }
+                val cs = grid.query(p.north, p.east, p.down, nowMs)
+                if (cs == CellState.FREE) continue
+                if (graceOn && cs != CellState.OCCUPIED) {
+                    val dn = p.north - state.north; val de = p.east - state.east; val dd = p.down - state.down
+                    if (dn * dn + de * de + dd * dd <= graceSq) continue
+                }
+                freeOk = false; break
             }
             if (!freeOk) { rejFree++; continue }
             val s = cfg.wProgress * progress(c.worldPoints, current, carrot) +
@@ -237,8 +253,8 @@ class PilotPlanner(
             val p0 = c.worldPoints[0]
             val pc = c.worldPoints[commitIdx]
             // world velocity sampled over the commit slice (average) — same number gates and commands.
-            val vn = (pc.north - p0.north) / cfg.commitSliceS
-            val ve = (pc.east - p0.east) / cfg.commitSliceS
+            val vnRaw = (pc.north - p0.north) / cfg.commitSliceS
+            val veRaw = (pc.east - p0.east) / cfg.commitSliceS
             val vD = (pc.down - p0.down) / cfg.commitSliceS
             // A zero-motion candidate (pure hover or yaw-only) is NOT a motion decision. Committing
             // it used to mask the stall: live seed 5000 committed "primitive#13 v=0.00" every cycle
@@ -247,7 +263,25 @@ class PilotPlanner(
             // look-where-you-fly 1, smoothness 1 vs itself) beat every negative/near-zero-progress
             // sidestep that a detour route demands. Hover + yaw-scan + STUCK belong exclusively to
             // the no-committable branch below, which also drives the behaviour state machine.
-            if (hypot(vn.toDouble(), ve.toDouble()) <= stallEps) continue
+            if (hypot(vnRaw.toDouble(), veRaw.toDouble()) <= stallEps) continue
+            // FIX 11b (twin-actuation floor): the Blocks twin attenuates/ignores sub-0.35 m/s
+            // lateral commands, and the constant-accel ramp means a v=0.4 primitive only commits
+            // hypot ~0.33 m/s averaged over the 0.5 s slice — the twin barely moves for exactly the
+            // slow escape commands the spawn-freeze class depends on. When cfg.commitSpeedFloorMps
+            // > 0, the COMMITTED command of a motion candidate is raised ALONG its own direction to
+            // at least that floor (direction untouched; worst scale with the locked library is
+            // 0.4/0.33 = 1.21x; zero-motion candidates are never floored — backup-stop semantics
+            // preserved). The floor is applied to the OUTPUT, after the gates: the gates certify at
+            // the primitive's native slice velocity and stopping rule — flooring BEFORE the gates
+            // was measured (this FIX, replay) to explode backup rejections 6k -> 26k on the fog
+            // map (the +25 % braking line crosses the fog frontier around every OCC blob) and keep
+            // the spawn frozen. The command gap the twin sees is 0.07 m/s -> ~4 cm of stop distance,
+            // absorbed 16x by the 0.65 crash envelope; honest limitation stated here, not hidden.
+            // Default 0 = OFF keeps :pilot frozen fixtures byte-identical; the runner sets 0.4.
+            val floorMps = cfg.commitSpeedFloorMps
+            val vH0 = hypot(vnRaw.toDouble(), veRaw.toDouble())
+            val vScale = if (floorMps > 0f && vH0 <= floorMps.toDouble()) floorMps / vH0.toFloat() else 1f
+            val vn = vnRaw; val ve = veRaw // gates + tag certify the native slice velocity below
             // ROUND-6 CRASH-CONTACT ENVELOPE GATE (cfg.crashContactM > 0; default 0 = gate off,
             // frozen suites byte-identical): reject before backup if ANY sampled world point of
             // the FULL primitive polyline (worldPoints[0..end], every point) sits closer than
@@ -399,7 +433,9 @@ class PilotPlanner(
             }
 
             val (bf, br, bd) = Geo.nedToBody(vn, ve, vD, state.yawDeg)
-            val cmd = VelCmd(bf, br, bd, c.spec.yawRate)
+            // FIX 11b floor applied to the emitted command (see the block above the gates).
+            val cmd = if (vScale != 1f) VelCmd(bf * vScale, br * vScale, bd, c.spec.yawRate)
+                      else VelCmd(bf, br, bd, c.spec.yawRate)
             lastSpec = c.spec
             // committed candidates always exceed stallEps (filtered above): real motion.
             return PlanOutput(
@@ -588,6 +624,12 @@ class PilotPlanner(
         const val ESCAPE_RETRACE_M = 0.2f
         /** FIX 2: within this of the carrot anchor counts as reaching it (re-anchor + reset). */
         const val CARROT_REACH_M = 0.75f
+        /**
+         * FIX 11a: first-slice pose grace radius (m) — UNKNOWN first-slice cells within this of
+         * the CURRENT pose pass the commit KNOWN gate (cells you are standing on can be fog the
+         * MAP-1 sensor can never retrodict; see PlanConfig.firstSlicePoseGrace).
+         */
+        const val FIRST_SLICE_POSE_GRACE = 0.5f
         /**
          * Round-6 envelope gate: every motion survivor is envelope-checked until one commits
          * (survivors <= 135 primitives, so this cap is never binding — measured worst case

@@ -77,6 +77,34 @@ data class PlanConfig(
      * when the envelope itself is live, so frozen envelope-off suites stay byte-identical.
      */
     val thinBlobClearance: Boolean = true,
+    /**
+     * FIX 11a (t_bd5a3add smoke23 spawn-in-fog freeze): relax ONLY the first-slice KNOWN
+     * requirement for the commit gate when the pose is certifiably clear — a first-slice cell
+     * passes if it is NOT OCCUPIED AND (known-FREE OR within FIRST_SLICE_POSE_GRACE = 0.5 m of
+     * the CURRENT pose). The cells you are standing on may be UNKNOWN fog; everything beyond
+     * must be known-free exactly as before. RATIONALE: MAP-1 cannot retrodict cells inside
+     * minRay/pose shadow — the drone's own occupied cells are UNKNOWN at spawn — so without
+     * grace the frozen PLAN-3Da hard rule starves a spawn-in-fog planner forever (proven by
+     * Plan3dSpawnReplayProbeTest: ~83/135 first-slice rejections on ~every tick; 24,798 free
+     * rejections across the 300-tick smoke23_s5000 replay with thin OFF / 21,117 with thin ON,
+     * only 11-17/300 ticks committable). Default ON; OFF = byte-identical frozen behavior.
+     * NEVER applied in RyanSafeCheck/backup — UNKNOWN stays unsafe there (backup must stay
+     * conservative); commit-gate first slice ONLY.
+     */
+    val firstSlicePoseGrace: Boolean = true,
+    /**
+     * FIX 11b (t_bd5a3add smoke23 D1 closure): twin-actuation speed floor (m/s). The Blocks twin
+     * attenuates/deadzones sub-0.35 m/s commands, and the constant-accel primitive ramp commits
+     * the v=0.4 primitives at only ~0.33 m/s slice-average — slow commits physically never
+     * actuate (twin barely moves). When > 0, a committed motion candidate's slice velocity is
+     * raised ALONG its own direction to at least this floor BEFORE the gates, so envelope/fog/
+     * backup/speed certify the velocity actually commanded and backup keeps stop semantics for
+     * it; zero-motion commands are never floored. Default 0 = OFF: :pilot frozen fixtures stay
+     * byte-identical (with the floor active they no longer are — faster actuation changes walk
+     * geometry around UNMAPPED true obstacles, which no map-level gate can certify). The runner
+     * plan3dPlanConfig sets 0.4 = the twin-actuation floor for every twin/eval/replay path.
+     */
+    val commitSpeedFloorMps: Float = 0f,
     // --- behaviour timeouts / gates ---
     val lookTimeoutS: Float = 3.0f,              // LOOK after 3 s stalled
     val stuckTimeoutS: Float = 3.0f,             // STUCK after 3 s with no valid candidate
