@@ -25,17 +25,14 @@ class RollingGrid(override val cfg: GridConfig = GridConfig()) : MemoryGrid {
     private var hasOrigin = false
     private var oN = 0; private var oE = 0; private var oD = 0
 
-    private fun slotOf(key: Long): Int = slotOfIn(keys, key)
-
-    /** Same open-addressing probe against an arbitrary table (prune runs it on the OLD arrays). */
-    private fun slotOfIn(ks: LongArray, key: Long): Int {
+    private fun slotOf(key: Long): Int {
         var h = key * -0x61c8864680b583ebL
         h = h xor (h ushr 32)
-        var i = (h.toInt()) and (ks.size - 1)
+        var i = (h.toInt()) and (cap - 1)
         while (true) {
-            val k = ks[i]
+            val k = keys[i]
             if (k == key || k == EMPTY) return i
-            i = (i + 1) and (ks.size - 1)
+            i = (i + 1) and (cap - 1)
         }
     }
 
@@ -57,36 +54,6 @@ class RollingGrid(override val cfg: GridConfig = GridConfig()) : MemoryGrid {
         else -> CellState.UNKNOWN
     }
 
-    // PLAN-3Db step2a: pole-safe vertical-neighbour keep — a cell whose effective log-odds are in
-    // the occupied direction (e > occAt) but below the decay cutoff is fading speckle UNLESS the
-    // cell directly above or below it in the same xy column also still carries occupied-direction
-    // evidence (eff > occAt there). A vertical pair is pole evidence: keep it occupied instead of
-    // letting the cutoff erase thin 5-12 cm poles to 1-3 surviving z-levels. The neighbour test
-    // reads the stored evidence directly (the neighbour may itself be a fading pair-partner, so a
-    // whole synchronized pole column decaying together stays alive while any adjacent pair holds).
-    private fun positiveEvidenceIn(ks: LongArray, ls: FloatArray, tsArr: LongArray, key: Long, nowMs: Long): Boolean {
-        if (!cfg.poleSafeVerticalKeep) return false
-        val s = slotOfIn(ks, key)
-        return ks[s] == key && eff(ls[s], tsArr[s], nowMs) > cfg.occAt
-    }
-
-    private fun verticalPoleEvidenceIn(ks: LongArray, ls: FloatArray, tsArr: LongArray, key: Long, nowMs: Long): Boolean {
-        if (!cfg.poleSafeVerticalKeep) return false
-        val n = VoxelKeys.idxN(key); val e = VoxelKeys.idxE(key); val d = VoxelKeys.idxD(key)
-        return positiveEvidenceIn(ks, ls, tsArr, VoxelKeys.packIdx(n, e, d - 1), nowMs) ||
-            positiveEvidenceIn(ks, ls, tsArr, VoxelKeys.packIdx(n, e, d + 1), nowMs)
-    }
-
-    /** stateOf(e) plus the step2a pole-safe keep: fading occupied-direction cells with an
-     *  occupied-direction vertical neighbour stay OCCUPIED instead of decaying to UNKNOWN. */
-    private fun stateForKey(key: Long, e: Float, nowMs: Long): CellState {
-        val s = stateOf(e)
-        if (s == CellState.UNKNOWN && e > cfg.occAt && verticalPoleEvidenceIn(keys, lo, ts, key, nowMs)) {
-            return CellState.OCCUPIED
-        }
-        return s
-    }
-
     override fun updateCell(key: Long, delta: Float, nowMs: Long) {
         if (size * 10 >= cap * 7) grow()
         val s = slotOf(key)
@@ -99,7 +66,7 @@ class RollingGrid(override val cfg: GridConfig = GridConfig()) : MemoryGrid {
     override fun queryCell(key: Long, nowMs: Long): CellState {
         val s = slotOf(key)
         if (keys[s] != key) return CellState.UNKNOWN
-        return stateForKey(key, eff(lo[s], ts[s], nowMs), nowMs)
+        return stateOf(eff(lo[s], ts[s], nowMs))
     }
 
     override fun query(north: Float, east: Float, down: Float, nowMs: Long): CellState {
@@ -116,17 +83,7 @@ class RollingGrid(override val cfg: GridConfig = GridConfig()) : MemoryGrid {
         keys = LongArray(cap) { EMPTY }; lo = FloatArray(cap); ts = LongArray(cap); size = 0
         for (i in old.indices) {
             val k = old[i]; if (k == EMPTY) continue
-            val e = eff(ol[i], ot[i], pose.tMs)
-            if (abs(e) < cfg.decayCutoff) {
-                // PLAN-3Db step2a: pole-safe vertical-neighbour keep — do not drop a fading
-                // occupied-direction cell whose direct vertical neighbour still carries
-                // occupied-direction evidence in the OLD store (probe old arrays, not the new one).
-                if (e > cfg.occAt && verticalPoleEvidenceIn(old, ol, ot, k, pose.tMs)) {
-                    val s = slotOf(k); keys[s] = k; lo[s] = ol[i]; ts[s] = ot[i]; size++
-                    continue
-                }
-                removed++; continue
-            }
+            if (abs(eff(ol[i], ot[i], pose.tMs)) < cfg.decayCutoff) { removed++; continue }
             val s = slotOf(k); keys[s] = k; lo[s] = ol[i]; ts[s] = ot[i]; size++
         }
         return removed
@@ -134,7 +91,7 @@ class RollingGrid(override val cfg: GridConfig = GridConfig()) : MemoryGrid {
 
     override fun occupiedCount(nowMs: Long): Int {
         var c = 0
-        for (i in keys.indices) if (keys[i] != EMPTY && stateForKey(keys[i], eff(lo[i], ts[i], nowMs), nowMs) == CellState.OCCUPIED) c++
+        for (i in keys.indices) if (keys[i] != EMPTY && stateOf(eff(lo[i], ts[i], nowMs)) == CellState.OCCUPIED) c++
         return c
     }
 
@@ -193,14 +150,14 @@ class RollingGrid(override val cfg: GridConfig = GridConfig()) : MemoryGrid {
             val k = keys[i]
             if (k == EMPTY) continue
             val e = eff(lo[i], ts[i], nowMs)
-            if (stateForKey(k, e, nowMs) == CellState.OCCUPIED) out.add(k to e)
+            if (stateOf(e) == CellState.OCCUPIED) out.add(k to e)
         }
         return out
     }
 
     override fun toPly(path: String, nowMs: Long) {
         val pts = ArrayList<FloatArray>()
-        for (i in keys.indices) if (keys[i] != EMPTY && stateForKey(keys[i], eff(lo[i], ts[i], nowMs), nowMs) == CellState.OCCUPIED) pts.add(VoxelKeys.centerOf(cfg, keys[i]))
+        for (i in keys.indices) if (keys[i] != EMPTY && stateOf(eff(lo[i], ts[i], nowMs)) == CellState.OCCUPIED) pts.add(VoxelKeys.centerOf(cfg, keys[i]))
         File(path).bufferedWriter().use { w ->
             w.write("ply\nformat ascii 1.0\nelement vertex ${pts.size}\nproperty float x\nproperty float y\nproperty float z\nend_header\n")
             for (p in pts) w.write("${p[1]} ${p[0]} ${-p[2]}\n")   // x=east, y=north, z=up (MeshLab Z-up)

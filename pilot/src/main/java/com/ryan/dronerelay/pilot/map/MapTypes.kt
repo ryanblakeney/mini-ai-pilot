@@ -67,13 +67,7 @@ data class GridConfig(
     val minRayM: Float = 0.4f,                 // near-plane junk: trust nothing below this
     val minConf: Float = 0.3f,                 // conf gate: a pixel below this inserts nothing at all
     val raysX: Int = 64,
-    val raysY: Int = 36,
-    // PLAN-3Db step2a: pole-safe vertical-neighbour keep. When ON, an occupied-direction cell that
-    // the decay/evidence cutoff would erase to UNKNOWN is KEPT occupied if the cell directly above
-    // or below it in the same xy column still carries occupied-direction evidence: a vertical pair
-    // is pole evidence, not speckle. OFF restores the exact pre-step2a cutoff behavior (flag-off
-    // parity test: Plan3bPoleSafeFilterTest).
-    val poleSafeVerticalKeep: Boolean = true
+    val raysY: Int = 36
 )
 
 /**
