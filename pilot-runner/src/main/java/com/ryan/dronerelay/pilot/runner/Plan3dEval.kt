@@ -501,7 +501,7 @@ private fun runSeed(
     // veto every move at worldPoints[0].
     require(planContactM > 0f) { "plan envelope disabled: crashContactM must be > 0 to keep the collision+backup gates ON (got $planContactM)" }
     val planCfg = plan3dPlanConfig(planContactM)
-    val planner = PilotPlanner(grid, planCfg, RyanAstar(), RyanSafeCheck()) { System.currentTimeMillis() }
+    val planner = plan3dPilotPlanner(grid, planCfg) { System.currentTimeMillis() }
     // ---- DIAG gatestamp (t_bd5a3add): pin whether the crash-contact gates are REALLY ON in the
     // live path. cfg_crashContactM is read back from planCfg — the ACTUAL PlanConfig instance
     // handed to PilotPlanner on the line above (PilotPlanner caches its cfg privately at
@@ -529,8 +529,10 @@ private fun runSeed(
         System.out.flush()
     }
     val gateOn = planCfg.crashContactM > 0f    // exactly PilotPlanner.kt:184's live gate condition
-    // ---- diag instrumentation: own A* instance (scratch state independent of the planner's) ----
-    val diagAstar = RyanAstar()
+    // ---- diag instrumentation: own A* instance (scratch state independent of the planner's).
+    // FIX 13: constructed with planCfg exactly like the planner's route planner (one wiring
+    // factory for both), so the astar=NN diag columns reflect the REAL inflated search. ----
+    val diagAstar = RyanAstar(planCfg)
     var planTicks = 0
     var lastAstarMs = -10_000L
     val safety = SafetyLayer(SafetyConfig())

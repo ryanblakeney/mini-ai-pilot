@@ -1,8 +1,12 @@
 package com.ryan.dronerelay.pilot.runner
 
+import com.ryan.dronerelay.pilot.map.GridView
 import com.ryan.dronerelay.pilot.map.RollingGrid
 import com.ryan.dronerelay.pilot.map.VoxelKeys
+import com.ryan.dronerelay.pilot.plan.PilotPlanner
 import com.ryan.dronerelay.pilot.plan.PlanConfig
+import com.ryan.dronerelay.pilot.plan.RyanAstar
+import com.ryan.dronerelay.pilot.plan.RyanSafeCheck
 import kotlin.math.sqrt
 
 /**
@@ -116,6 +120,33 @@ fun plan3dPlanConfig(planContactM: Float = 0.35f): PlanConfig = PlanConfig(
     // must floor committed motion to 0.4 m/s (see PlanConfig.commitSpeedFloorMps).
     commitSpeedFloorMps = 0.4f,
 )
+
+/**
+ * FIX 13 (t_bd5a3add smoke25 seed5001): the SINGLE pilot-planner wiring factory — the one
+ * construction site that pins route-planner and commit gate to the SAME PlanConfig.
+ *
+ * THE BUG (spawn-paralysis root cause, proven offline on the smoke25_s5001 replay): the runner
+ * built `RyanAstar()` with the DEFAULT PlanConfig (crashContactM = 0) while PilotPlanner certified
+ * commits with planCfg.crashContactM = 0.65 + BlobEnvelope + the FIX 7b thin-blob 1.10 m smear
+ * clearance. FIX 1's routeMargin = max(pathMargin, crashContactM) and FIX 7b's thin inflation
+ * are read from the A*'s OWN cfg — with the default they degenerated to 0.5 m centre-based
+ * inflation with NO thin ring, so A* happily threaded coarse cells measured 0.64 m (centre) /
+ * 0.50 m (cell VOLUME) from a mapped thin pole and 0.73 m from thin blobs (frozen-smoke evidence:
+ * every emitted first-leg waypoint sat inside the lane the gate vetoes). FIX 7b's own doc names
+ * this pathology — "the search must never thread lanes the commit gate will forever veto (the
+ * smoke19/21 crawl-paralysis class)" — the shared thin rule existed on both sides but was never
+ * CONNECTED at the call site: routes threaded, every forward primitive the gate ever accepted
+ * was rejected (live: contact column ~42/tick, offline subtypes: forward survivors die CRASH at
+ * the route corridor cells), only lateral micro-crawls committed, net 0.77 m in 70 s, STUCK.
+ *
+ * The fix is the wiring: RyanAstar MUST receive the plan config it is committed to satisfy.
+ * Route inflation then matches (actually slightly exceeds, cell/2 pad) the gate radius, A* bends
+ * around the smear shadow, and the same offline replay commits along the route to net_north
+ * 5.48 m (goal_d 8.07 -> 3.68). :pilot code is UNTOUCHED (gate battery hot path unchanged;
+ * plan_ms impact limited to A*: margin 0.5 -> 0.65 centre queries + the memoized thin ring).
+ */
+fun plan3dPilotPlanner(grid: GridView, cfg: PlanConfig, clock: () -> Long): PilotPlanner =
+    PilotPlanner(grid, cfg, RyanAstar(cfg), RyanSafeCheck(), clock)
 
 /**
  * FIX I BUG 2: ground-plane veto removal, runner-only (no :pilot edit). Depth returns from the
