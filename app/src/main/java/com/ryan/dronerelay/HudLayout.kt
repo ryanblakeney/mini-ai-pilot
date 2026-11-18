@@ -37,6 +37,7 @@ class HudActions(
     val devSim: () -> Unit = {},   // S9b: props-off FC-simulator bench dialog (button in Settings + long-press Aircraft)
     val tacHud: () -> Unit = {},   // tactical HUD on/off (Settings > Display)
     val recFrames: () -> Unit = {},   // REC-1: record camera frames + synced pose (Settings > Display)
+    val camRec: () -> Unit = {},      // VID-1a: "Drone camera: record video on the drone" toggle (Settings, prefs "camrec", default ON)
     val autopilot: () -> Unit = {},
     val framesMobile: () -> Unit = {},
     val battery: () -> Unit = {},
@@ -302,6 +303,7 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
     val panelBoxesBtn: Button
     val panelTacBtn: Button
     val panelRecFramesBtn: Button
+    val panelCamRecBtn: Button   // VID-1a: drone camera video toggle (Settings)
     val panelDistTv: TextView
     val panelFenceTv: TextView
     val panelCloseBtn: Button
@@ -499,9 +501,11 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
         panelBoxesBtn = flat("Boxes") { actions.boxes() }
         panelTacBtn = flat("HUD: ON") { actions.tacHud() }
         panelRecFramesBtn = flat("Rec frames: off") { actions.recFrames() }
+        panelCamRecBtn = flat("Drone camera: record video on the drone: ON") { actions.camRec() }
         col.addView(panelRow(panelTacBtn, panelBoxesBtn))
         col.addView(panelRow(panelAvoidBtn))
         col.addView(panelRow(panelRecFramesBtn))
+        col.addView(panelRow(panelCamRecBtn))
         panelFramesMobileBtn = flat("Upload frames on mobile data: off") { actions.framesMobile() }
         col.addView(panelRow(panelFramesMobileBtn))
         panelBatteryBtn = flat("Battery: unrestricted (needed for background flight/uploads)") { actions.battery() }

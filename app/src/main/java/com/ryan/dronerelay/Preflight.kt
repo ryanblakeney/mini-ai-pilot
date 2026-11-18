@@ -26,6 +26,8 @@ object Preflight {
         val gimbalPitch: Double,           // NaN unknown
         val diags: List<Diag>,
         val diagsSeen: Boolean,            // the diagnostics callback has fired at least once
+        /** VID-1a: last drone-camera recording problem this session (SD missing/full, unsupported API, failed call) — null = none. */
+        val camProblem: String? = null,
     )
 
     const val MIN_SATS = RealFlightGate.MIN_SATS_ARM
@@ -37,6 +39,7 @@ object Preflight {
         val out = ArrayList<Item>()
         if (!i.linkUp) {
             out += Item("link", "Aircraft link", Level.BAD, "Not connected", "Turn on the remote and the aircraft; plug the phone into the remote")
+            i.camProblem?.let { out += camItem(it) }
             return out
         }
         out += Item("link", "Aircraft link", Level.OK, "Connected")
@@ -72,9 +75,14 @@ object Preflight {
         // it names the compass, IMU, motor, ESC, propeller, sensor error or calibration.
         if (i.diags.isEmpty()) out += Item("dji", "DJI warnings", if (i.diagsSeen) Level.OK else Level.UNKNOWN, if (i.diagsSeen) "None" else "Waiting for the aircraft's health report")
         else i.diags.forEach { d -> out += Item("dji:${d.code}", "DJI: ${d.type.lowercase().replace('_', ' ')}", if (serious(d)) Level.BAD else Level.WARN, d.reason.ifBlank { "code ${d.code}" }, d.solution) }
+        // VID-1a: an amber reminder when the drone's own video recording failed (WARN on purpose: it must never block the autopilot).
+        i.camProblem?.let { out += camItem(it) }
         out += Item("djifly", "Needs DJI Fly", Level.OK, "Only for firmware updates, fly-zone unlocks and IMU calibration")
         return out
     }
+
+    private fun camItem(problem: String) = Item("camrec", "Drone camera video", Level.WARN, problem,
+        "Check the SD card in the drone (present, not full); the next recording retries automatically")
 
     private val SERIOUS = Regex("compass|imu|motor|esc|propeller|calibrat|sensor error|magnetic|interference|overheat", RegexOption.IGNORE_CASE)
     fun serious(d: Diag): Boolean = SERIOUS.containsMatchIn(d.reason) || SERIOUS.containsMatchIn(d.solution)

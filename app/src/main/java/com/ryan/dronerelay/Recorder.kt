@@ -27,6 +27,10 @@ class Recorder(private val ctx: Context, private val onLog: (String) -> Unit,
     @Volatile var framesWanted = false
     /** 0.15.0-scale SCALE mode (prefs "recscale", only meaningful with framesWanted): 10 Hz gate + JPEG q90 + EVERY telemetry sample logged. */
     @Volatile var scaleMode = false
+    /** VID-1a: drone camera sync hooks (MainActivity wires [CameraRecorder]). Both fire while the flight log is STILL OPEN,
+     *  so cam-rec-start / cam-rec-stop events land inside this recording's file. Wrapped: a hook can never break recording. */
+    @Volatile var onRecordStarted: (() -> Unit)? = null
+    @Volatile var onRecordStopped: (() -> Unit)? = null
     val frames = FrameRecorder(onLog = onLog, tele = { latestTele }, encoder = Jpeg80Encoder, scaleEncoder = Jpeg90Encoder, uploader = { f, base -> httpUploadFrame(f, base) })
 
     // ---- 0.13.19-field: uploads go through ONE persistent queue owned by [Uploads] (outlives the Activity and this recording).
@@ -52,6 +56,7 @@ class Recorder(private val ctx: Context, private val onLog: (String) -> Unit,
             event("frames", if (scaleMode) "on scale" else "on")
         }
         Uploads.active = UploadQueue.Active(f.name, base)    // the queue never touches files that are still being written
+        runCatching { onRecordStarted?.invoke() }           // VID-1a: camera sync starts HERE (inside the lock: reentrant; the DJI calls are async and non-blocking)
     }
 
     /** 0.15.6 LIVE upload: the log being written right now, flushed so a snapshot carries everything so far (null when idle). */
@@ -69,6 +74,7 @@ class Recorder(private val ctx: Context, private val onLog: (String) -> Unit,
                 event("frames-summary", "$summary $rate")
                 onLog("measured rates: $rate")
             }
+            runCatching { onRecordStopped?.invoke() }       // VID-1a: BEFORE the close, so a synchronous camera-stop result still lands in THIS file
             recording = false
             try { w?.flush(); w?.close() } catch (_: Exception) {}
             val f = file ?: return
@@ -113,7 +119,19 @@ class Recorder(private val ctx: Context, private val onLog: (String) -> Unit,
     }
     /** INT-1 live-map lines (k:'g' grid snapshot, 'st' stage ms, 'ps' parallax scale, 'sp' shadow-planner decision): already-built JSON, written only while recording. */
     fun live(jsonLine: String) { if (recording) line(jsonLine) }
-    fun event(kind: String, info: String) { line("""{"k":"e","t":${System.currentTimeMillis()},"e":"$kind","i":"${info.replace("\"", "'")}"}""") }
+    fun event(kind: String, info: String) { line(eventJson(kind, info)) }
+    private fun eventJson(kind: String, info: String) = """{"k":"e","t":${System.currentTimeMillis()},"e":"$kind","i":"${info.replace("\"", "'")}"}"""
+    /** VID-1a cam-rec-stop / cam-rec-file: sync lines that legitimately arrive seconds AFTER stop() closed the file.
+     *  Written into the recording if it is still open, otherwise APPENDED to the last closed flight log (same k:'e' shape,
+     *  phone time inside — the lab pairs lines by t, never by file order). */
+    fun lateEvent(kind: String, info: String) {
+        synchronized(this) {
+            if (recording) { line(eventJson(kind, info)); flushLine(); return }
+            val f = file ?: return
+            if (!f.exists()) return
+            runCatching { java.io.FileWriter(f, true).buffered().use { it.write(eventJson(kind, info)); it.write("\n") } }
+        }
+    }
     /** Dev bench FC-simulator lifecycle: start / start-fail / stop with SDK latency, for the plant model. */
     fun simEvent(kind: String, latencyMs: Long, detail: String) { line("""{"k":"sim","t":${System.currentTimeMillis()},"kind":"$kind","latencyMs":$latencyMs,"detail":"${detail.replace("\"", "'")}"}""") }
 

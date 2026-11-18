@@ -80,6 +80,13 @@ class MainActivity : AppCompatActivity() {
     private val preReFinder = PreEngageReFinder()   // appearance re-lock of the tap selection BEFORE Engage (FollowBehavior's only runs in Pilot.tick while engaged)
     private lateinit var recorder: Recorder
     private lateinit var autoRecState: AutoRecordState
+    /** VID-1a: sync the drone's OWN camera recording with every app recording (pure state machine; DjiCamera.kt = the DJI glue). */
+    private var camRecCtrl: CameraRecorder? = null
+    /** VID-1a: honest camera-recording problem text for the CHECKS screen (set by CameraRecorder.onProblem). */
+    @Volatile private var camProblem: String? = null
+    private val camRecHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    /** 1 Hz driver for the k:'cr' cadence lines: runs only while an app recording is open (CameraRecorder decides what to write). */
+    private val camRecTick = object : Runnable { override fun run() { camRecCtrl?.tick(); if (recorder.recording) camRecHandler.postDelayed(this, 500) } }
     /** 0.15.0-scale: the capture-checklist brain (pure); fed from the telemetry callback while SCALE is armed. */
     private val segCheck = SegmentCheck(autoAdvance = true)   // 0.15.4: passes advance by themselves
 
@@ -123,6 +130,19 @@ class MainActivity : AppCompatActivity() {
         Uploads.kick(applicationContext)                      // resume whatever the server has not confirmed (survives app/process restarts)
         batteryPromptOnce()
         autoRecState = AutoRecordState(isRecording = { recorder.recording }, start = { recorder.start() }, stop = { recorder.stop() }, onLog = { s -> runOnUiThread { log(s) } })
+        // VID-1a: drone camera video synced to EVERY app recording (auto on take-off, autopilot, Record button, swipe-away stop —
+        // they all funnel through Recorder, so the two hooks below cover every call site). Camera-component APIs only (DjiCamera.kt):
+        // never flight control, never the gimbal. Default ON (prefs "camrec"). Simulator: skipped quietly, one log line per recording.
+        camRecCtrl = CameraRecorder(DjiCameraOps(link = { if (link === dji) dji else null }),
+            log = { s -> Diag.d("cam", s); runOnUiThread { log(s) } },
+            event = { k, i -> recorder.event(k, i) },
+            lateEvent = { k, i -> recorder.lateEvent(k, i) },
+            line = { l -> recorder.live(l) },
+            onProblem = { s -> camProblem = s },   // updateChecks runs on the 1 s status loop -> CHECKS picks it up within a second
+            schedule = { delayMs, action -> camRecHandler.postDelayed(action, delayMs) })
+        camRecCtrl!!.enabled = prefs.getBoolean("camrec", true)
+        recorder.onRecordStarted = { camRecCtrl!!.start(); camRecHandler.removeCallbacks(camRecTick); camRecHandler.postDelayed(camRecTick, 500) }
+        recorder.onRecordStopped = { camRecHandler.removeCallbacks(camRecTick); camRecCtrl!!.stop() }
         pilot.recorder = recorder
         pilot.followFt = prefs.getFloat("followFt", 15f)
         pilot.realObstacleGuard = prefs.getBoolean("apObstacleGuard", ObstacleGuard.DEFAULT_REAL)   // 0.13.23-field: real-flight relative guard, default OFF
@@ -218,6 +238,9 @@ class MainActivity : AppCompatActivity() {
             devSim = { devSimDialog() },
             tacHud = { toggleTacHud() },
             recFrames = { toggleRecFrames() },
+            camRec = { prefs.edit().putBoolean("camrec", !prefs.getBoolean("camrec", true)).apply()
+                camRecCtrl?.enabled = prefs.getBoolean("camrec", true)
+                log("drone camera recording: " + if (prefs.getBoolean("camrec", true)) "ON" else "off"); refreshButtons() },
             autopilot = { autopilotTap() },
             battery = { openBatterySettings() },
             worldView = { LiveMap.worldView = !LiveMap.worldView; prefs.edit().putBoolean("worldView", LiveMap.worldView).apply(); worldViewV?.show(LiveMap.worldView); refreshButtons() },
@@ -685,6 +708,7 @@ class MainActivity : AppCompatActivity() {
         avoidBtn.text = "Avoid: " + if (pilot.avoid) "ON" else "off"
         recBtn.text = "Record: " + (if (recorder.recording) "ON" else "off") + (if (recorder.framesWanted) " (+f)" else "")   // (+f) = REC-1 frames armed
         recFramesBtn?.text = "Rec frames: " + when { !recorder.framesWanted -> "off"; recorder.scaleMode -> "SCALE"; else -> "REC-1" }   // 0.15.0-scale: 3-state label
+        hud?.panelCamRecBtn?.text = "Drone camera: record video on the drone: " + if (prefs.getBoolean("camrec", true)) "ON" else "off"   // VID-1a
         val gLinked = GimbalPresets.enabled(dji != null && link === dji)   // 0.15.0-scale: gimbal buttons show the honest link state
         hud?.panelGimbal0Btn?.text = GimbalPresets.label(0, gLinked)
         hud?.panelGimbalM20Btn?.text = GimbalPresets.label(GimbalPresets.FLIGHT_DEG, gLinked)
@@ -781,12 +805,14 @@ class MainActivity : AppCompatActivity() {
 
     // ---------------- 0.15.2 PRE-FLIGHT checks ----------------
     private var checksRefresh: (() -> Unit)? = null
+    /** Items + the VID-1a camera problem (WARN level: an amber note in CHECKS, never an autopilot blocker). */
+    private fun pfItems(d: DjiLink) = Preflight.items(d.preflightInputs().copy(camProblem = camProblem))
     private fun updateChecks() {
         val h = hud ?: return
         val d = dji
         if (d == null || link !== d) { h.checksBtn.visibility = View.GONE; return }
         h.checksBtn.visibility = View.VISIBLE
-        val items = Preflight.items(d.preflightInputs())
+        val items = pfItems(d)
         h.setChecks(Preflight.buttonText(items), Preflight.worst(items))
         checksRefresh?.invoke()
     }
@@ -804,7 +830,7 @@ class MainActivity : AppCompatActivity() {
         fun color(l: Preflight.Level) = when (l) { Preflight.Level.OK -> android.graphics.Color.rgb(60, 200, 90); Preflight.Level.WARN -> android.graphics.Color.rgb(255, 170, 0)
             Preflight.Level.BAD -> android.graphics.Color.rgb(255, 70, 70); Preflight.Level.UNKNOWN -> android.graphics.Color.rgb(160, 160, 160) }
         fun paint() {
-            val items = Preflight.items(d.preflightInputs())
+            val items = pfItems(d)
             list.removeAllViews()
             items.forEach { it ->
                 list.addView(TextView(this).apply {
@@ -877,7 +903,7 @@ class MainActivity : AppCompatActivity() {
     private fun autopilotStart(d: DjiLink, c: Autopilot.Choice, chosen: RoutePlan?) {
         val plan = chosen?.let { Autopilot.realPlan(it) }
         val why = Autopilot.startBlockers(c, d.realGate, d.realInputs(), plan, pcLink?.engaged == true) +
-            Preflight.autopilotBlockers(Preflight.items(d.preflightInputs()))   // 0.15.2: red pre-flight items (compass error, DJI warnings) block too
+            Preflight.autopilotBlockers(pfItems(d))   // 0.15.2: red pre-flight items (compass error, DJI warnings) block too
         if (why.isNotEmpty()) return blockedDialog(if (c == Autopilot.Choice.ROUTE) "Can't fly this route" else "Can't hover here", why.distinct())
         if (!d.realGate.armed) {
             val r = d.realGate.arm(d.realInputs())
@@ -1141,5 +1167,5 @@ class MainActivity : AppCompatActivity() {
             .setMessage("Drone Relay keeps flying, recording and uploading while you use other apps. Android/Samsung may freeze it unless battery use is 'Unrestricted'.\n\nAllow it now? (You can change it later in Settings > Battery.)")
             .setPositiveButton("Allow") { _, _ -> openBatterySettings() }.setNegativeButton("Not now", null).show()
     }
-    override fun onDestroy() { takeoffWaitToken++; pilot.stop("app closing"); pcLink?.stop(); recorder.stop(); engine.stop(); mapPage?.cancelTileSave(); tone?.release(); if (android.os.Build.VERSION.SDK_INT >= 29) runCatching { thermalListener?.let { (getSystemService(POWER_SERVICE) as android.os.PowerManager).removeThermalStatusListener(it) } }; thermalListener = null; super.onDestroy(); link?.disconnect(); server.stop() }
+    override fun onDestroy() { takeoffWaitToken++; pilot.stop("app closing"); pcLink?.stop(); camRecHandler.removeCallbacksAndMessages(null); recorder.stop(); engine.stop(); mapPage?.cancelTileSave(); tone?.release(); if (android.os.Build.VERSION.SDK_INT >= 29) runCatching { thermalListener?.let { (getSystemService(POWER_SERVICE) as android.os.PowerManager).removeThermalStatusListener(it) } }; thermalListener = null; super.onDestroy(); link?.disconnect(); server.stop() }
 }
