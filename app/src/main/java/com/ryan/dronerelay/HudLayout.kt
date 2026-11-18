@@ -44,6 +44,7 @@ class HudActions(
     val liveMap: () -> Unit = {},      // INT-1: live 3-D map pipeline on/off (default on)      // 0.13.20-field: open the battery-optimisation page // 0.13.19-field: "Upload frames on mobile data" toggle (Settings > Display)   // 0.13.18-field: ONE big AUTOPILOT button (real aircraft, airborne) -> chooser -> arm + engage + mode
     val gimbalPreset: (Int) -> Unit = {},   // 0.15.0-scale: gimbal-only preset buttons (0 / FLIGHT_DEG -15 deg). HARD RULE: this hook may never reach a flight-control call.
     val newSegment: () -> Unit = {},        // 0.15.0-scale: capture checklist "New segment"
+    val checks: () -> Unit = {},            // 0.15.2: PRE-FLIGHT checks screen (display + ground-only compass calibration)
 )
 
 /** Line icons drawn in code (no drawable resources in this project). All drawn in a 24-unit box. */
@@ -254,6 +255,8 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
     val realBannerTv: TextView
     /** 0.13.18-field: big AUTOPILOT button (lower right, above the dock; controller-safe zone). GONE unless the real aircraft is linked + airborne. */
     val autopilotBtn: Button
+    /** 0.15.2: PRE-FLIGHT checks button (lower left, mirror of AUTOPILOT; controller-safe zone). Green ALL CLEAR / amber / red. */
+    val checksBtn: Button
     val panelFramesMobileBtn: Button
     val panelBatteryBtn: Button
     val panelWorldBtn: Button
@@ -401,6 +404,13 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
             setOnClickListener { actions.autopilot() }
         }
 
+        checksBtn = Button(ctx).apply {
+            text = "CHECKS \u2026"; textSize = 15f; typeface = Typeface.DEFAULT_BOLD; isAllCaps = false; setTextColor(Color.WHITE)
+            background = GradientDrawable().apply { cornerRadius = dcpf(14); setColor(Color.rgb(90, 90, 90)); setStroke(dp(2), Color.WHITE) }
+            setOnClickListener { actions.checks() }
+            contentDescription = "Pre-flight checks"
+        }
+
         // ---------- bottom dock: every control lives here ----------
         mapBtn = tileBtn(HudIcon.MAP, "Map") { actions.map() }
         gearBtn = tileBtn(HudIcon.SETTINGS, "Settings") { togglePanel() }
@@ -436,6 +446,7 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
         }
         run { val lp = LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL); lp.bottomMargin = dp(10); addView(dock, lp) }
         run { val lp = LayoutParams(dp(176), dp(64), Gravity.BOTTOM or Gravity.END); lp.bottomMargin = dp(10 + tile + 18); lp.rightMargin = dp(16); addView(autopilotBtn, lp) }
+        run { val lp = LayoutParams(dp(176), dp(52), Gravity.BOTTOM or Gravity.START); lp.bottomMargin = dp(10 + tile + 18); lp.leftMargin = dp(16); addView(checksBtn, lp) }
 
         // ---------- follow pop-out: chips just above the dock ----------
         followPopup = LinearLayout(ctx).apply {
@@ -493,7 +504,7 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
         // ---------- 0.15.0-scale: scale capture (gimbal presets + big checklist). Gimbal ONLY — no flight control lives here. ----------
         col.addView(header("Scale capture"))
         panelGimbal0Btn = flat("Gimbal 0\u00b0") { actions.gimbalPreset(0) }
-        panelGimbalM20Btn = flat("Gimbal -20\u00b0") { actions.gimbalPreset(-20) }
+        panelGimbalM20Btn = flat("Gimbal ${GimbalPresets.FLIGHT_DEG}\u00b0") { actions.gimbalPreset(GimbalPresets.FLIGHT_DEG) }   // 0.15.2: the flight angle (field name kept)
         col.addView(panelRow(panelGimbal0Btn, panelGimbalM20Btn))
         segmentNameEt = EditText(ctx).apply { hint = "segment name"; textSize = 14f; setTextColor(Color.WHITE); setHintTextColor(Color.GRAY) }
         segmentNewBtn = flat("New segment") { actions.newSegment() }
@@ -594,6 +605,13 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
     }
 
     /** 0.15.0-scale: the big GOOD light of the capture checklist (lit = the segment met its straight-run criterion). */
+    /** 0.15.2: paint the CHECKS button from the worst pre-flight level. */
+    fun setChecks(text: String, level: Preflight.Level) {
+        checksBtn.text = text
+        (checksBtn.background as? GradientDrawable)?.setColor(when (level) {
+            Preflight.Level.OK -> Color.rgb(20, 140, 60); Preflight.Level.WARN -> Color.rgb(205, 130, 0)
+            Preflight.Level.BAD -> Color.rgb(200, 0, 0); Preflight.Level.UNKNOWN -> Color.rgb(90, 90, 90) })
+    }
     fun setSegmentGood(lit: Boolean) {
         segGoodTv.text = if (lit) "SEGMENT GOOD \u2713" else "SEGMENT GOOD"
         segGoodTv.setTextColor(if (lit) Color.rgb(60, 230, 120) else Color.argb(70, 255, 255, 255))

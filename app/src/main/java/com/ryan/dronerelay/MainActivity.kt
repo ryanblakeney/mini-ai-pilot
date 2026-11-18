@@ -213,7 +213,8 @@ class MainActivity : AppCompatActivity() {
             framesMobile = { val v = !Uploads.framesOnMobile(this); prefs.edit().putBoolean("framesMobile", v).apply()
                 log("frame uploads on mobile data: " + if (v) "ON" else "off (Wi-Fi only)"); Uploads.kick(applicationContext); refreshButtons() },
             gimbalPreset = { deg -> gimbalPreset(deg) },
-            newSegment = { newSegment() }
+            newSegment = { newSegment() },
+            checks = { checksDialog() }
         ))
         h.setVideo(video)
         worldViewV = WorldView(this) { LiveMap.mapper.worldSnapshot(System.currentTimeMillis()) }.also { wv ->
@@ -659,7 +660,7 @@ class MainActivity : AppCompatActivity() {
         recFramesBtn?.text = "Rec frames: " + when { !recorder.framesWanted -> "off"; recorder.scaleMode -> "SCALE"; else -> "REC-1" }   // 0.15.0-scale: 3-state label
         val gLinked = GimbalPresets.enabled(dji != null && link === dji)   // 0.15.0-scale: gimbal buttons show the honest link state
         hud?.panelGimbal0Btn?.text = GimbalPresets.label(0, gLinked)
-        hud?.panelGimbalM20Btn?.text = GimbalPresets.label(-20, gLinked)
+        hud?.panelGimbalM20Btn?.text = GimbalPresets.label(GimbalPresets.FLIGHT_DEG, gLinked)
         hud?.panelFramesMobileBtn?.text = "Upload frames on mobile data: " + if (Uploads.framesOnMobile(this)) "ON" else "off"
         hud?.panelWorldBtn?.text = "World view: " + if (LiveMap.worldView) "ON" else "off"
         hud?.panelLiveBtn?.text = "Live 3-D map: " + if (LiveMap.enabled) "ON" else "off"
@@ -732,6 +733,60 @@ class MainActivity : AppCompatActivity() {
         set(v) { prefs.edit().putString("apProfile", v.name).apply() }
 
     /** 0.13.18-field: the ONE big AUTOPILOT button -> chooser: profile toggles (one tap) + [Hover here] [Fly a saved route] [Cancel]. */
+    // ---------------- 0.15.2 PRE-FLIGHT checks ----------------
+    private var checksRefresh: (() -> Unit)? = null
+    private fun updateChecks() {
+        val h = hud ?: return
+        val d = dji
+        if (d == null || link !== d) { h.checksBtn.visibility = View.GONE; return }
+        h.checksBtn.visibility = View.VISIBLE
+        val items = Preflight.items(d.preflightInputs())
+        h.setChecks(Preflight.buttonText(items), Preflight.worst(items))
+        checksRefresh?.invoke()
+    }
+
+    /** One screen with every pre-flight item (green / amber / red / grey) and the ground-only compass calibration. Display only. */
+    private fun checksDialog() {
+        val d = dji ?: return blockedDialog("Pre-flight checks", listOf("Connect the aircraft first"))
+        val dp = resources.displayMetrics.density
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding((18 * dp).toInt(), (8 * dp).toInt(), (18 * dp).toInt(), (8 * dp).toInt()) }
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val calTv = TextView(this).apply { textSize = 16f; setTextColor(android.graphics.Color.WHITE); setPadding(0, (10 * dp).toInt(), 0, (6 * dp).toInt()) }
+        val calBtn = Button(this).apply { isAllCaps = false; textSize = 16f }
+        val scroll = android.widget.ScrollView(this).apply { addView(list) }
+        box.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f)); box.addView(calTv); box.addView(calBtn, LinearLayout.LayoutParams(-1, (56 * dp).toInt()))
+        fun color(l: Preflight.Level) = when (l) { Preflight.Level.OK -> android.graphics.Color.rgb(60, 200, 90); Preflight.Level.WARN -> android.graphics.Color.rgb(255, 170, 0)
+            Preflight.Level.BAD -> android.graphics.Color.rgb(255, 70, 70); Preflight.Level.UNKNOWN -> android.graphics.Color.rgb(160, 160, 160) }
+        fun paint() {
+            val items = Preflight.items(d.preflightInputs())
+            list.removeAllViews()
+            items.forEach { it ->
+                list.addView(TextView(this).apply {
+                    textSize = 16f; setTextColor(color(it.level)); setPadding(0, (6 * dp).toInt(), 0, 0)
+                    text = (when (it.level) { Preflight.Level.OK -> "\u2713 "; Preflight.Level.WARN -> "! "; Preflight.Level.BAD -> "\u2717 "; Preflight.Level.UNKNOWN -> "? " }) +
+                        "${it.label}: ${it.text}" + if (it.fix.isNotBlank() && it.level != Preflight.Level.OK) "\n    \u2192 ${it.fix}" else ""
+                })
+            }
+            val calibrating = d.preflightInputs().compassCalibrating || d.compassCalState in setOf("HORIZONTAL", "VERTICAL")
+            calTv.text = if (d.compassCalState.isNotBlank()) Preflight.calText(d.compassCalState) else "Compass calibration: on the ground, motors off, away from metal and cars."
+            calBtn.text = if (calibrating) "Stop compass calibration" else "Calibrate compass"
+        }
+        calBtn.setOnClickListener {
+            val calibrating = d.preflightInputs().compassCalibrating || d.compassCalState in setOf("HORIZONTAL", "VERTICAL")
+            if (calibrating) { d.stopCompassCalibration { ok, m -> runOnUiThread { log("compass calibration stop: $m"); paint() } }; return@setOnClickListener }
+            val why = Preflight.calibrationBlockers(d.preflightInputs().linkUp, d.isFlying(), d.motorsOn())
+            if (why.isNotEmpty()) return@setOnClickListener blockedDialog("Can't calibrate the compass now", why)
+            recorder.event("compass-cal", "start")
+            d.startCompassCalibration { ok, m -> runOnUiThread { log("compass calibration: " + if (ok) "started - follow the steps on screen" else "FAILED to start: $m"); paint() } }
+        }
+        paint()
+        val dlg = AlertDialog.Builder(this).setTitle("Pre-flight checks").setView(box).setPositiveButton("Close", null).create()
+        checksRefresh = { runOnUiThread { if (dlg.isShowing) paint() } }
+        dlg.setOnDismissListener { checksRefresh = null }
+        dlg.show()
+        dlg.window?.setLayout((resources.displayMetrics.widthPixels * 0.9).toInt(), (resources.displayMetrics.heightPixels * 0.85).toInt())
+    }
+
     private fun autopilotTap() {
         val d = dji ?: return blockedDialog("Autopilot can't start", listOf("Connect the aircraft first"))
         val dp = resources.displayMetrics.density
@@ -775,8 +830,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun autopilotStart(d: DjiLink, c: Autopilot.Choice, chosen: RoutePlan?) {
         val plan = chosen?.let { Autopilot.realPlan(it) }
-        val why = Autopilot.startBlockers(c, d.realGate, d.realInputs(), plan, pcLink?.engaged == true)
-        if (why.isNotEmpty()) return blockedDialog(if (c == Autopilot.Choice.ROUTE) "Can't fly this route" else "Can't hover here", why)
+        val why = Autopilot.startBlockers(c, d.realGate, d.realInputs(), plan, pcLink?.engaged == true) +
+            Preflight.autopilotBlockers(Preflight.items(d.preflightInputs()))   // 0.15.2: red pre-flight items (compass error, DJI warnings) block too
+        if (why.isNotEmpty()) return blockedDialog(if (c == Autopilot.Choice.ROUTE) "Can't fly this route" else "Can't hover here", why.distinct())
         if (!d.realGate.armed) {
             val r = d.realGate.arm(d.realInputs())
             if (!r.ok) return blockedDialog("Autopilot can't start", r.blockers)
@@ -837,6 +893,8 @@ class MainActivity : AppCompatActivity() {
                 pilot.realGate = d.realGate                       // NS-N0 field build: DISARMED at every start
                 pilot.onRealRouteDone = { runOnUiThread { FlightService.notifyInfo(this, "Route done - hovering, take the sticks", "Autopilot released the aircraft at the end of the route."); refreshButtons() } }
                 d.onRealDisarm = { why -> runOnUiThread { onRealDisarmed(why) } }
+                d.onDiagnostics = { list -> recorder.event("diag", if (list.isEmpty()) "none" else list.joinToString(" | ") { "${it.code} ${it.type}: ${it.reason}" }) }
+                d.onCompassCal = { st -> recorder.event("compass-cal", st); runOnUiThread { log("compass: " + Preflight.calText(st)); checksRefresh?.invoke() } }
                 d.onSimEvent = { kind, latMs, detail ->
                     recorder.simEvent(kind, latMs, detail)
                     Diag.d("sim", "$kind ${latMs}ms: $detail")
@@ -927,7 +985,7 @@ class MainActivity : AppCompatActivity() {
         setStatus("${l.name}: starting")
         l.connect()
         statusTv.postDelayed(object : Runnable { override fun run() {
-            if (link === l) { autoRecState.watchdog(); updateAnnunciator(); setStatus("${l.name}: ${l.status}" + if (hud == null) "   mode ${pilot.mode}" else ""); updateMapRouteUi(); statusTv.postDelayed(this, 1000) } } }, 1000)
+            if (link === l) { autoRecState.watchdog(); updateAnnunciator(); updateChecks(); setStatus("${l.name}: ${l.status}" + if (hud == null) "   mode ${pilot.mode}" else ""); updateMapRouteUi(); statusTv.postDelayed(this, 1000) } } }, 1000)
     }
 
     // TRK-1: EMA of aircraft angular rates (~500 ms window) fed to the perception thread: CameraMotion uses it as the

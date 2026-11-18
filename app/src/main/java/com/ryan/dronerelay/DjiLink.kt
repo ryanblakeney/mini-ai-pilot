@@ -67,6 +67,15 @@ class DjiLink(private val ctx: Context) : FlightLink {
     @Volatile private var batt = -1; @Volatile private var gimbal = 0.0
     @Volatile private var flying = false; @Volatile private var sats = 0
     @Volatile private var usM = Double.NaN; @Volatile private var usUsed = false      // INT-1: ultrasonic height + 'being used' flag
+    // 0.15.2 PRE-FLIGHT: everything DJI Fly checks that MSDK 4.18 exposes (display + blockers only)
+    @Volatile private var gpsLevel = -1; @Volatile private var battTempC = Float.NaN; @Volatile private var gimbalSeen = false
+    @Volatile private var compassErr: Boolean? = null; @Volatile private var compassCal = false; @Volatile var compassCalState = ""
+    @Volatile private var imuPre: Boolean? = null
+    @Volatile private var diags: List<Preflight.Diag> = emptyList(); @Volatile private var diagsSeen = false
+    /** Fired on every compass calibration state change (HORIZONTAL / VERTICAL / SUCCESSFUL / FAILED / NOT_CALIBRATING). */
+    var onCompassCal: ((String) -> Unit)? = null
+    /** Fired when DJI's health list changes (the recorder logs it). */
+    var onDiagnostics: ((List<Preflight.Diag>) -> Unit)? = null
     @Volatile private var vp = false                                                   // 0.15.0-scale: vision-positioning in use (FC state)
     /** Raw video packets counted per second, for the on-screen "video alive" readout. */
     @Volatile var videoBytes = 0L
@@ -128,14 +137,27 @@ class DjiLink(private val ctx: Context) : FlightLink {
                 // 0.15.0-scale: vision-positioning flag for the SCALE frame lines (v2 field vp). MSDK 4.18 exposes exactly
                 // this one getter on FlightControllerState (no vision-position source/quality details), same fail-closed pattern.
                 runCatching { vp = s.isVisionPositioningSensorBeingUsed }.onFailure { vp = false }
+                // 0.15.2 PRE-FLIGHT readings (each fail-closed to "unknown")
+                runCatching { gpsLevel = s.gpsSignalLevel?.name?.removePrefix("LEVEL_")?.toIntOrNull() ?: -1 }.onFailure { gpsLevel = -1 }
+                runCatching { imuPre = s.isIMUPreheating }.onFailure { imuPre = null }
+                runCatching { fc()?.compass?.let { c -> compassErr = c.hasError(); compassCal = c.isCalibrating } }
                 emit()
             }
             try { (p as? Aircraft)?.remoteController?.setHardwareStateCallback { hs ->
                 val l = hs.leftStick; val r = hs.rightStick
                 if (l != null && r != null) onSticks?.invoke(l.horizontalPosition / 660f, l.verticalPosition / 660f, r.horizontalPosition / 660f, r.verticalPosition / 660f)
             } } catch (e: Throwable) { log("remote stick callback unavailable: ${e.message}") }
-            p.battery?.setStateCallback { b -> batt = b.chargeRemainingInPercent }
-            p.gimbal?.setStateCallback { g -> gimbal = g.attitudeInDegrees.pitch.toDouble() }
+            p.battery?.setStateCallback { b -> batt = b.chargeRemainingInPercent; runCatching { battTempC = b.temperature } }
+            p.gimbal?.setStateCallback { g -> gimbal = g.attitudeInDegrees.pitch.toDouble(); gimbalSeen = true }
+            // 0.15.2 PRE-FLIGHT: DJI's own health messages (what DJI Fly shows) + compass calibration progress
+            runCatching { p.setDiagnosticsInformationCallback { list ->
+                val d = (list ?: emptyList()).map { x -> Preflight.Diag(x.code, x.type?.name ?: "", x.reason ?: "", x.solution ?: "") }
+                val changed = d != diags; diags = d; diagsSeen = true
+                if (changed) onDiagnostics?.invoke(d)
+            } }.onFailure { log("diagnostics callback unavailable: ${it.message}") }
+            runCatching { (p as? Aircraft)?.flightController?.compass?.setCalibrationStateCallback { st ->
+                compassCalState = st?.name ?: ""; onCompassCal?.invoke(compassCalState)
+            } }.onFailure { log("compass calibration callback unavailable: ${it.message}") }
             // attach() runs on EVERY component change (6-7 times per connect). The listener must be ONE object, removed before it
             // is added, or each video packet is counted and sent to the decoder once per copy (review 2026-11-13).
             VideoFeeder.getInstance()?.primaryVideoFeed?.let { feed ->
@@ -182,6 +204,28 @@ class DjiLink(private val ctx: Context) : FlightLink {
         nowMs = now, telemMs = lastTelemMs, linkUp = fc() != null && lastState != null, sats = sats, homeSet = homeSet, batteryPct = batt,
         altM = alt, lat = lat, lon = lon, flying = flying, simConfirmed = simGate.simConfirmed, controlOn = controlOn,
         homeLat = homeLat, homeLon = homeLon)
+
+    /** 0.15.2: the PRE-FLIGHT snapshot (all readings at one instant). */
+    fun preflightInputs(now: Long = System.currentTimeMillis()): Preflight.PfInputs {
+        val up = fc() != null && lastState != null && lastTelemMs > 0 && now - lastTelemMs < 3000
+        return Preflight.PfInputs(linkUp = up, sats = if (lastState != null) sats else -1, gpsLevel = gpsLevel, homeSet = homeSet,
+            batteryPct = batt, batteryTempC = battTempC, compassError = compassErr, compassCalibrating = compassCal, calState = compassCalState,
+            imuPreheating = imuPre, gimbalPitch = if (gimbalSeen) gimbal else Double.NaN, diags = diags, diagsSeen = diagsSeen)
+    }
+    fun isFlying() = flying
+    fun motorsOn() = motors
+
+    /** 0.15.2: start the compass calibration (GROUND ONLY, motors off - the caller checks [Preflight.calibrationBlockers] too).
+     *  Not a flight command: the aircraft never moves; Ryan turns it by hand while the state callback walks him through it. */
+    fun startCompassCalibration(done: (Boolean, String) -> Unit) {
+        if (flying || motors) return done(false, "refused: aircraft flying or motors on")
+        val c = fc()?.compass ?: return done(false, "not linked")
+        try { c.startCalibration { e -> done(e == null, e?.description ?: "started") } } catch (t: Throwable) { done(false, "${t.javaClass.simpleName}: ${t.message}") }
+    }
+    fun stopCompassCalibration(done: (Boolean, String) -> Unit) {
+        val c = fc()?.compass ?: return done(false, "not linked")
+        try { c.stopCalibration { e -> done(e == null, e?.description ?: "stopped") } } catch (t: Throwable) { done(false, "${t.javaClass.simpleName}: ${t.message}") }
+    }
 
     /** Run the gate's disarm checks now; on a violation the gate is already closed, the reason is logged once and handed to the app. */
     fun realGuard(): Boolean {
