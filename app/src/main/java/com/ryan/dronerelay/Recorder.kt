@@ -31,6 +31,11 @@ class Recorder(private val ctx: Context, private val onLog: (String) -> Unit,
      *  so cam-rec-start / cam-rec-stop events land inside this recording's file. Wrapped: a hook can never break recording. */
     @Volatile var onRecordStarted: (() -> Unit)? = null
     @Volatile var onRecordStopped: (() -> Unit)? = null
+    /** VID-1b: overlay-checkbox header supplier (MainActivity wires it to prefs via [OverlayChoices.headerLine]).
+     *  Called at start(); the returned line is the FIRST line of the log so the lab renderer (VID-2) knows what
+     *  overlays this recording asked for. A supplier that throws can never break recording; null = no header line. */
+    @Volatile var overlayLine: (() -> String)? = null
+
     val frames = FrameRecorder(onLog = onLog, tele = { latestTele }, encoder = Jpeg80Encoder, scaleEncoder = Jpeg90Encoder, uploader = { f, base -> httpUploadFrame(f, base) })
 
     // ---- 0.13.19-field: uploads go through ONE persistent queue owned by [Uploads] (outlives the Activity and this recording).
@@ -49,6 +54,7 @@ class Recorder(private val ctx: Context, private val onLog: (String) -> Unit,
         file = f; w = f.bufferedWriter(); recording = true
         teleLines = 0; recStartMs = clock()          // 0.15.0-scale: measured-rate bookkeeping
         onLog("recording to ${f.name}")
+        runCatching { overlayLine?.invoke() }.getOrNull()?.let { line(it) }   // VID-1b: overlays header line, BEFORE anything else lands in the file
         var base: String? = null
         if (framesWanted) {
             base = f.nameWithoutExtension

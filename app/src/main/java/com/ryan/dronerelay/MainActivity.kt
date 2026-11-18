@@ -143,6 +143,9 @@ class MainActivity : AppCompatActivity() {
         camRecCtrl!!.enabled = prefs.getBoolean("camrec", true)
         recorder.onRecordStarted = { camRecCtrl!!.start(); camRecHandler.removeCallbacks(camRecTick); camRecHandler.postDelayed(camRecTick, 500) }
         recorder.onRecordStopped = { camRecHandler.removeCallbacks(camRecTick); camRecCtrl!!.stop() }
+        // VID-1b: the overlay checkboxes ride the FIRST line of every recording (k:'ov') so the lab renderer
+        // (VID-2) knows what to make. Read from prefs at start() time — whatever is ticked when REC starts is what counts.
+        recorder.overlayLine = { OverlayChoices.from(prefs).headerLine(System.currentTimeMillis()) }
         pilot.recorder = recorder
         pilot.followFt = prefs.getFloat("followFt", 15f)
         pilot.realObstacleGuard = prefs.getBoolean("apObstacleGuard", ObstacleGuard.DEFAULT_REAL)   // 0.13.23-field: real-flight relative guard, default OFF
@@ -241,6 +244,10 @@ class MainActivity : AppCompatActivity() {
             camRec = { prefs.edit().putBoolean("camrec", !prefs.getBoolean("camrec", true)).apply()
                 camRecCtrl?.enabled = prefs.getBoolean("camrec", true)
                 log("drone camera recording: " + if (prefs.getBoolean("camrec", true)) "ON" else "off"); refreshButtons() },
+            ovWorld = { toggleOverlay(OverlayChoices.P_WORLD, "3-D world overlay", OverlayChoices.DEFAULT.world) },
+            ovInfo = { toggleOverlay(OverlayChoices.P_INFO, "flight info (ft/mph)", OverlayChoices.DEFAULT.info) },
+            ovDepth = { toggleOverlay(OverlayChoices.P_DEPTH, "AI depth panel", OverlayChoices.DEFAULT.depth) },
+            ovBlur = { toggleOverlay(OverlayChoices.P_BLUR, "blur people", OverlayChoices.DEFAULT.blur) },
             autopilot = { autopilotTap() },
             battery = { openBatterySettings() },
             worldView = { LiveMap.worldView = !LiveMap.worldView; prefs.edit().putBoolean("worldView", LiveMap.worldView).apply(); worldViewV?.show(LiveMap.worldView); refreshButtons() },
@@ -702,6 +709,13 @@ class MainActivity : AppCompatActivity() {
         h.setAlerts(HudState.alerts(t, if (link != null) age else null, home, pilot.fenceM, RouteLimits.MIN_SATS, phoneBattPct, thermal))
     }
 
+    /** VID-1b: one overlay checkbox flip (prefs remembered, one log line, like camRec). */
+    private fun toggleOverlay(key: String, name: String, defaultOn: Boolean) {
+        val on = !prefs.getBoolean(key, defaultOn)
+        prefs.edit().putBoolean(key, on).apply()
+        log("lab overlay: $name " + if (on) "ON" else "off"); refreshButtons()
+    }
+
     private fun refreshButtons() = runOnUiThread {
         if (!::engageBtn.isInitialized || !::rthBtn.isInitialized || !::fenceTv.isInitialized) return@runOnUiThread
         engageBtn.text = if (pilot.engaged) "ENGAGED: ${pilot.mode}" else "ENGAGE (hover)"
@@ -709,6 +723,11 @@ class MainActivity : AppCompatActivity() {
         recBtn.text = "Record: " + (if (recorder.recording) "ON" else "off") + (if (recorder.framesWanted) " (+f)" else "")   // (+f) = REC-1 frames armed
         recFramesBtn?.text = "Rec frames: " + when { !recorder.framesWanted -> "off"; recorder.scaleMode -> "SCALE"; else -> "REC-1" }   // 0.15.0-scale: 3-state label
         hud?.panelCamRecBtn?.text = "Drone camera: record video on the drone: " + if (prefs.getBoolean("camrec", true)) "ON" else "off"   // VID-1a
+        val ov = OverlayChoices.from(prefs)   // VID-1b: the four overlay checkboxes, glyph state straight from prefs
+        hud?.panelOvWorldBtn?.text = OverlayChoices.label("3-D world overlay", ov.world)
+        hud?.panelOvInfoBtn?.text = OverlayChoices.label("flight info (ft/mph)", ov.info)
+        hud?.panelOvDepthBtn?.text = OverlayChoices.label("AI depth panel", ov.depth)
+        hud?.panelOvBlurBtn?.text = OverlayChoices.label("blur people", ov.blur)
         val gLinked = GimbalPresets.enabled(dji != null && link === dji)   // 0.15.0-scale: gimbal buttons show the honest link state
         hud?.panelGimbal0Btn?.text = GimbalPresets.label(0, gLinked)
         hud?.panelGimbalM20Btn?.text = GimbalPresets.label(GimbalPresets.FLIGHT_DEG, gLinked)

@@ -38,6 +38,10 @@ class HudActions(
     val tacHud: () -> Unit = {},   // tactical HUD on/off (Settings > Display)
     val recFrames: () -> Unit = {},   // REC-1: record camera frames + synced pose (Settings > Display)
     val camRec: () -> Unit = {},      // VID-1a: "Drone camera: record video on the drone" toggle (Settings, prefs "camrec", default ON)
+    val ovWorld: () -> Unit = {},     // VID-1b: overlay checkbox "3-D world overlay" (Settings, prefs "ovWorld", default ON)
+    val ovInfo: () -> Unit = {},      // VID-1b: overlay checkbox "flight info (ft/mph)" (Settings, prefs "ovInfo", default ON)
+    val ovDepth: () -> Unit = {},     // VID-1b: overlay checkbox "AI depth panel" (Settings, prefs "ovDepth", default OFF)
+    val ovBlur: () -> Unit = {},      // VID-1b: overlay checkbox "blur people" (Settings, prefs "ovBlur", default ON)
     val autopilot: () -> Unit = {},
     val framesMobile: () -> Unit = {},
     val battery: () -> Unit = {},
@@ -304,6 +308,10 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
     val panelTacBtn: Button
     val panelRecFramesBtn: Button
     val panelCamRecBtn: Button   // VID-1a: drone camera video toggle (Settings)
+    val panelOvWorldBtn: Button  // VID-1b: the four overlay checkboxes (☑/☐) — logged in the recording header for the lab renderer (VID-2)
+    val panelOvInfoBtn: Button
+    val panelOvDepthBtn: Button
+    val panelOvBlurBtn: Button
     val panelDistTv: TextView
     val panelFenceTv: TextView
     val panelCloseBtn: Button
@@ -506,6 +514,15 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
         col.addView(panelRow(panelAvoidBtn))
         col.addView(panelRow(panelRecFramesBtn))
         col.addView(panelRow(panelCamRecBtn))
+        // VID-1b: what the pilot wants in the LAB render of this flight (VID-2). Remembered in prefs; the choices
+        // ride the first line (k:'ov') of every recording. The phone itself never paints these onto the recorded frames.
+        col.addView(header("Overlays (for the lab render)"))
+        panelOvWorldBtn = flat(OverlayChoices.label("3-D world overlay", OverlayChoices.DEFAULT.world)) { actions.ovWorld() }
+        panelOvInfoBtn = flat(OverlayChoices.label("flight info (ft/mph)", OverlayChoices.DEFAULT.info)) { actions.ovInfo() }
+        panelOvDepthBtn = flat(OverlayChoices.label("AI depth panel", OverlayChoices.DEFAULT.depth)) { actions.ovDepth() }
+        panelOvBlurBtn = flat(OverlayChoices.label("blur people", OverlayChoices.DEFAULT.blur)) { actions.ovBlur() }
+        col.addView(panelRow(panelOvWorldBtn, panelOvInfoBtn))
+        col.addView(panelRow(panelOvDepthBtn, panelOvBlurBtn))
         panelFramesMobileBtn = flat("Upload frames on mobile data: off") { actions.framesMobile() }
         col.addView(panelRow(panelFramesMobileBtn))
         panelBatteryBtn = flat("Battery: unrestricted (needed for background flight/uploads)") { actions.battery() }
