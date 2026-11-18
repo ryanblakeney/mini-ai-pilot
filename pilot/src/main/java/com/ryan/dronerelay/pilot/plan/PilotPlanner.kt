@@ -38,7 +38,7 @@ class PilotPlanner(
     private val lib = PrimitiveLibrary.shared(cfg)
 
     // ---- inter-cycle state (driven ONLY by the injected clock) ----
-    private var route: List<RoutePoint> = emptyList()
+    internal var route: List<RoutePoint> = emptyList()   // internal for FIX 8 guard tests (read-only elsewhere)
     private var routeMs: Long = Long.MIN_VALUE
     private var behavior: Behavior = Behavior.CRUISE
     private var stallSinceMs: Long? = null
@@ -78,6 +78,28 @@ class PilotPlanner(
     private var stallRefAnchorM = Float.MAX_VALUE
     private var hasStallRefs = false
     private var carrotAnchor: RoutePoint? = null
+
+    // ---- FIX 8 (t_bd5a3add smoke23 seed5000/5001 spawn oscillation): escape anti-oscillation ----
+    // The offline replay of smoke23_s5000 (Plan3dSpawnReplayProbeTest) proved the freeze mode:
+    // an A* route to the goal EXISTS at the spawn pose (19 points, first leg NE) and the pose
+    // itself is outside every envelope — but during the LOOK yaw-scan every no-progress escape
+    // commit's BODY direction maps to a different WORLD bearing as the yaw sweeps, so the
+    // escapes alternate around the compass (live: #4 -> #1 -> #64 -> #82, net travel ~0.5 m in
+    // 37 s) and mutually cancel: "committable but no goal/carrot progress" until the stuck-veto.
+    // Rule (bounded, time-boxed): once a no-progress escape commit is made, an OPPOSITE escape
+    // (> 90 deg apart in WORLD endpoint bearing) is NOT accepted for the next
+    // ESCAPE_REVERSE_GUARD_S, UNLESS it strictly improves the goal distance below the previous
+    // escape commit's endpoint AND does not retrace the previous escape (endpoint back inside
+    // ESCAPE_RETRACE_M of its start). Escapes when the route is EMPTY (true dead end) are NOT
+    // guarded (dead-end fixtures stay byte-identical, same carve-out as the FIX 4 corridor);
+    // progressed commits are never guarded. Rejections count into rejAltern (diag).
+    // internal (not private) so the pinned rule tests can seed the state directly.
+    internal var lastEscapeStart: RoutePoint? = null
+    internal var lastEscapeBrgDeg = Double.NaN
+    internal var lastEscapeEndGoalM = Float.MAX_VALUE
+    internal var lastEscapeMs = Long.MIN_VALUE
+    /** FIX 8: escape commits rejected by the anti-oscillation rule on the last cycle (diag). */
+    var rejAltern = 0
 
     // ---- DIAG (eval instrumentation only, semantics untouched): rejections on the last cycle ----
     var rejCollide = 0; var rejFree = 0; var rejBackup = 0; var rejSpeed = 0
@@ -204,7 +226,7 @@ class PilotPlanner(
         val loggedCandidates = scored.take(cfg.maxCandidates).map { cap(it.first.worldPoints) }
 
         // (f) commit the top survivor that the backup layer signs off on.
-        rejBackup = 0; rejSpeed = 0; rejContact = 0; rejFog = 0; rejCorridor = 0; lastBackupFailPC = null; lastBackupFailSpec = ""
+        rejBackup = 0; rejSpeed = 0; rejContact = 0; rejFog = 0; rejCorridor = 0; rejAltern = 0; lastBackupFailPC = null; lastBackupFailSpec = ""
         var envelopeChecks = 0
         var stuckVeto = false
         for ((c, _) in scored) {
@@ -337,6 +359,12 @@ class PilotPlanner(
                 rejCorridor++
                 continue
             }
+            // FIX 8: anti-oscillation guard on no-progress escapes (see field docs).
+            if (!progressed && !escapeAntiOscillationOk(current, c.worldPoints.last(),
+                    RoutePoint(goalN, goalE, goalD), nowMs)) {
+                rejAltern++
+                continue
+            }
             if (progressed) {
                 hasStallRefs = true
                 stallRefGoalM = distGoalNow
@@ -355,6 +383,15 @@ class PilotPlanner(
                 }
                 advanceStall(nowMs)
                 if (behavior == Behavior.STUCK) { stuckVeto = true; continue }
+                // FIX 8: record this escape commit's world motion for the anti-oscillation guard.
+                val end = c.worldPoints.last()
+                val eN = end.north - current.north; val eE = end.east - current.east
+                if (hypot(eN.toDouble(), eE.toDouble()) >= 1e-3) {
+                    lastEscapeStart = current
+                    lastEscapeBrgDeg = Math.toDegrees(atan2(eE.toDouble(), eN.toDouble()))
+                    lastEscapeEndGoalM = hypot((goalN - end.north).toDouble(), (goalE - end.east).toDouble()).toFloat()
+                    lastEscapeMs = nowMs
+                }
             }
 
             val (bf, br, bd) = Geo.nedToBody(vn, ve, vD, state.yawDeg)
@@ -483,6 +520,29 @@ class PilotPlanner(
         return d <= ESCAPE_CORRIDOR_DEG.toDouble() + 1e-4
     }
 
+    /**
+     * FIX 8: true when a no-progress escape commit passes the anti-oscillation guard (see field
+     * docs). FALSE only when an escape was committed within ESCAPE_REVERSE_GUARD_S, this escape's
+     * world endpoint bearing is more than 90 deg from that one's, and it neither strictly improves
+     * the goal distance below the previous escape's endpoint nor clears the retrace floor.
+     */
+    internal fun escapeAntiOscillationOk(current: RoutePoint, endpoint: RoutePoint, goal: RoutePoint, nowMs: Long): Boolean {
+        if (route.isEmpty()) return true     // dead-end ANY-direction escape: unguarded (FIX 4 parity)
+        val started = lastEscapeMs
+        if (started == Long.MIN_VALUE || nowMs - started > (ESCAPE_REVERSE_GUARD_S * 1000).toLong()) return true
+        val eN = endpoint.north - current.north; val eE = endpoint.east - current.east
+        if (hypot(eN.toDouble(), eE.toDouble()) < 1e-3) return true    // degenerate: no bearing to condemn
+        val brg = Math.toDegrees(atan2(eE.toDouble(), eN.toDouble()))
+        var d = abs(brg - lastEscapeBrgDeg) % 360.0
+        if (d > 180.0) d = 360.0 - d
+        if (d <= ESCAPE_REVERSE_DEG) return true
+        // opposite within the window: allowed only as a strict goal improvement that is not a retrace
+        if (horizDist(endpoint, goal) >= lastEscapeEndGoalM - 1e-3f) return false
+        val s = lastEscapeStart
+        if (s != null && horizDist(endpoint, s) < ESCAPE_RETRACE_M) return false
+        return true
+    }
+
     /** Downsample a path to at most cfg.maxPathPoints points, keeping the last point. */
     private fun cap(points: List<RoutePoint>): List<RoutePoint> {
         if (points.size <= cfg.maxPathPoints) return points
@@ -517,6 +577,11 @@ class PilotPlanner(
         const val STALL_PROGRESS_M = 0.3f
         /** FIX 4: escape-commit endpoint bearing must stay this close to the route first-leg bearing (deg). */
         const val ESCAPE_CORRIDOR_DEG = 45f
+        /** FIX 8: an opposite-bearing escape (> this many deg from the last one) is refused for this long (s). */
+        const val ESCAPE_REVERSE_GUARD_S = 1.0
+        const val ESCAPE_REVERSE_DEG = 90.0
+        /** FIX 8: an escape endpoint back inside this of the previous escape's start retraces (m). */
+        const val ESCAPE_RETRACE_M = 0.2f
         /** FIX 2: within this of the carrot anchor counts as reaching it (re-anchor + reset). */
         const val CARROT_REACH_M = 0.75f
         /**
