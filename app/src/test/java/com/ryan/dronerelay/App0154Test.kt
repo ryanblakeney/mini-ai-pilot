@@ -28,4 +28,14 @@ class App0154Test {
         repeat(10) { t += 100; c.feed(tel(t, 0.2)) }
         assertTrue(c.good); assertEquals("Segment 1", c.segmentName)
     }
+
+    @Test fun newSegmentButtonMovesToTheNextNumber() {
+        val c = SegmentCheck()
+        var t = 0L
+        repeat(20) { t += 100; c.feed(tel(t, 2.0)) }          // flew ~4 m
+        c.newSegment(); assertEquals("Segment 2", c.segmentName)
+        c.newSegment(); assertEquals("Segment 2", c.segmentName)   // nothing flown since: no empty segments
+        repeat(20) { t += 100; c.feed(tel(t, 2.0)) }
+        c.newSegment(); assertEquals("Segment 3", c.segmentName)
+    }
 }

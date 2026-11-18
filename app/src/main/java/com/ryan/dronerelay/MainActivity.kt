@@ -588,13 +588,14 @@ class MainActivity : AppCompatActivity() {
     private fun now0154(t: Telemetry): Boolean { val n = System.currentTimeMillis(); if (n - lastPassUi < 300) return false; lastPassUi = n; return true }
     private fun updatePassLine() {
         val h = hud ?: return
-        if (!(recorder.scaleMode && recorder.framesWanted && recorder.recording)) { h.passTv.visibility = View.GONE; return }
+        if (!recorder.recording) { h.passTv.visibility = View.GONE; return }
         h.passTv.visibility = View.VISIBLE
         val sp = if (segCheck.speedMs.isFinite()) "%.1f m/s".format(segCheck.speedMs) else "-- m/s"
         val tilt = if (segCheck.tiltDeg.isFinite()) "%.0f\u00b0".format(segCheck.tiltDeg) else "--\u00b0"
-        h.passTv.text = "REC SCALE \u00b7 ${segCheck.passCount} good passes\n" +
+        val mode = when { !recorder.framesWanted -> "REC OFF - Settings > Rec frames: tap to SCALE"; !recorder.scaleMode -> "REC-1 (slow) - Settings > Rec frames: tap to SCALE"; else -> "REC SCALE" }
+        h.passTv.text = "$mode \u00b7 ${segCheck.passCount} good passes\n" +
             (if (segCheck.good) "${segCheck.segmentName}: GOOD \u2713  (slow down to start the next)" else "${segCheck.segmentName}: %.0f / 15 m straight".format(segCheck.straightM)) + "  $sp  $tilt"
-        h.passTv.setTextColor(if (segCheck.good) android.graphics.Color.rgb(90, 230, 120) else android.graphics.Color.WHITE)
+        h.passTv.setTextColor(when { !recorder.scaleMode || !recorder.framesWanted -> android.graphics.Color.rgb(255, 170, 0); segCheck.good -> android.graphics.Color.rgb(90, 230, 120); else -> android.graphics.Color.WHITE })
     }
     /** 0.15.0-scale: checklist "New segment": resets the run counters (the name stays for editing). */
     private fun newSegment() {
@@ -606,6 +607,7 @@ class MainActivity : AppCompatActivity() {
     private fun updateSegmentUi() {
         val h = hud ?: return
         if (!h.isPanelOpen) return
+        if (!h.segmentNameEt.hasFocus() && h.segmentNameEt.text.toString() != segCheck.segmentName) h.segmentNameEt.setText(segCheck.segmentName)   // 0.15.5
         h.segDistTv.text = "DISTANCE " + (if (segCheck.distanceM.isFinite()) "%.1f m".format(segCheck.distanceM) else "-- m")
         h.segSpeedTv.text = "SPEED " + (if (segCheck.speedMs.isFinite()) "%.1f m/s".format(segCheck.speedMs) else "-- m/s")
         h.segTiltTv.text = "TILT " + (if (segCheck.tiltDeg.isFinite()) "%.0f\u00b0".format(segCheck.tiltDeg) else "--\u00b0")
@@ -960,7 +962,7 @@ class MainActivity : AppCompatActivity() {
             autoRecState.autoRecord(t)   // auto-record each flight (ownership lives in AutoRecordState)
             recorder.telemetry(t)
             // 0.15.0-scale: the capture checklist runs on the SAME telemetry stream, only while SCALE capture is armed.
-            if (recorder.scaleMode && recorder.framesWanted) {
+            if (recorder.framesWanted) {   // 0.15.5: the checklist runs in any frames mode (it showed "--" on REC-1)
                 val segGood = segCheck.feed(t)
                 if (segGood != null) { recorder.event("segment-good", segGood); runOnUiThread { log("SEGMENT GOOD: $segGood"); updateSegmentUi() } }
             }

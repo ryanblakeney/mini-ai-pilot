@@ -75,12 +75,14 @@ class SegmentCheck(
     /** "New segment": reset distance / speed / straight-run counters and re-arm GOOD; the name stays for editing. */
     @Synchronized
     fun newSegment() {
+        // 0.15.5: the button also moves to the next number (Ryan: "I push new segment but it keeps saying segment 1")
+        if (distanceM > 0.5 || good) segmentName = nextName(segmentName)
         resetRun(); distanceM = 0.0; speedMs = Double.NaN; good = false; lastTMs = null
     }
+    private fun nextName(n: String): String { val m = Regex("^(.*?)(\\d+)$").find(n); return if (m != null) m.groupValues[1] + (m.groupValues[2].toInt() + 1) else "$n 2" }
 
     private fun autoNext() {
-        val m = Regex("^(.*?)(\\d+)$").find(segmentName)
-        segmentName = if (m != null) m.groupValues[1] + (m.groupValues[2].toInt() + 1) else "$segmentName 2"
+        segmentName = nextName(segmentName)
         resetRun(); distanceM = 0.0; good = false
     }
 
