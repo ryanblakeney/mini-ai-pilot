@@ -116,6 +116,37 @@ private const val CRASH_MARGIN_M = 0.65f     // twin DRONE_CONTACT_M — as a EU
 private const val CRUISE_ALT_M = 4.7f        // locked cruise altitude AGL
 private const val SEND_INTERVAL_MS = 95L     // >= 10 Hz V cadence (Main.kt discipline)
 
+// ---- FIX 9 (t_bd5a3add smoke23, PLAN-3D round 8): RUNNER ALTITUDE FLOOR ----
+// smoke23 s5000/5001 sagged 5.25 -> 3.64 m AGL during the spawn stall: the planner's descend
+// primitives plus brake-to-hover hold no altitude on the twin (the runner's altitude regulator
+// ran only in the pre-loop settle), and the alt even FELL despite up-commands (twin response lag).
+// The runner therefore OWNS the floor during the mission: below ALT_FLOOR_AGL_M every descending
+// command (down > 0 = descending) is clamped and a gentle climb replaces it until the command
+// band 4.55..4.85 m is re-entered, then the planner regains full vertical freedom between 4.0 and
+// 8.0 m (wall overfly up to 7.2 m AGL stays legal — the floor never touches climbs or levels).
+internal const val ALT_FLOOR_AGL_M = 4.0f
+internal const val ALT_FLOOR_BAND_LO_M = 4.55f
+internal const val ALT_FLOOR_BAND_HI_M = 4.85f
+private const val ALT_FLOOR_CLIMB_DOWN = -0.25f   // gentle climb (VelCmd.down: negative = UP)
+
+/**
+ * FIX 9: one step of the runner altitude floor. Returns the (possibly rewritten) command and the
+ * new active flag. Engaged when measured AGL drops below ALT_FLOOR_AGL_M; while engaged any
+ * descending or level down-command becomes a gentle climb (planner climbs stronger than -0.25 are
+ * kept); released once the pose is back inside [ALT_FLOOR_BAND_LO_M, ALT_FLOOR_BAND_HI_M].
+ * Pure function — pinned by Plan3dAltFloorTest.
+ */
+internal fun applyAltFloor(cmd: VelCmd, altAgl: Float, floorActive: Boolean): Pair<VelCmd, Boolean> {
+    var active = floorActive
+    if (!active && altAgl < ALT_FLOOR_AGL_M) active = true
+    // release at the band's LOWER edge: an overshoot above 4.85 must never keep forcing a climb
+    if (active && altAgl >= ALT_FLOOR_BAND_LO_M) active = false
+    if (!active) return cmd to false
+    // clamp ALL descent to a gentle climb; preserve a stronger planner climb if one exists
+    val down = if (cmd.down > ALT_FLOOR_CLIMB_DOWN) ALT_FLOOR_CLIMB_DOWN else cmd.down
+    return VelCmd(cmd.fwd, cmd.right, down, cmd.yawRate) to true
+}
+
 private class ResultsFile(val path: File) {
     val rows = JSONArray()
     fun add(row: JSONObject) { rows.put(row); path.writeText(rows.toString(1) + "\n") }
@@ -516,6 +547,9 @@ private fun runSeed(
     var lastPlanMs = -1_000L
     var lastDepthRecvMs = flightStart
     var lastCmd = VelCmd.ZERO
+    // FIX 9: runner altitude-floor state (engaged below 4.0 m AGL, released at 4.55 m; applied on
+    // every plan tick — the 10 Hz stream re-sends the floored command between plan ticks).
+    var altFloorActive = false
     var pred: RobotState? = null
     var lastBehavior: Behavior? = null
     var lastTag: String?
@@ -654,7 +688,15 @@ private fun runSeed(
                 }
                 val res = safety.filter(outp.cmd, SafetyInput(now, now, p.tMs, p.alt, p.north, p.east, p.yawDeg, 100, null, true))
                 if (res.action != SafetyAction.NONE) println("[seed $seed] safety ${res.action}: ${res.reasons}")
-                lastCmd = res.cmd
+                // FIX 9: RUNNER ALTITUDE FLOOR (see applyAltFloor docs) — the runner owns the floor
+                // during the mission; the planner keeps full vertical freedom above 4.0 m AGL.
+                val floored = applyAltFloor(res.cmd, p.alt, altFloorActive)
+                if (floored.second && !altFloorActive)
+                    println("[seed $seed] ALT_FLOOR engaged alt=%.2f".format(p.alt.toDouble()))
+                if (!floored.second && altFloorActive)
+                    println("[seed $seed] ALT_FLOOR released alt=%.2f".format(p.alt.toDouble()))
+                altFloorActive = floored.second
+                lastCmd = floored.first
                 if (outp.behavior == Behavior.ARRIVE && reachedErr.isNaN())
                     reachedErr = horizDist(p.north, p.east, goalN, goalE).toDouble()
                 val yawRad2 = Math.toRadians(p.yawDeg.toDouble())
@@ -668,7 +710,8 @@ private fun runSeed(
                         // to the tag — every planner tick (the 10 Hz sink re-sends exactly this
                         // until the next plan), so fpvlog pairs cmd -> achieved vel for lag fits.
                         lastTag + " b=" + lastBehavior +
-                            " cmd=(%.2f,%.2f,%.2f)".format(lastCmd.fwd, lastCmd.right, lastCmd.down),
+                            " cmd=(%.2f,%.2f,%.2f)".format(lastCmd.fwd, lastCmd.right, lastCmd.down) +
+                            (if (altFloorActive) " alt_floor" else ""),
                         outp.chosen?.let { fitPts(it) }, outp.backup?.let { fitPts(it) },
                         outp.candidates.take(8).map { fitPts(it) },
                     )
