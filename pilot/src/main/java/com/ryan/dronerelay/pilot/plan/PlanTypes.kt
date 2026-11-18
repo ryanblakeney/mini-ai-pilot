@@ -113,6 +113,22 @@ data class PlanConfig(
      */
     val backupPoseGrace: Boolean = true,
     /**
+     * FIX 14 (t_bd5a3add, eval_full2 GT_VIOLATION / stuck class): the blind-band veto. When true
+     * AND crashContactM > 0, a committed candidate's FULL polyline AND its backup braking line may
+     * contain no sampled point further than BlindBandVeto.BAND_HALF_M (0.75 m) vertically from the
+     * CURRENT pose whose cell is UNKNOWN. The pitch-0 camera provably sees at most ~0.43 x
+     * horizontal distance above/below its plane, so beyond-band UNKNOWN is blind fog that may hide
+     * exactly the thin poles (12 cm poles spanning up to 7.2 m while the hold altitude is 4.7 m)
+     * that caused the eval_full2 crashes — A*'s 3x-cost fog routing walked over the mapped block
+     * tops into it (committed true clearances down to -0.028 m at AGL 6-6.9). Points within the
+     * band and beyond-band points the sensor actually SAW (FREE) are legal; OCCUPIED beyond the
+     * band belongs to the crash envelope. The route search carries the same rule through a
+     * per-cycle BlindBandGrid view + the blind-fog goal clamp (one rule, two consumers — the FIX
+     * 7b pattern), so A* never routes lanes the gate eternally vetoes. Default ON; live only when
+     * the envelope itself is live, so frozen envelope-off suites stay byte-identical.
+     */
+    val blindBandVeto: Boolean = true,
+    /**
      * FIX 11b (t_bd5a3add smoke23 D1 closure): twin-actuation speed floor (m/s). The Blocks twin
      * attenuates/deadzones sub-0.35 m/s commands, and the constant-accel primitive ramp commits
      * the v=0.4 primitives at only ~0.33 m/s slice-average — slow commits physically never

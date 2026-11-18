@@ -113,6 +113,8 @@ class PilotPlanner(
     var rejFog = 0
     /** FIX 4: no-progress survivors rejected by the route-corridor gate (route exists, escape aimed off-corridor) on the last cycle. */
     var rejCorridor = 0
+    /** FIX 14: survivors rejected by the blind-band veto (UNKNOWN beyond ±0.75 m of the pose altitude) on the last cycle. */
+    var rejBand = 0
     /** Commit point of the first backup-rejected candidate of the last cycle (null: none). */
     var lastBackupFailPC: RoutePoint? = null
     /** spec (fwd/right/down) of that candidate, for the eval diag line. */
@@ -141,7 +143,24 @@ class PilotPlanner(
         // (b) route at most 1 Hz; carrot walks the polyline as carrotAlong does (the StraightLine
         //     placeholder returns only [goal], in which case the carrot is simply the goal).
         if (routeMs == Long.MIN_VALUE || nowMs - routeMs >= 1000L || route.isEmpty()) {
-            route = routePlanner.route(grid, state, goalN, goalE, goalD, nowMs)
+            // FIX 14 (t_bd5a3add eval_full2): route side of the shared blind-band rule — band fog
+            // (UNKNOWN beyond ±BlindBandVeto.BAND_HALF_M of the CURRENT pose altitude, provably
+            // invisible to the pitch-0 camera) is impassable to the route search. Same sharing
+            // pattern as FIX 7b (one rule, the commit gate + the search): a per-cycle GridView view
+            // reports band fog as blocked to the consumer, and the goal point — the ONE waypoint
+            // RyanAstar reconstructs off the pose plane (goal cell forced passable) — has its down
+            // pulled to the band edge when its own cell is blind fog, so routes never end (nor the
+            // carrot reach) into fog the commit gate eternally vetoes. OFF (or envelope off) = the
+            // untouched call, byte-identical frozen behaviour.
+            val blindOn = cfg.blindBandVeto && cfg.crashContactM > 0f
+            route = if (blindOn) {
+                routePlanner.route(
+                    BlindBandGrid(grid, state.down), state, goalN, goalE,
+                    BlindBandVeto.routeGoalDown(grid, state.down, goalN, goalE, goalD, nowMs), nowMs,
+                )
+            } else {
+                routePlanner.route(grid, state, goalN, goalE, goalD, nowMs)
+            }
             routeMs = nowMs
         }
         val carrot = carrotAlong(route, current, cfg.carrotM)
@@ -258,7 +277,7 @@ class PilotPlanner(
         val loggedCandidates = scored.take(cfg.maxCandidates).map { cap(it.first.worldPoints) }
 
         // (f) commit the top survivor that the backup layer signs off on.
-        rejBackup = 0; rejSpeed = 0; rejContact = 0; rejFog = 0; rejCorridor = 0; rejAltern = 0; lastBackupFailPC = null; lastBackupFailSpec = ""
+        rejBackup = 0; rejSpeed = 0; rejContact = 0; rejFog = 0; rejCorridor = 0; rejAltern = 0; rejBand = 0; lastBackupFailPC = null; lastBackupFailSpec = ""
         var envelopeChecks = 0
         var stuckVeto = false
         for ((c, _) in scored) {
@@ -375,6 +394,28 @@ class PilotPlanner(
                 if (!CrashEnvelope.polylineHostileFogClear(grid, backupLine(pc, vn, ve), cfg.crashContactM, nowMs, cfg.cell, cfg.crashContactM)) {
                     rejFog++
                     continue
+                }
+                // FIX 14 (t_bd5a3add eval_full2 GT_VIOLATION / stuck class, blind-band veto): the
+                // pitch-0 camera provably never sees beyond ~0.43 x horizontal distance above/below
+                // its plane, so UNKNOWN cells further than BlindBandVeto.BAND_HALF_M (0.75 m)
+                // VERTICAL offset from the CURRENT pose are blind fog that may hide the thin poles
+                // (12 cm poles to 7.2 m while the hold altitude is 4.7 m — eval_full2 committed
+                // paths at AGL 6-6.9 clipped them at true clearances down to -0.028 m). Neither the
+                // chosen full polyline NOR the backup braking line may commit into it; in-band
+                // points keep every pre-existing rule unchanged, and beyond-band points the sensor
+                // actually SAW (FREE) stay legal — the rule is about UNSEEN fog, not altitude.
+                // Shares its cells with the route search via BlindBandGrid + the goal clamp (FIX 7b
+                // sharing pattern: A* never routes lanes this gate eternally vetoes). cfg flag,
+                // envelope-live only, so frozen envelope-off suites stay byte-identical.
+                if (cfg.blindBandVeto) {
+                    if (!BlindBandVeto.polylineBlindFree(grid, c.worldPoints, state.down, nowMs)) {
+                        rejBand++
+                        continue
+                    }
+                    if (!BlindBandVeto.polylineBlindFree(grid, backupLine(pc, vn, ve), state.down, nowMs)) {
+                        rejBand++
+                        continue
+                    }
                 }
             }
             // FIX 12 (cfg.backupPoseGrace, default ON; t_bd5a3add smoke23 spawn-in-fog freeze,

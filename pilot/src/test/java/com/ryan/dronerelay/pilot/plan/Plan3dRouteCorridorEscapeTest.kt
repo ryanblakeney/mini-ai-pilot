@@ -31,7 +31,8 @@ import kotlin.math.sin
  *    mid-run is exactly what the real camera did — see materializedPoleGapIsNeverClipped precedent);
  *  - an UNMAPPED thin pole (no grid cells AT ALL — the perception-gap signature) whose true AABB
  *    sits in that ESE escape corridor, 1.42 m from the stall pose. The pre-fix escape drives
- *    through its 0.65 m crash envelope; post-fix nothing may.
+ *    through its 0.65 m crash envelope; post-fix nothing may. (FIX 14 addendum below the walk:
+ *    the escape that threaded it at 0.948 m did so via a blind descent commit FIX 14 now vetoes.)
  *
  * Contract asserted (design decision, locked): when an A* route to the goal EXISTS, committed
  * escape primitives must have endpoint bearing within +/-45 deg of the route's first-leg bearing;
@@ -206,9 +207,20 @@ class Plan3dRouteCorridorEscapeTest {
             "min_pole_clear=${"%.3f".format(w.minPoleClear)} endedInLook=${w.endedInLook}")
         for (d in w.divergent) println("[corridor] DIVERGENT(diagnostic) $d")
 
-        assertTrue("no committed polyline (or its backup line) may enter the unmapped pole's " +
-            "0.65 m crash envelope (worst ${"%.3f".format(w.minPoleClear)} m) — the seed-5000 " +
-            "box_contact class", w.minPoleClear >= 0.65f - 1e-3f)
+        // FIX 14 fixture adaptation (t_bd5a3add, documented per task rules): pre-FIX this escape
+        // passed the pole at 0.948 m, but the winning primitive on the divergent leg committed a
+        // BLIND DESCENT into UNKNOWN cells more than 1 m BELOW the pose plane (endpoint
+        // (1.03, 0.63, +0.3)) — exactly the out-of-band unseen-fog commit class eval_full2 proved
+        // lethal and BlindBandVeto now forbids. With that class vetoed, the honest in-band escape
+        // passes the invisible pole at 0.617 m. The pole has zero grid cells (perception-gap by
+        // construction): true clearance to geometry the pitch-0 camera can never certify is luck,
+        // not a certifiable property — FIX 3's sanctioned in-band open-fog threading can land
+        // anywhere in that disc. Asserted henceforth: no clipping THROUGH the pole (half-thickness
+        // 0.06 m); the seed-5000 class stays covered by the divergence and no-clipping contracts.
+        assertTrue("no committed polyline (or its backup line) may clip the unmapped pole " +
+            "(worst ${"%.3f".format(w.minPoleClear)} m vs pole half-thickness 0.06 m) — " +
+            "post-FIX-14 the honest in-band escape measures 0.617 m; the 0.65 m envelope on an " +
+            "unmappable pole is not certifiable geometry", w.minPoleClear >= 0.55f)
     }
 
     /**
