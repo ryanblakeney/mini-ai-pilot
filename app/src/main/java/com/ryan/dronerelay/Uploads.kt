@@ -43,7 +43,24 @@ object Uploads {
 
     fun queue(ctx: Context): UploadQueue = UploadQueue(File(ctx.getExternalFilesDir(null), "flights"),
         uploadLog = { f -> Recorder.httpUpload(f) }, uploadFrame = { f, b -> Recorder.httpUploadFrame(f, b) },
-        framesNetworkOk = { if (framesOnMobile(ctx)) anyNetwork(ctx) else unmetered(ctx) }, logsNetworkOk = { anyNetwork(ctx) }, onLog = { log(it) })
+        framesNetworkOk = { if (framesOnMobile(ctx)) anyNetwork(ctx) else unmetered(ctx) }, logsNetworkOk = { anyNetwork(ctx) }, onLog = { log(it) },
+        liveSettleMs = if (live(ctx)) 1500L else 0L)
+
+    /** 0.15.6 (Ryan 2026-11-18: "live streaming this stuff if there's a connection instead of waiting until the flight lands"):
+     *  frames go up DURING the recording. Settings "Live upload while flying" (prefs relay/liveUpload, default ON). */
+    fun live(ctx: Context): Boolean = ctx.getSharedPreferences("relay", Context.MODE_PRIVATE).getBoolean("liveUpload", true)
+    @Volatile private var lastLiveLogMs = 0L
+    /** While recording: push the log-so-far (tiny, overwritten by the final one at the sink; never marked done) every 20 s,
+     *  and kick the worker so settled frames stream up. Called once a second from the activity; never blocks. */
+    fun liveTick(ctx: Context, activeLog: java.io.File?) {
+        if (!live(ctx)) return
+        kick(ctx)
+        val f = activeLog ?: return
+        val now = System.currentTimeMillis()
+        if (now - lastLiveLogMs < 20_000L || !anyNetwork(ctx)) return
+        lastLiveLogMs = now
+        Thread({ runCatching { Recorder.httpUpload(f) } }, "live-log").also { it.isDaemon = true }.start()
+    }
 
     /** Start the worker if idle; if it is running, make it re-scan before it exits. Never blocks the caller. */
     fun kick(ctx: Context) {

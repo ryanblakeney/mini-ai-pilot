@@ -49,6 +49,10 @@ class AutoRecordState(
         manual = false; autoRec = false; airSince = null; groundSince = 0L; lastTeleTMs = 0L; lastTelemWallMs = 0L
     }
 
+    /** 0.15.6: the AUTOPILOT started the recorder: it behaves like an auto recording (stops after landing), not a manual one.
+     *  (0.15.x bug: it was marked manual, so it ran on after landing until Ryan pressed Record.) */
+    fun autopilotStarted() { manual = false; autoRec = true; groundSince = 0L }
+
     /** The Record button started the recorder: it belongs to the user now. */
     fun manualStarted() { manual = true; autoRec = false }
 

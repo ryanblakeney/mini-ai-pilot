@@ -101,6 +101,15 @@ class MainActivity : AppCompatActivity() {
                 AppLifecycle.Step.STOP_RECORDING -> runCatching { recorder.stop() }
                 AppLifecycle.Step.KICK_UPLOADS -> runCatching { Uploads.kick(applicationContext) }
             }
+            // 0.15.6: a swipe-away used to leave the process (and the DJI SDK) alive under FlightService, so reopening reused a
+            // half-dead link with NO video (11-18, Ryan had to Force stop). Now: aircraft already released above, recording
+            // closed, uploads handed to the network job -> end the process so the next open is a clean start.
+            runCatching { Uploads.schedule(applicationContext, 0L) }
+            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                Diag.d("bg", "swiped away: process exits for a clean next start (uploads continue via the network job)")
+                runCatching { FlightService.end(applicationContext) }
+                android.os.Process.killProcess(android.os.Process.myPid())
+            }, 1500)
         }
         FlightService.status = { if (awaitingTakeoff) "taking off…" else if (pilot.mode == Mode.ROUTE) "ROUTE wp ${pilot.routeIndex + 1}/${navPlan?.waypoints?.size ?: 0}" else "${pilot.mode}" }
         FlightService.stop = { runOnUiThread { takeoffWaitToken++; awaitingTakeoff = false; pilot.stop("STOP (notification)"); pcLink?.stopAll("STOP (notification)") } }
@@ -751,6 +760,25 @@ class MainActivity : AppCompatActivity() {
         set(v) { prefs.edit().putString("apProfile", v.name).apply() }
 
     /** 0.13.18-field: the ONE big AUTOPILOT button -> chooser: profile toggles (one tap) + [Hover here] [Fly a saved route] [Cancel]. */
+    // ---------------- 0.15.6 live upload + video watchdog ----------------
+    private var lastVideoBytes = 0L; private var videoStallSince = 0L; private var videoRetries = 0; private var lastVideoRetryMs = 0L
+    private fun liveAndVideoTick() {
+        if (recorder.recording) Uploads.liveTick(applicationContext, recorder.currentLogFile())
+        val d = dji ?: return
+        if (link !== d || !d.preflightInputs().linkUp) { videoStallSince = 0L; videoRetries = 0; return }
+        val now = System.currentTimeMillis(); val b = d.videoBytes
+        if (b != lastVideoBytes) { lastVideoBytes = b; videoStallSince = 0L; if (videoRetries > 0) { log("video back"); videoRetries = 0 }; return }
+        if (videoStallSince == 0L) { videoStallSince = now; return }
+        // aircraft linked but no video bytes for 5 s: re-attach the video feed (up to 6 tries, 10 s apart), then say so
+        if (now - videoStallSince >= 5000 && now - lastVideoRetryMs >= 10_000 && videoRetries < 6) {
+            lastVideoRetryMs = now; videoRetries++
+            log("no video for ${(now - videoStallSince) / 1000}s - reconnecting the video (try $videoRetries)")
+            recorder.event("video-retry", videoRetries.toString())
+            d.reattachVideo(if (tex.isAvailable) tex.surfaceTexture else null, tex.width, tex.height)
+            if (videoRetries == 6) blockedDialog("No video from the aircraft", listOf("The app tried 6 times. Unplug the phone from the remote for 5 s and plug it back in; if that fails, restart the remote and the aircraft."))
+        }
+    }
+
     // ---------------- 0.15.2 PRE-FLIGHT checks ----------------
     private var checksRefresh: (() -> Unit)? = null
     private fun updateChecks() {
@@ -857,7 +885,7 @@ class MainActivity : AppCompatActivity() {
             val restart = recorder.recording && !recorder.framesWanted
             prefs.edit().putBoolean("recframes", true).apply(); recorder.framesWanted = true
             if (restart) { recorder.stop(); autoRecState.manualStopped() }
-            if (!recorder.recording) { recorder.start(); autoRecState.manualStarted() }
+            if (!recorder.recording) { recorder.start(); autoRecState.autopilotStarted() }   // 0.15.6: stops itself after landing
             recorder.event("real-flight", "armed (autopilot ${c.name}, ${apProfile.name})")
             realHandler.removeCallbacks(realTick); realHandler.postDelayed(realTick, 500)
         }
@@ -1004,7 +1032,7 @@ class MainActivity : AppCompatActivity() {
         setStatus("${l.name}: starting")
         l.connect()
         statusTv.postDelayed(object : Runnable { override fun run() {
-            if (link === l) { autoRecState.watchdog(); updateAnnunciator(); updateChecks(); setStatus("${l.name}: ${l.status}" + if (hud == null) "   mode ${pilot.mode}" else ""); updateMapRouteUi(); statusTv.postDelayed(this, 1000) } } }, 1000)
+            if (link === l) { autoRecState.watchdog(); updateAnnunciator(); updateChecks(); liveAndVideoTick(); setStatus("${l.name}: ${l.status}" + if (hud == null) "   mode ${pilot.mode}" else ""); updateMapRouteUi(); statusTv.postDelayed(this, 1000) } } }, 1000)
     }
 
     // TRK-1: EMA of aircraft angular rates (~500 ms window) fed to the perception thread: CameraMotion uses it as the

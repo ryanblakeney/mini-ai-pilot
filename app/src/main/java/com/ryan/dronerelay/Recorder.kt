@@ -54,6 +54,9 @@ class Recorder(private val ctx: Context, private val onLog: (String) -> Unit,
         Uploads.active = UploadQueue.Active(f.name, base)    // the queue never touches files that are still being written
     }
 
+    /** 0.15.6 LIVE upload: the log being written right now, flushed so a snapshot carries everything so far (null when idle). */
+    fun currentLogFile(): File? = synchronized(this) { if (!recording) null else { runCatching { w?.flush() }; file } }
+
     fun stop() {
         // Drain the frame worker FIRST (outside the Recorder lock: its lines come back through line(),
         // which takes this same lock) so its counters are final before the summary line.

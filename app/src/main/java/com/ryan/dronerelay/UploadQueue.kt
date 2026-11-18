@@ -30,6 +30,8 @@ class UploadQueue(
     private val clock: () -> Long = { System.currentTimeMillis() },
     private val retryDelaysMs: List<Long> = listOf(1_000L, 4_000L),
     private val logEveryMs: Long = 10_000L,
+    /** 0.15.6 LIVE: frames of the recording in progress go up too once they are this old (fully written). 0 = old behaviour. */
+    private val liveSettleMs: Long = 0L,
 ) {
     companion object {
         const val MANIFEST = ".uploaded"
@@ -63,9 +65,12 @@ class UploadQueue(
         val okLogs = confirmedLogs()
         flightsDir.listFiles()?.filter { it.isFile && it.name.endsWith(".jsonl") && it.name != active.logName && it.name !in okLogs }
             ?.sortedBy { it.name }?.forEach { out += Item(Kind.LOG, it.nameWithoutExtension, it) }
-        framesRoot.listFiles()?.filter { it.isDirectory && it.name != active.frameBase }?.sortedBy { it.name }?.forEach { d ->
+        val now = clock()
+        framesRoot.listFiles()?.filter { it.isDirectory && (it.name != active.frameBase || liveSettleMs > 0) }?.sortedBy { it.name }?.forEach { d ->
             val done = confirmedFrames(d)
-            d.listFiles()?.filter { it.isFile && it.name.endsWith(".jpg") && it.name !in done && it.length() > 0 }?.sortedBy { it.name }
+            val live = d.name == active.frameBase
+            d.listFiles()?.filter { it.isFile && it.name.endsWith(".jpg") && it.name !in done && it.length() > 0 &&
+                    (!live || now - it.lastModified() >= liveSettleMs) }?.sortedBy { it.name }
                 ?.forEach { out += Item(Kind.FRAME, d.name, it) }
         }
         return out

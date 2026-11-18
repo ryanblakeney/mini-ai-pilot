@@ -206,6 +206,15 @@ class DjiLink(private val ctx: Context) : FlightLink {
         altM = alt, lat = lat, lon = lon, flying = flying, simConfirmed = simGate.simConfirmed, controlOn = controlOn,
         homeLat = homeLat, homeLon = homeLon)
 
+    /** 0.15.6: aircraft linked but no video bytes: re-register the video listener and rebuild the decoder on the current surface. */
+    fun reattachVideo(st: SurfaceTexture?, w: Int, h: Int) {
+        runCatching {
+            VideoFeeder.getInstance()?.primaryVideoFeed?.let { feed -> runCatching { feed.removeVideoDataListener(videoListener) }; feed.addVideoDataListener(videoListener) }
+            if (st != null && w > 0 && h > 0) setPreviewSurface(st, w, h) else useOffscreenSurface()
+            log("video re-attached")
+        }.onFailure { log("video re-attach failed: ${it.javaClass.simpleName}: ${it.message}") }
+    }
+
     /** 0.15.2: the PRE-FLIGHT snapshot (all readings at one instant). */
     fun preflightInputs(now: Long = System.currentTimeMillis()): Preflight.PfInputs {
         val up = fc() != null && lastState != null && lastTelemMs > 0 && now - lastTelemMs < 3000
