@@ -687,7 +687,7 @@ class MainActivity : AppCompatActivity() {
         camRateT0 = now
         if (dt <= 0.0 || dt > 2.0) { camRateYaw = t.yaw; camRatePitch = t.gimbalPitch; return }
         var dyaw = t.yaw - camRateYaw
-        if (dyaw > 180.0) dyaw -= 360.0; if (dyaw < -180.0) dyaw += 360.0
+        dyaw -= 360.0 * Math.round(dyaw / 360.0)
         val a = dt / (dt + 0.5)                                                   // ~500 ms EMA time constant
         camYawRate += (dyaw / dt - camYawRate) * a
         camPitchRate += ((t.gimbalPitch - camRatePitch) / dt - camPitchRate) * a

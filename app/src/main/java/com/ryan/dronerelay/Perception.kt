@@ -217,7 +217,7 @@ class PerceptionEngine(private val ctx: Context, private val onLog: (String) -> 
     @Volatile private var depth: DepthEstimator? = null
     @Volatile private var reid: ReIdNet? = null
     private val camGate = ReIdAppearanceGate(null)
-    private var prevGray: Pair<CameraMotion.Gray, Long>? = null       // camera motion between processed frames (gray + frame tMs)
+    @Volatile private var prevGray: Pair<CameraMotion.Gray, Long>? = null       // camera motion between processed frames (gray + frame tMs); written by perception thread AND resetTracks() from UI thread
     /** Telemetry angular rates (deg/s, EMA-smoothed in MainActivity ~500 ms): the no-texture fallback prior for CameraMotion. */
     @Volatile var yawRateDegS = 0.0
     @Volatile var gimbalPitchRateDegS = 0.0
