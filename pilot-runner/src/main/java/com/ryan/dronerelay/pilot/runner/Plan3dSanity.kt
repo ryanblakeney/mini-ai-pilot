@@ -119,6 +119,11 @@ fun plan3dPlanConfig(planContactM: Float = 0.35f): PlanConfig = PlanConfig(
     // commands and the v=0.4 primitive ramp commits ~0.33 m/s, so every twin/eval/replay path
     // must floor committed motion to 0.4 m/s (see PlanConfig.commitSpeedFloorMps).
     commitSpeedFloorMps = 0.4f,
+    // FIX 15 (t_bd5a3add class B1): per-sample backup grace — the live smoke27/seed5022
+    // mid-route mixed-paint-edge starvation happens under THIS eval config; the frozen pilot
+    // wall pins the plain PlanConfig() semantics (see PlanConfig.backupPerSampleGrace), so the
+    // arm is opted in HERE rather than by default.
+    backupPerSampleGrace = true,
 )
 
 /**

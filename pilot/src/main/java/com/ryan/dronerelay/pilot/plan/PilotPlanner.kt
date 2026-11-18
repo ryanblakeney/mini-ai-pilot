@@ -192,6 +192,9 @@ class PilotPlanner(
         // — the Plan3dRouteCorridorEscapeTest box_contact class). Evidence: sample the ring at
         // radius POSE_BACKUP_GRACE-0.05; a majority-UNKNOWN ring is blind fog by construction.
         val poseRingFog = backupGraceOn && poseRingIsBlindFog(state.north, state.east, state.down, nowMs)
+        // FIX 15 (cfg.backupPerSampleGrace): the same per-sample UNKNOWN-only grace WITHOUT the
+        // ring-majority eligibility, at any pose — mid-route mixed-paint edges (smoke27 class B1).
+        val perSampleGraceOn = cfg.backupPerSampleGrace
         // A cell-list OCC hit within pathMargin of the START CELL CENTRE cannot veto motion:
         // that inflation bubble is centered where the drone already provably flies, and every
         // primitive's list contains it — so a pose whose centre sits exactly on the (inclusive)
@@ -430,7 +433,8 @@ class PilotPlanner(
             // so grace ON never commits anything grace OFF would have rejected on speed. OFF
             // (|| short-circuit and the backupGraceOn ? baseCap branch) is byte-identical frozen.
             val backupOk = backup.backupSafe(grid, pc.north, pc.east, pc.down, vn, ve, vD, nowMs) ||
-                (poseRingFog && backupSafePoseGraced(pc, vn, ve, state.north, state.east, state.down, nowMs))
+                (poseRingFog && backupSafePoseGraced(pc, vn, ve, state.north, state.east, state.down, nowMs)) ||
+                (perSampleGraceOn && backupSafePerSampleGraced(pc, vn, ve, state.north, state.east, state.down, nowMs))
             if (!backupOk) {
                 rejBackup++
                 if (lastBackupFailPC == null) {
@@ -440,9 +444,11 @@ class PilotPlanner(
                 continue
             }
             val baseCap = backup.maxSafeSpeed(grid, pc.north, pc.east, pc.down, state.yawDeg, nowMs)
-            val speedCap = if (backupGraceOn)
-                max(baseCap, maxSafeSpeedPoseGraced(pc, state.yawDeg, state.north, state.east, state.down, nowMs))
-            else baseCap
+            val speedCap = when {
+                backupGraceOn -> max(baseCap, maxSafeSpeedPoseGraced(pc, state.yawDeg, state.north, state.east, state.down, nowMs))
+                perSampleGraceOn -> max(baseCap, maxSafeSpeedGraced(pc, state.yawDeg, state.north, state.east, state.down, nowMs, BACKUP_OFFENDER_GRACE_M))
+                else -> baseCap
+            }
             if (hypot(vn.toDouble(), ve.toDouble()) > speedCap) { rejSpeed++; continue }
 
             // FIX 2: a commit clears the stall clock only when it witnesses progress on the
@@ -720,7 +726,21 @@ class PilotPlanner(
      * (a permissive map + an always-false fake checker stays always-false — frozen semantics).
      */
     private fun backupSafePoseGraced(commit: RoutePoint, velN: Float, velE: Float,
-                                     poseN: Float, poseE: Float, poseD: Float, nowMs: Long): Boolean {
+                                     poseN: Float, poseE: Float, poseD: Float, nowMs: Long): Boolean =
+        backupSafeGraced(commit, velN, velE, poseN, poseE, poseD, nowMs, POSE_BACKUP_GRACE)
+
+    /**
+     * FIX 15 (cfg.backupPerSampleGrace): the FIX 12 graced verdict applied at ANY pose with the
+     * per-sample cap BACKUP_OFFENDER_GRACE_M instead of the 0.5 m ring radius — UNKNOWN-only
+     * offenders within 0.6 m of the current pose are excused without requiring the ring-majority
+     * blind-fog eligibility (see PlanConfig.backupPerSampleGrace for the smoke27 evidence).
+     */
+    private fun backupSafePerSampleGraced(commit: RoutePoint, velN: Float, velE: Float,
+                                          poseN: Float, poseE: Float, poseD: Float, nowMs: Long): Boolean =
+        backupSafeGraced(commit, velN, velE, poseN, poseE, poseD, nowMs, BACKUP_OFFENDER_GRACE_M)
+
+    private fun backupSafeGraced(commit: RoutePoint, velN: Float, velE: Float,
+                                 poseN: Float, poseE: Float, poseD: Float, nowMs: Long, cap: Float): Boolean {
         val v = hypot(velN.toDouble(), velE.toDouble())
         val d = v * cfg.latencyS.toDouble() + v * v / (2.0 * cfg.brakeAccel.toDouble())
         val ux = if (v <= 1e-9) 0.0 else velN / v
@@ -731,7 +751,7 @@ class PilotPlanner(
             val t = if (d <= 1e-6) 0.0 else minOf(d, s * 0.1)
             val sn = commit.north + (t * ux).toFloat()
             val se = commit.east + (t * ue).toFloat()
-            when (backupSampleVerdict(sn, se, commit.down, poseN, poseE, poseD, nowMs)) {
+            when (backupSampleVerdict(sn, se, commit.down, poseN, poseE, poseD, nowMs, cap)) {
                 SAMPLE_FATAL -> return false
                 SAMPLE_GRACED -> gracedOffenders = true
             }
@@ -747,7 +767,7 @@ class PilotPlanner(
      * FATAL = an OCCUPIED centre in the disc, or an UNKNOWN violation on a sample beyond it.
      */
     private fun backupSampleVerdict(sn: Float, se: Float, down: Float,
-                                    poseN: Float, poseE: Float, poseD: Float, nowMs: Long): Int {
+                                    poseN: Float, poseE: Float, poseD: Float, nowMs: Long, cap: Float): Int {
         val cell = cfg.cell
         val ci = floor(sn / cell).toInt()
         val cj = floor(se / cell).toInt()
@@ -760,7 +780,7 @@ class PilotPlanner(
                 if (cs == CellState.FREE) continue
                 if (cs == CellState.OCCUPIED) return SAMPLE_FATAL
                 val dn = sn - poseN; val de = se - poseE; val dd = down - poseD
-                if (dn * dn + de * de + dd * dd > POSE_BACKUP_GRACE * POSE_BACKUP_GRACE) return SAMPLE_FATAL
+                if (dn * dn + de * de + dd * dd > cap * cap) return SAMPLE_FATAL
                 verdict = SAMPLE_GRACED
             }
         }
@@ -778,7 +798,15 @@ class PilotPlanner(
      * grace OFF (only more permissive around the ring), and UNKNOWN is never graced beyond it.
      */
     private fun maxSafeSpeedPoseGraced(commit: RoutePoint, headingDeg: Float,
-                                       poseN: Float, poseE: Float, poseD: Float, nowMs: Long): Float {
+                                       poseN: Float, poseE: Float, poseD: Float, nowMs: Long): Float =
+        maxSafeSpeedGraced(commit, headingDeg, poseN, poseE, poseD, nowMs, POSE_BACKUP_GRACE)
+
+    /**
+     * FIX 15: same walk with the per-sample cap as the grace radius (see
+     * [backupSafePerSampleGraced]); consumed only as a floor RAISE over the frozen cap.
+     */
+    private fun maxSafeSpeedGraced(commit: RoutePoint, headingDeg: Float,
+                                   poseN: Float, poseE: Float, poseD: Float, nowMs: Long, cap: Float): Float {
         val rad = Math.toRadians(headingDeg.toDouble())
         val ux = cos(rad)
         val ue = sin(rad)
@@ -792,7 +820,7 @@ class PilotPlanner(
             if (cs != CellState.FREE) {
                 if (cs == CellState.OCCUPIED) return 0f
                 val dn = qn - poseN; val de = qe - poseE; val dd = commit.down - poseD
-                if (dn * dn + de * de + dd * dd > POSE_BACKUP_GRACE * POSE_BACKUP_GRACE) {
+                if (dn * dn + de * de + dd * dd > cap * cap) {
                     free = t
                     break
                 }
@@ -831,6 +859,12 @@ class PilotPlanner(
          * MAP-1 can never paint; same radius as FIX 11a, own name for clarity of the two rules).
          */
         const val POSE_BACKUP_GRACE = FIRST_SLICE_POSE_GRACE
+        /**
+         * FIX 15 (cfg.backupPerSampleGrace): per-sample offender cap (m) for the mixed-paint-edge
+         * backup grace — the live smoke27/seed5022 offender histogram maxes at 0.60 m (102/126
+         * candidates; 0.5 m reaches only 66), see PlanConfig.backupPerSampleGrace.
+         */
+        const val BACKUP_OFFENDER_GRACE_M = 0.6f
         /** FIX 12: [backupSampleVerdict] verdicts — clean / graced ring violation / fatal violation. */
         const val SAMPLE_CLEAN = 0
         const val SAMPLE_GRACED = 1

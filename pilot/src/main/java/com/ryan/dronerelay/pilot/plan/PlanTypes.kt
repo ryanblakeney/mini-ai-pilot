@@ -113,6 +113,35 @@ data class PlanConfig(
      */
     val backupPoseGrace: Boolean = true,
     /**
+     * FIX 15 (t_bd5a3add class B1, smoke27/seed5022 mid-route backup-braking starvation): the
+     * FIX 12 grace is ring-majority-ELIGIBLE only (poseRingIsBlindFog), but live froze at ~2.5 m
+     * off spawn whose pose ring was half-painted (console disk=FFFUUFUUU = 3/8 UNKNOWN at the
+     * ring probe): grace OFF there, and EVERY candidate's braking line crossed the in-band
+     * UNKNOWN edge just beyond the painted area (rejBackup 24-27/tick of ~40 survivors for 11 s,
+     * gt_min >= 1.6 m the whole time — nothing was actually near the drone). When true the backup
+     * grace applies at ANY pose as a PER-SAMPLE rule: a candidate whose braking line fails plain
+     * backupSafe ONLY on UNKNOWN offenders lying within BACKUP_OFFENDER_GRACE_M = 0.6 m of the
+     * CURRENT pose passes the graced arm (the ring MAP-1 structurally cannot paint is
+     * camera-mount-bound ~0.5 m and the braking line always starts inside it); OCCUPIED offenders
+     * stay fatal, UNKNOWN beyond 0.6 m stays fatal (the corridor-escape crash class keeps its
+     * lookable-fog rejection — its offender sits beyond the cap), and the arm only ever RELAXES
+     * (a fully-clean recomputation is not eligible; an injected checker's false without
+     * UNKNOWN-only in-cap offenders behind it stays false). The speed gate gets the same walk
+     * with the 0.6 m skip, consumed as a floor RAISE max(baseCap, gracedCap). OFF keeps the
+     * byte-identical FIX 12 ring-eligibility path. Evidence: smoke27 seed5022 offender histogram
+     * — 102 of 126 motion candidates UNKNOWN-only-salvageable, max offender sample distance
+     * <= 0.60 m (66 of them already <= 0.5 m = the FIX 12 gap of 36 candidates the ring rule
+     * could never reach); see Plan3dSmoke27BackupStarveTest.
+     *
+     * DEFAULT FALSE by construction: the frozen wall (Plan3dFix11GraceAndFloorTest
+     * .graceDoesNotLeakIntoBackup, Plan3dFix12BackupGraceTest.graceOffSameGridStillStarves,
+     * Plan3dRouteCorridorEscapeTest) all build plain PlanConfig() instances and pin the
+     * frozen UNKNOWN-is-unsafe backup semantics — an ON default would silently relax those
+     * pins. The eval/runner wiring (plan3dPlanConfig, Plan3dSanity) opts IN, which is where
+     * the live smoke27 class B1 starvation occurs.
+     */
+    val backupPerSampleGrace: Boolean = false,
+    /**
      * FIX 14 (t_bd5a3add, eval_full2 GT_VIOLATION / stuck class): the blind-band veto. When true
      * AND crashContactM > 0, a committed candidate's FULL polyline AND its backup braking line may
      * contain no sampled point further than BlindBandVeto.BAND_HALF_M (0.75 m) vertically from the
