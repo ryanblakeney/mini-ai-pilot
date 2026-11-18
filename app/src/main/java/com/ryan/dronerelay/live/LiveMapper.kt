@@ -5,6 +5,7 @@ import com.ryan.dronerelay.parallax.Intrinsics
 import com.ryan.dronerelay.parallax.Parallax
 import com.ryan.dronerelay.parallax.ParallaxPoint
 import com.ryan.dronerelay.parallax.PoseSample
+import com.ryan.dronerelay.Diag
 import com.ryan.dronerelay.Telemetry
 import com.ryan.dronerelay.pilot.map.CameraRays
 import com.ryan.dronerelay.pilot.map.DepthFrame
@@ -86,6 +87,7 @@ class LiveMapper(
     private class Snap(val tMs: Long, val disp: FloatArray, var done: Boolean = false)
     private val snaps = ArrayList<Snap>()
     private val gray = ArrayDeque<GrayFrame>()
+    private var lastParallaxErrLogMs = 0L
     private var lastPlanMs = Long.MIN_VALUE / 2; private var lastSnapMs = Long.MIN_VALUE / 2   // /2: tMs - MIN_VALUE would overflow
     @Volatile var lastDecision: ShadowDecision? = null; private set
     @Volatile var lastUpdate: LiveUpdate? = null; private set
@@ -223,7 +225,13 @@ class LiveMapper(
             snap = s
         }
         val t0 = nanos()
-        val pts = runCatching { parallax.points(frames, poses, intr) }.getOrDefault(emptyList())
+        // never fatal, but never silent either: 0.15.5-0.15.7 swallowed an Android-only NPE here forever (runCatching hid
+        // it from the LiveMap thread's log). Throttled to one line per 30 s so a dead estimator cannot spam the log sink.
+        val pts = try { parallax.points(frames, poses, intr) } catch (t: Throwable) {
+            if (nowMs - lastParallaxErrLogMs >= 30_000) { lastParallaxErrLogMs = nowMs
+                try { Diag.d("live", "parallax error: ${t.javaClass.simpleName}: ${t.message}") } catch (_: Throwable) {} }   // inner catch: no android Log on the bare JVM test runtime
+            emptyList()
+        }
         val pairs = ArrayList<DispPair>()
         val sx = cfg.depthW.toFloat() / cfg.grayW; val sy = cfg.depthH.toFloat() / cfg.grayH
         for (p in pts) {

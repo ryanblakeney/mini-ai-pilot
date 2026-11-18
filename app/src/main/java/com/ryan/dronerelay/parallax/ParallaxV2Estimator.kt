@@ -139,7 +139,7 @@ class ParallaxV2Estimator : ParallaxEstimator {
         try {
             return estimateInner(frames, poses, intrinsics)
         } finally {
-            if (System.getProperty("parallax2.timing").isNotBlank()) {
+            if ((System.getProperty("parallax2.timing") ?: "").isNotBlank()) {
                 val ms = (System.nanoTime() - tStart) / 1_000_000.0
                 println("PARALLAX2 timing: estimate() over ${frames.size} frames took %.1f ms".format(ms))
             }
@@ -161,7 +161,7 @@ class ParallaxV2Estimator : ParallaxEstimator {
         // ---- step 3 first: integrated-velocity baseline length ----
         val disp = integrateVelocity(poses, frames.first().tSec, frames.last().tSec)
         val baselineLen = norm3(disp)
-        if (System.getProperty("parallax2.debug").isNotBlank()) {
+        if ((System.getProperty("parallax2.debug") ?: "").isNotBlank()) {
             println("PARALLAX2 step3: integrated baseline L=%.4f m".format(baselineLen))
         }
         if (baselineLen < MIN_BASELINE_M) return emptyList() // hover (+yaw): no translation, no distance
@@ -317,9 +317,9 @@ class ParallaxV2Estimator : ParallaxEstimator {
                     pjit.add(p0jit[oi]); poi.add(oi)
                 }
             }
-            if (System.getProperty("parallax2.debug").isNotBlank()) {
+            if ((System.getProperty("parallax2.debug") ?: "").isNotBlank()) {
                 println("PARALLAX2 step1: raw chains=$rawCount fb+edge survivors=${p1u.size}")
-                if (System.getProperty("parallax2.dumpTracks").isNotBlank()) {
+                if ((System.getProperty("parallax2.dumpTracks") ?: "").isNotBlank()) {
                     java.io.File("/tmp/px2_tracks.tsv").bufferedWriter().use { wr ->
                         for (i in p1u.indices) {
                             wr.write("%.3f\t%.3f\t%.3f\t%.3f%n".format(p1u[i], p1v[i], p2u[i], p2v[i]))
@@ -362,7 +362,7 @@ class ParallaxV2Estimator : ParallaxEstimator {
                             val rArr = DoubleArray(9); rMat.get(0, 0, rArr)
                             val tArr = DoubleArray(3); tMat.get(0, 0, tArr)
                             val tn = norm3(tArr)
-                            if (System.getProperty("parallax2.debug").isNotBlank()) {
+                            if ((System.getProperty("parallax2.debug") ?: "").isNotBlank()) {
                                 println("PARALLAX2 step2: essential inliers=$inl floor=$ESSENTIAL_MIN_INLIERS")
                                 println("PARALLAX2 step2: essential t=${tArr.joinToString { "%.4f".format(it) }}")
                                 println("PARALLAX2 step2: essential R=${rArr.joinToString { "%.3f".format(it) }}")
@@ -375,7 +375,7 @@ class ParallaxV2Estimator : ParallaxEstimator {
                                 val cosA = ((rArr[0] + rArr[4] + rArr[8] - 1.0) / 2.0)
                                     .coerceIn(-1.0, 1.0)
                                 val angleDeg = Math.toDegrees(Math.acos(cosA))
-                                if (System.getProperty("parallax2.debug").isNotBlank()) {
+                                if ((System.getProperty("parallax2.debug") ?: "").isNotBlank()) {
                                     println("PARALLAX2 step2: essential angle=%.1f deg".format(angleDeg))
                                 }
                                 if (tn > 1e-9 && angleDeg <= ESSENTIAL_MAX_ANGLE_DEG) {
@@ -414,7 +414,7 @@ class ParallaxV2Estimator : ParallaxEstimator {
                 } finally {
                     eMat?.release()
                 }
-                if (used && System.getProperty("parallax2.forceFallback").toBoolean()) {
+                if (used && (System.getProperty("parallax2.forceFallback") ?: "").toBoolean()) {
                     println("PARALLAX2 step2: forceFallback knob active, dropping essential pose")
                     used = false
                     inlIdx = null
@@ -428,7 +428,7 @@ class ParallaxV2Estimator : ParallaxEstimator {
                     // yaw cancels in the warp — only its translation matters.
                     rRel = doubleArrayOf(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
                     dirCam = mulVec3(rcams.first(), normalize3(disp)).map { -it }.toDoubleArray()
-                    if (System.getProperty("parallax2.debug").isNotBlank()) {
+                    if ((System.getProperty("parallax2.debug") ?: "").isNotBlank()) {
                         println("PARALLAX2 step2: FELL BACK to pose-stream pose (alg A)")
                         println("PARALLAX2 step2: fallback t_grid_dir=${dirCam.joinToString { "%.4f".format(it) }}")
                     }
@@ -497,10 +497,10 @@ class ParallaxV2Estimator : ParallaxEstimator {
                     if (conf <= 0.0) { nConf0++; continue } // FOE / zero lateral baseline
                     out.add(ParallaxPoint(p1u[i], p1v[i], dist, conf, bandOf(dist)))
                 }
-                if (System.getProperty("parallax2.debug").isNotBlank()) {
+                if ((System.getProperty("parallax2.debug") ?: "").isNotBlank()) {
                     val nb = out.count { it.band == DistanceBand.NEAR_1_2 }
                     println("PARALLAX2 step4: points=${out.size} (near-band $nb) drop[w=$nW behind=$nBehind far=$nFar conf0=$nConf0]")
-                    if (System.getProperty("parallax2.dumpTracks").isNotBlank()) {
+                    if ((System.getProperty("parallax2.dumpTracks") ?: "").isNotBlank()) {
                         java.io.File("/tmp/px2_final.tsv").bufferedWriter().use { wr ->
                             for (q in out) wr.write("%.3f\t%.3f\t%.4f\t%.4f%n".format(q.u, q.v, q.distM, q.confidence))
                         }
@@ -559,7 +559,7 @@ class ParallaxV2Estimator : ParallaxEstimator {
                         )
                     }
                     out.addAll(filled)
-                    if (System.getProperty("parallax2.debug").isNotBlank()) {
+                    if ((System.getProperty("parallax2.debug") ?: "").isNotBlank()) {
                         println("PARALLAX2 step4b: hole-filled ${filled.size}")
                     }
                 }
