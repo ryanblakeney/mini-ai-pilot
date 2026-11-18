@@ -98,9 +98,9 @@ class TacticalHud(ctx: Context) : View(ctx) {
         boresight(c, w / 2, h / 2)
         if (t != null) {
             val hs = kotlin.math.hypot(t.velN, t.velE).toFloat()
-            vTape(c, dp(18f), midY, min(dp(150f), bandBot - bandTop), hs, 1f, 2, "SPD", "m/s", left = true, vmin = 0f)
-            vTape(c, w - dp(18f), midY, min(dp(150f), bandBot - bandTop), t.altM.toFloat(), 1f, 5, "ALT", "m", left = false)
-            text(c, String.format(Locale.US, "V/S %+.1f", -t.velD), w - dp(18f), midY + min(dp(150f), bandBot - bandTop) / 2 + dp(14f), num, Paint.Align.RIGHT)
+            vTape(c, dp(18f), midY, min(dp(150f), bandBot - bandTop), Units.mph(hs.toDouble()).toFloat(), 1f, 5, "SPD", "mph", left = true, vmin = 0f)
+            vTape(c, w - dp(18f), midY, min(dp(150f), bandBot - bandTop), Units.ft(t.altM).toFloat(), 2f, 5, "ALT", "ft", left = false)
+            text(c, "V/S " + Units.vspeed(-t.velD), w - dp(18f), midY + min(dp(150f), bandBot - bandTop) / 2 + dp(14f), num, Paint.Align.RIGHT)
         }
         val tgt = tracks.firstOrNull { it.id == targetId }
         val heading = t?.yaw?.toFloat() ?: Float.NaN
@@ -248,7 +248,7 @@ class TacticalHud(ctx: Context) : View(ctx) {
         val rows = listOf(
             String.format(Locale.US, "#%d %s", tg.id, Classes.name(tg.cls).uppercase()),
             String.format(Locale.US, "RNG %s", if (tg.rangeM.isNaN()) "--" else "${(tg.rangeM * Range.FT).toInt()} ft"),
-            String.format(Locale.US, "CLS %s", if (closure.isNaN()) "--" else String.format(Locale.US, "%+.1f m/s", closure)),
+            String.format(Locale.US, "CLS %s", if (closure.isNaN()) "--" else Units.vspeed(closure.toDouble())),
             String.format(Locale.US, "BRG %s  ELV %+.0f°", if (bearing.isNaN()) "---" else String.format(Locale.US, "%03.0f°", bearing), elev),
             String.format(Locale.US, "ID  %s", if (tg.idScore.isNaN()) "--" else "${(tg.idScore * 100).toInt().coerceIn(0, 100)}% match"),
         )
@@ -312,7 +312,7 @@ class TacticalHud(ctx: Context) : View(ctx) {
         }
         c.restore()
         small.textAlign = Paint.Align.LEFT; c.drawText("TOP VIEW", r.left + dp(6f), r.bottom - dp(5f), small)
-        small.textAlign = Paint.Align.RIGHT; c.drawText(String.format(Locale.US, "%.0f m", extent), r.right - dp(6f), r.bottom - dp(5f), small)
+        small.textAlign = Paint.Align.RIGHT; c.drawText(Units.dist(extent.toDouble()), r.right - dp(6f), r.bottom - dp(5f), small)
         small.textAlign = Paint.Align.CENTER; c.drawText("N", r.centerX(), r.top + dp(11f), small)
     }
 }

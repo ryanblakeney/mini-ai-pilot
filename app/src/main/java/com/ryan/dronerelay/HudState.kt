@@ -61,7 +61,7 @@ object HudState {
             else if (t.batteryPct in 0..BATT_WARN) out += HudAlert(AlertLevel.WARN, "BATTERY ${t.batteryPct}%")
             if (t.sats < minSats) out += HudAlert(AlertLevel.WARN, "WEAK GPS · ${t.sats} sats")
             if (homeDistM != null && fenceM > 0 && homeDistM > 0.85 * fenceM)
-                out += HudAlert(if (homeDistM >= fenceM) AlertLevel.DANGER else AlertLevel.WARN, "FENCE ${homeDistM.toInt()}/${fenceM.toInt()} m")
+                out += HudAlert(if (homeDistM >= fenceM) AlertLevel.DANGER else AlertLevel.WARN, "FENCE ${Units.ft(homeDistM).toInt()}/${Units.ft(fenceM.toDouble()).toInt()} ft")
         }
         return out.sortedBy { if (it.level == AlertLevel.DANGER) 0 else 1 }
     }

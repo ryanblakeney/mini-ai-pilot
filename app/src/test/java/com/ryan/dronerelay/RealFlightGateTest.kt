@@ -68,12 +68,12 @@ class RealFlightGateTest {
     @Test fun armAllowed_exactly40Battery() { assertTrue(RealFlightGate().arm(good().copy(batteryPct = 40)).ok) }
     @Test fun armRefused_unknownBattery() { refusedWith(good().copy(batteryPct = -1), "battery") }
     @Test fun armRefused_notFlying() { refusedWith(good().copy(flying = false), "not flying") }
-    @Test fun armRefused_tooLow() { refusedWith(good().copy(altM = 1.4), "below 1.5 m") }
+    @Test fun armRefused_tooLow() { refusedWith(good().copy(altM = 1.4), "below 5 ft") }
     @Test fun armAllowed_exactly1p5m() { assertTrue(RealFlightGate().arm(good().copy(altM = 1.5)).ok) }
     @Test fun armAllowed_ryansHoverHeight2m() { assertTrue(RealFlightGate().arm(good().copy(altM = 2.0)).ok) }
     @Test fun armAllowed_high_noCeiling() { assertTrue(RealFlightGate().arm(good().copy(altM = 45.0)).ok) }   // 0.13.18: DJI max height is the backstop
     @Test fun armRefused_homeNotAPosition() { refusedWith(good().copy(homeLat = 0.0, homeLon = 0.0), "home") }
-    @Test fun armRefused_nanAltitude() { refusedWith(good().copy(altM = Double.NaN), "below 1.5 m") }
+    @Test fun armRefused_nanAltitude() { refusedWith(good().copy(altM = Double.NaN), "below 5 ft") }
     @Test fun armRefused_simulatorRunning() { refusedWith(good().copy(simConfirmed = true), "simulator") }
     @Test fun armRefused_linkDown() { refusedWith(good().copy(linkUp = false), "link") }
     @Test fun armRefused_staleTelemetry() { refusedWith(good().copy(telemMs = T0 - 1500), "telemetry") }

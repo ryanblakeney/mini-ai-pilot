@@ -93,7 +93,7 @@ class ScanRosterTest {
         val r = ScanRoster()
         r.update(listOf(person(0.5f, range = 8.2f)), 34f, 0L)          // bearing 034, known range
         val es = r.update(listOf(person(0.5f, id = 2)), 121f, 50L)     // most recent first, range unknown -> '?'
-        assertEquals("121° ?m  034° 8.2m", ScanRoster.summary(es))
+        assertEquals("121° ?ft  034° 27 ft", ScanRoster.summary(es))
     }
 
     @Test fun summaryIsLocaleIndependent() {
@@ -104,7 +104,7 @@ class ScanRosterTest {
         Locale.setDefault(Locale.GERMANY)                               // German locale would print "8,2m" without Locale.US
         try {
             val s = ScanRoster.summary(es)
-            assertTrue("expected '8.2m' in \"$s\"", s.contains("8.2m"))
+            assertTrue("expected '27 ft' in \"$s\"", s.contains("27 ft"))
             assertFalse("decimal comma leaked: \"$s\"", s.contains("8,2m"))
         } finally { Locale.setDefault(old) }
     }

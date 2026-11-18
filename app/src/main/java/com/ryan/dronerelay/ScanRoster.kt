@@ -90,6 +90,6 @@ class ScanRoster(
     companion object {
         /** Compact status line: 'here: 034° 8.2m  121° 15m  267° ?m' (top entries, '?' = range unknown). */
         fun summary(es: List<ScanRoster.PersonEntry>, top: Int = 3): String =
-            es.take(top).joinToString("  ") { String.format(Locale.US, "%03.0f°", it.bearingDeg) + if (it.rangeM.isNaN()) " ?m" else String.format(Locale.US, " %.1fm", it.rangeM) }
+            es.take(top).joinToString("  ") { String.format(Locale.US, "%03.0f°", it.bearingDeg) + if (it.rangeM.isNaN()) " ?ft" else " " + Units.dist(it.rangeM.toDouble()) }
     }
 }

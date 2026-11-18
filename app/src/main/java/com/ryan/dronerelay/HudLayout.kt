@@ -492,8 +492,8 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
         col.addView(panelRow(flat("-5 ft") { actions.followMinus() }, panelDistTv, flat("+5 ft") { actions.followPlus() }))
         col.addView(panelRow(flat("Calibrate range") { actions.calibrate() }))
         col.addView(header("Fence"))
-        panelFenceTv = shade(TextView(ctx), 13f).apply { gravity = Gravity.CENTER; text = "-- m" }
-        col.addView(panelRow(flat("-5 m") { actions.fenceMinus() }, panelFenceTv, flat("+5 m") { actions.fencePlus() }))
+        panelFenceTv = shade(TextView(ctx), 13f).apply { gravity = Gravity.CENTER; text = "-- ft" }
+        col.addView(panelRow(flat("-16 ft") { actions.fenceMinus() }, panelFenceTv, flat("+16 ft") { actions.fencePlus() }))
         col.addView(header("Display"))
         panelAvoidBtn = flat("Avoid: off") { actions.avoid() }
         panelBoxesBtn = flat("Boxes") { actions.boxes() }

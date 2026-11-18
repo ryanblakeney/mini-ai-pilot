@@ -77,10 +77,10 @@ class RouteEditorTest {
     }
 
     @Test fun timeLabelFormats() {
-        assertEquals("0 m ~ 0:00", RouteEditor.timeLabel(null))
-        assertEquals("0 m ~ 0:00", RouteEditor.timeLabel(RoutePlan("e", emptyList())))
-        assertEquals("0 m ~ 0:05", RouteEditor.timeLabel(RoutePlan("h", listOf(Waypoint(40.0, -80.0, hoverSec = 5)))))
+        assertEquals("0 ft ~ 0:00", RouteEditor.timeLabel(null))
+        assertEquals("0 ft ~ 0:00", RouteEditor.timeLabel(RoutePlan("e", emptyList())))
+        assertEquals("0 ft ~ 0:05", RouteEditor.timeLabel(RoutePlan("h", listOf(Waypoint(40.0, -80.0, hoverSec = 5)))))
         val twoSec = RoutePlan("t", listOf(Waypoint(40.0, -80.0), Waypoint(40.0, -80.0)))
-        assertTrue(RouteEditor.timeLabel(twoSec).endsWith(" m ~ 0:00"))
+        assertTrue(RouteEditor.timeLabel(twoSec).endsWith(" ft ~ 0:00"))
     }
 }

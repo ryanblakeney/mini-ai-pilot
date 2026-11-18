@@ -681,8 +681,8 @@ class MapPage(ctx: Context, private val actions: MapActions) : FrameLayout(ctx) 
         val wp = layer.plan?.waypoints.orEmpty()
         if (selectedWp in wp.indices && !running && !addMode) {
             val w = wp[selectedWp]
-            wpInfoTv.text = "wp ${selectedWp + 1}/${wp.size}  H ${w.heightM.toInt()}m  " +
-                "v%.1fm/s  hover ${w.hoverSec}s".format(w.speedMps) +
+            wpInfoTv.text = "wp ${selectedWp + 1}/${wp.size}  H ${Units.dist(w.heightM.toDouble())}  " +
+                "${Units.speed(w.speedMps.toDouble())}  hover ${w.hoverSec}s" +
                 if (w.type != WaypointType.NORMAL) "  ${w.type}" else ""
             wpStrip.visibility = VISIBLE
         } else wpStrip.visibility = GONE

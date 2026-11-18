@@ -126,7 +126,7 @@ class MapPageRenderTest {
         // editor bar sits above the dock and clear of every dock tile
         val edit = rectOf(mp.editBar)
         assertTrue("edit bar above the dock", edit.bottom <= dock.top)
-        assertTrue("stats label live", mp.statsTv.text.toString().contains(" m ~ "))
+        assertTrue("stats label live", mp.statsTv.text.toString().contains(" ft ~ "))
         assertEquals("STREET", (mp.offlineBtn as HudButton).display().first)   // 0.13.22-field: base-map cycle button
 
         // ---------- per-waypoint editor strip (as opened by long-press) ----------

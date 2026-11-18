@@ -1,5 +1,6 @@
 package com.ryan.dronerelay.live
 
+import com.ryan.dronerelay.Units
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
@@ -85,11 +86,12 @@ class WorldView(ctx: Context, private val snapshot: () -> WorldSnapshot?) : View
         }
         // readouts
         val ob = WorldMath.nearestAhead(cells, nav.north, nav.east, nav.down, nav.yawDeg)
-        val ahead = if (ob == null) "clear 40 m" else "%.1f m ahead  w %.1f  h %.1f (top %+.1f m)".format(ob.distM, ob.widthM, ob.heightM, ob.topAboveAircraftM)
+        val ahead = if (ob == null) "clear ${Units.dist(40.0)}" else "%.0f ft ahead  w %.0f ft  h %.0f ft (top %+.0f ft)".format(
+            Units.ft(ob.distM.toDouble()), Units.ft(ob.widthM.toDouble()), Units.ft(ob.heightM.toDouble()), Units.ft(ob.topAboveAircraftM.toDouble()))   // 0.15.7: US units
         val v = d?.speedMps ?: nav.groundSpeed; val stop = d?.stopDistM ?: ShadowPlanner.stopDistance(v)
         c.drawText("nearest: $ahead", 8f * dens, hh - 7f * dens, txt)
         val verdict = when { d == null -> "planner: -"; d.wouldBrake -> "WOULD BRAKE"; !d.backupSafe -> "no safe backup"; else -> d.behavior.name }
-        c.drawText("v %.1f  stop %.1f m  $verdict".format(v, stop), mapW + 6f * dens, hh - 7f * dens, small)
+        c.drawText("${Units.speed(v.toDouble())}  stop ${Units.dist(stop.toDouble())}  $verdict", mapW + 6f * dens, hh - 7f * dens, small)
         val fit = s.fit
         c.drawText(if (fit == null) "UNSCALED" else "scale n=${fit.n}", 8f * dens, 14f * dens, small)
     }

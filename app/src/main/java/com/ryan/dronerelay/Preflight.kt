@@ -111,5 +111,5 @@ object Preflight {
     }
 
     private fun lvl(l: Int) = if (l >= 0) " (signal level $l)" else ""
-    private fun temp(t: Float) = if (t.isFinite()) ", %.0f°C".format(t) else ""
+    private fun temp(t: Float) = if (t.isFinite()) ", " + Units.temp(t.toDouble()) else ""
 }

@@ -377,7 +377,7 @@ class MainActivity : AppCompatActivity() {
                 if (now - lastDiag >= 2000) { lastDiag = now; Diag.d("route", "take-off watch: alt=%.2f flying=%s | %s".format(t?.altM ?: -1.0, t?.flying, dji?.stateSummary() ?: "-")) }
                 if (t != null && t.flying && t.altM >= 1.0) { if (upSince == 0L) upSince = now } else upSince = 0L
                 when {
-                    upSince != 0L && now - upSince >= 1500 -> { awaitingTakeoff = false; log("route: airborne at %.1f m - starting plan".format(t?.altM ?: 0.0)); next() }
+                    upSince != 0L && now - upSince >= 1500 -> { awaitingTakeoff = false; log("route: airborne at ${Units.dist(t?.altM ?: 0.0)} - starting plan"); next() }
                     now - t0 > 25_000 -> { awaitingTakeoff = false; log("route: take-off did not reach 1 m in 25 s - plan NOT started"); refreshButtons() }
                     else -> h.postDelayed(this, 250)
                 }
@@ -428,8 +428,8 @@ class MainActivity : AppCompatActivity() {
         if (setIfChanged(h.signalTv, sig)) h.signalTv.setTextColor(if (noVideo) android.graphics.Color.rgb(255, 90, 90) else android.graphics.Color.WHITE)
         h.recDotTv.visibility = if (recorder.recording) View.VISIBLE else View.INVISIBLE
         val hs = sqrt(t.velN * t.velN + t.velE * t.velE)
-        val d = if (t.homeSet) "%.0fm".format(homeDistM(t)) else "--"
-        setIfChanged(h.telemTv, String.format(Locale.US, "H %.1fm   D %s   H.S. %.1f   V.S. %+.1f", t.altM, d, hs, -t.velD))   // one line in the top strip
+        val d = if (t.homeSet) Units.dist(homeDistM(t)) else "--"   // 0.15.7: US units on screen
+        setIfChanged(h.telemTv, "H ${Units.dist(t.altM)}   D $d   H.S. ${Units.speed(hs)}   V.S. ${Units.vspeed(-t.velD)}")   // one line in the top strip
         if (h.isPanelOpen) h.diagTv.text = "PC: " + (pcLink?.let { if (it.connected) "connected" + (if (it.engaged) " [ENG]" else "") else "down" } ?: "off") +
             "   link: " + (link?.name ?: "none") + "   " + h.verTv.text
         if (showingMap && pilot.mode != Mode.ROUTE) mapPage?.setStatus(statusTv.text.toString())
@@ -484,7 +484,7 @@ class MainActivity : AppCompatActivity() {
         distTv = TextView(this).apply { textSize = 14f; setTextColor(Color.WHITE); gravity = android.view.Gravity.CENTER }
         root.addView(row(btn("- 5 ft") { setFollowFt(pilot.followFt - 5f) }, distTv, btn("+ 5 ft") { setFollowFt(pilot.followFt + 5f) }, btn("Calibrate range") { calibrateRange() }))
         fenceTv = TextView(this).apply { textSize = 14f; setTextColor(Color.WHITE); gravity = android.view.Gravity.CENTER }
-        root.addView(row(btn("-5 m") { setFence(pilot.fenceM - 5f) }, fenceTv, btn("+5 m") { setFence(pilot.fenceM + 5f) }))
+        root.addView(row(btn("-16 ft") { setFence(pilot.fenceM - 5f) }, fenceTv, btn("+16 ft") { setFence(pilot.fenceM + 5f) }))
         val stop = Button(this).apply {
             text = "STOP  (give control back to the remote)"; textSize = 20f; setTextColor(Color.WHITE); setBackgroundColor(Color.rgb(200, 0, 0))
             setOnClickListener { takeoffWaitToken++; pilot.stop("STOP pressed"); pcLink?.stopAll("STOP pressed") }
@@ -599,11 +599,11 @@ class MainActivity : AppCompatActivity() {
         val h = hud ?: return
         if (!recorder.recording) { h.passTv.visibility = View.GONE; return }
         h.passTv.visibility = View.VISIBLE
-        val sp = if (segCheck.speedMs.isFinite()) "%.1f m/s".format(segCheck.speedMs) else "-- m/s"
+        val sp = Units.speed(segCheck.speedMs)
         val tilt = if (segCheck.tiltDeg.isFinite()) "%.0f\u00b0".format(segCheck.tiltDeg) else "--\u00b0"
         val mode = when { !recorder.framesWanted -> "REC OFF - Settings > Rec frames: tap to SCALE"; !recorder.scaleMode -> "REC-1 (slow) - Settings > Rec frames: tap to SCALE"; else -> "REC SCALE" }
         h.passTv.text = "$mode \u00b7 ${segCheck.passCount} good passes\n" +
-            (if (segCheck.good) "${segCheck.segmentName}: GOOD \u2713  (slow down to start the next)" else "${segCheck.segmentName}: %.0f / 15 m straight".format(segCheck.straightM)) + "  $sp  $tilt"
+            (if (segCheck.good) "${segCheck.segmentName}: GOOD \u2713  (slow down to start the next)" else "${segCheck.segmentName}: %.0f / 50 ft straight".format(Units.ft(segCheck.straightM))) + "  $sp  $tilt"
         h.passTv.setTextColor(when { !recorder.scaleMode || !recorder.framesWanted -> android.graphics.Color.rgb(255, 170, 0); segCheck.good -> android.graphics.Color.rgb(90, 230, 120); else -> android.graphics.Color.WHITE })
     }
     /** 0.15.0-scale: checklist "New segment": resets the run counters (the name stays for editing). */
@@ -617,8 +617,8 @@ class MainActivity : AppCompatActivity() {
         val h = hud ?: return
         if (!h.isPanelOpen) return
         if (!h.segmentNameEt.hasFocus() && h.segmentNameEt.text.toString() != segCheck.segmentName) h.segmentNameEt.setText(segCheck.segmentName)   // 0.15.5
-        h.segDistTv.text = "DISTANCE " + (if (segCheck.distanceM.isFinite()) "%.1f m".format(segCheck.distanceM) else "-- m")
-        h.segSpeedTv.text = "SPEED " + (if (segCheck.speedMs.isFinite()) "%.1f m/s".format(segCheck.speedMs) else "-- m/s")
+        h.segDistTv.text = "DISTANCE " + Units.dist(segCheck.distanceM)
+        h.segSpeedTv.text = "SPEED " + Units.speed(segCheck.speedMs)
         h.segTiltTv.text = "TILT " + (if (segCheck.tiltDeg.isFinite()) "%.0f\u00b0".format(segCheck.tiltDeg) else "--\u00b0")
         h.setSegmentGood(segCheck.good)
     }
@@ -696,7 +696,7 @@ class MainActivity : AppCompatActivity() {
         hud?.panelTacBtn?.text = "HUD: " + if (tac?.enabled_ == true) "ON" else "off"
         trackBtn.text = "Track: " + if (overlay.showTrack) "ON" else "off"
         distTv.text = "Follow at ${pilot.followFt.toInt()} ft"
-        fenceTv.text = "Fence: ${pilot.fenceM.toInt()} m"
+        fenceTv.text = "Fence: ${Units.dist(pilot.fenceM.toDouble())}"
         overlay.postInvalidate()
         rthBtn.text = if (pilot.tele?.goingHome == true) "Cancel return" else "Return home"
         hud?.rthNeedsHold = pilot.tele?.goingHome != true      // starting RTH = hold; cancelling it = one tap
@@ -1010,8 +1010,8 @@ class MainActivity : AppCompatActivity() {
                     tac?.let { th -> th.onTelemetry(t); th.fenceM = pilot.fenceM; th.invalidate() }
                     overlay.roster = if (pilot.mode == Mode.SCAN) pilot.rosterEntries else emptyList()
                     if (hud?.isPanelOpen != false) telemTv?.text = String.format(Locale.US,
-                        "alt %.1f m  v(N,E,D) %.1f %.1f %.1f  yaw %.0f  batt %d%%  gimbal %.0f  sats %d  %s%s\ncmd fwd %.2f right %.2f down %.2f yaw %.0f%s",
-                        t.altM, t.velN, t.velE, t.velD, t.yaw, t.batteryPct, t.gimbalPitch, t.sats, if (t.flying) "FLYING" else "on ground", if (t.goingHome) " RTH" else "",
+                        "alt %.0f ft  v(N,E,D) %.1f %.1f %.1f mph  yaw %.0f  batt %d%%  gimbal %.0f  sats %d  %s%s\ncmd fwd %.2f right %.2f down %.2f m/s yaw %.0f%s",
+                        Units.ft(t.altM), Units.mph(t.velN), Units.mph(t.velE), Units.mph(t.velD), t.yaw, t.batteryPct, t.gimbalPitch, t.sats, if (t.flying) "FLYING" else "on ground", if (t.goingHome) " RTH" else "",
                         pilot.lastCmd.fwd, pilot.lastCmd.right, pilot.lastCmd.down, pilot.lastCmd.yawRate,
                         dji?.let { "   video ${it.videoPackets}" } ?: "")
                     updateFlyChrome(t)

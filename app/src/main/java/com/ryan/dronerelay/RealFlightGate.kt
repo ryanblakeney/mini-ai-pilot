@@ -98,7 +98,7 @@ class RealFlightGate {
             if (i.batteryPct < 0) why += "Battery level unknown"
             else if (i.batteryPct < MIN_BATT_ARM) why += "Battery ${i.batteryPct}% - need $MIN_BATT_ARM%"
             if (!i.flying) why += "Aircraft is not flying - take off by remote first"
-            if (!finite(i.altM) || i.altM < MIN_ARM_ALT_M) why += "Aircraft is below ${MIN_ARM_ALT_M} m - climb a little higher by remote (about 3-5 m)"
+            if (!finite(i.altM) || i.altM < MIN_ARM_ALT_M) why += "Aircraft is below ${Units.dist(MIN_ARM_ALT_M)} - climb a little higher by remote (about 10-15 ft)"
             if (!validPos(i.lat, i.lon)) why += "No valid GPS position"
         } catch (t: Throwable) { why += "internal error: ${t.javaClass.simpleName}" }
         return why
@@ -139,7 +139,7 @@ class RealFlightGate {
                 !i.flying -> "aircraft not flying"
                 !validPos(i.lat, i.lon) -> "GPS position lost"
                 !finite(i.altM) -> "altitude unknown"
-                low && i.nowMs - belowFloorSinceMs >= FLOOR_SUSTAIN_MS -> "altitude %.1f m (below %.1f m for %.1f s)".format(i.altM, ALT_MIN_M, (i.nowMs - belowFloorSinceMs) / 1000.0)
+                low && i.nowMs - belowFloorSinceMs >= FLOOR_SUSTAIN_MS -> "altitude ${Units.dist(i.altM)} (below ${Units.dist(ALT_MIN_M)} for ${"%.1f".format((i.nowMs - belowFloorSinceMs) / 1000.0)} s)"
                 !everControlled && i.nowMs - armedAtMs > ARM_EXPIRY_MS -> "armed ${ARM_EXPIRY_MS / 1000} s without taking control (expired)"
                 else -> null
             }

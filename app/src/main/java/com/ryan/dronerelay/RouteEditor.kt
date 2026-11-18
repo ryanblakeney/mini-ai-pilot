@@ -64,9 +64,9 @@ object RouteEditor {
 
     /** The live label under the strip: "138 m ~ 5:20". */
     fun timeLabel(p: RoutePlan?): String {
-        if (p == null || p.waypoints.isEmpty()) return "0 m ~ 0:00"
-        val m = p.lengthM().roundToInt()
+        if (p == null || p.waypoints.isEmpty()) return "0 ft ~ 0:00"
+        val ft = (p.lengthM() * Units.FT_PER_M).roundToInt()   // 0.15.7: US units on screen
         val s = p.estTimeS().roundToInt()
-        return "$m m ~ ${s / 60}:${"%02d".format(s % 60)}"
+        return "$ft ft ~ ${s / 60}:${"%02d".format(s % 60)}"
     }
 }

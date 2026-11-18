@@ -23,8 +23,8 @@ object RoutePreflight {
             PreflightItem("gps-lock", "GPS lock: ${tele?.sats ?: 0} sats (sats are the only accuracy signal we have)", tele != null && tele.sats >= RouteLimits.MIN_SATS),
             PreflightItem("home-set", "Home point set", homeKnown),
             PreflightItem("battery-ok", "Battery ${tele?.batteryPct ?: 0}% >= $batteryMinPct% to start (in-flight RTH at 25% still wins)", tele != null && tele.batteryPct >= batteryMinPct),
-            PreflightItem("heights-ok", "All waypoints <= ${RouteLimits.HEIGHT_MAX.toInt()} m", plan.waypoints.all { it.heightM <= RouteLimits.HEIGHT_MAX }),
-            PreflightItem("fence-ok", "All waypoints <= ${limit.toInt()} m of home (fence & line-of-sight)", fenceOk),
+            PreflightItem("heights-ok", "All waypoints <= ${Units.dist(RouteLimits.HEIGHT_MAX.toDouble())}", plan.waypoints.all { it.heightM <= RouteLimits.HEIGHT_MAX }),
+            PreflightItem("fence-ok", "All waypoints <= ${Units.dist(limit.toDouble())} of home (fence & line-of-sight)", fenceOk),
             PreflightItem("count-ok", "At most ${RouteLimits.MAX_WAYPOINTS} waypoints", plan.waypoints.size <= RouteLimits.MAX_WAYPOINTS),
             PreflightItem("airspace", "Airspace checked TODAY with B4UFLY / FAA UAS Find (Maxwell AFB Class D nearby)", false, manual = true),
         )

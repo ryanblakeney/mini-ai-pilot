@@ -18,7 +18,7 @@ class HudStateTest {
     @Test fun alertsWorstFirst() {
         assertTrue(HudState.alerts(tele(), 100, 10.0, 50f, 10).isEmpty())
         val a = HudState.alerts(tele(batt = 30, sats = 6), 4000, 60.0, 50f, 10)
-        assertEquals(listOf("LINK LOST 4s", "FENCE 60/50 m", "BATTERY 30%", "WEAK GPS · 6 sats"), a.map { it.text })
+        assertEquals(listOf("LINK LOST 4s", "FENCE 196/164 ft", "BATTERY 30%", "WEAK GPS · 6 sats"), a.map { it.text })
         assertEquals(AlertLevel.DANGER, HudState.alerts(tele(batt = 20), 0, null, 50f, 10).single().level)
         assertEquals(AlertLevel.WARN, HudState.alerts(tele(), 0, 45.0, 50f, 10).single().level)
     }

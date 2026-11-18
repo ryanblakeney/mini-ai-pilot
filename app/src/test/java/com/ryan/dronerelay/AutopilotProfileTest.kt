@@ -45,7 +45,7 @@ class AutopilotProfileTest {
     @Test fun hoverStartsWhenArmConditionsPass() { assertTrue(Autopilot.startBlockers(Autopilot.Choice.HOVER, RealFlightGate(), inputs(), null, false).isEmpty()) }
     @Test fun hoverBlockedShowsEveryArmReason() {
         val why = Autopilot.startBlockers(Autopilot.Choice.HOVER, RealFlightGate(), inputs(sats = 6, batt = 30, alt = 1.0), null, false)
-        assertTrue(why.any { it.contains("satellites") }); assertTrue(why.any { it.contains("Battery 30%") }); assertTrue(why.any { it.contains("below 1.5 m") })
+        assertTrue(why.any { it.contains("satellites") }); assertTrue(why.any { it.contains("Battery 30%") }); assertTrue(why.any { it.contains("below 5 ft") })
     }
     @Test fun routeFarAndHighIsNotBlocked_noFence() {
         val far = RoutePlan("far", listOf(Waypoint(LAT + 0.01, LON, 30f, 0.7f)))   // ~1.1 km, 30 m
