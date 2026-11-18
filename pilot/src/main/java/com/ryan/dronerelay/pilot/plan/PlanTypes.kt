@@ -52,6 +52,17 @@ data class PlanConfig(
     // --- crash-contact envelope (round 6; ADDITIVE, default 0 = gate OFF so frozen tests
     //     keep byte-identical behaviour; the PLAN-3D eval runner sets 0.65 = twin DRONE_CONTACT_M) ---
     val crashContactM: Float = 0f,             // committed primitive polylines AND their backup braking lines must keep this much clearance from OCCUPIED cell volumes (CrashEnvelope)
+    /**
+     * FIX 6 (t_bd5a3add, smoke19 seed 5000): map-blob support for the crash envelope. When true
+     * AND crashContactM > 0, a committed polyline (and its braking line) additionally keeps
+     * crashContactM from the SOLID OCC blobs — per-layer 8-connected occupied regions closed
+     * against quantization pockets (BlobEnvelope). This closes the smoke19 class: a thin true
+     * pole mis-mapped as a smeared blob 0.5-0.9 m off truth, whose slot the per-cell envelope
+     * could not reject (leaked at true clearance 0.013-0.384 m while honoring 0.65 per-cell).
+     * Default ON; only live when the envelope itself is live (crashContactM > 0), so every
+     * frozen byte-identical suite (envelope off) is untouched.
+     */
+    val envelopeBlobSupport: Boolean = true,
     // --- behaviour timeouts / gates ---
     val lookTimeoutS: Float = 3.0f,              // LOOK after 3 s stalled
     val stuckTimeoutS: Float = 3.0f,             // STUCK after 3 s with no valid candidate

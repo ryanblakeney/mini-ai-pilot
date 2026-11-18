@@ -249,6 +249,25 @@ class PilotPlanner(
                     rejContact++
                     continue
                 }
+                // FIX 6 (t_bd5a3add smoke19 seed 5000, blob support): the per-cell envelope is
+                // EXACT against the mapped cells — and that is the hole: the sensor maps a thin
+                // true pole as a smeared blob 0.5-0.9 m off truth, and committed polylines
+                // honored 0.65 per-cell while crossing the TRUE pole at gt_min 0.013 m. Same
+                // motion + braking-line pair now also keeps crashContactM from the SOLID blob
+                // (per-layer closed footprint — BlobEnvelope): routes may no longer thread an
+                // internal slot of one connected mapped blob where the map error can hide the
+                // true obstacle. cfg.envelopeBlobSupport defaults true but is only reached when
+                // the envelope itself is live, so frozen envelope-off suites stay byte-identical.
+                if (cfg.envelopeBlobSupport) {
+                    if (!BlobEnvelope.polylineBlobClear(grid, c.worldPoints, cfg.crashContactM, nowMs, cfg.cell)) {
+                        rejContact++
+                        continue
+                    }
+                    if (!BlobEnvelope.polylineBlobClear(grid, backupLine(pc, vn, ve), cfg.crashContactM, nowMs, cfg.cell)) {
+                        rejContact++
+                        continue
+                    }
+                }
                 // FIX 3 (t_bd5a3add smoke16 seed 5000, crash box_contact gt_min=0.411): fog that
                 // TOUCHES a known obstacle counts as hostile — no motion (nor its braking line)
                 // may commit within crashContactM of an UNKNOWN cell adjacent to an OCCUPIED one.
