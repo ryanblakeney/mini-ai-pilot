@@ -55,8 +55,33 @@ object ThinBlobClearance {
     fun requiredM(crashContactM: Float): Float = crashContactM + SMEAR_MARGIN_M
 
     private var epoch = Long.MIN_VALUE
+    private var epochGrid: GridView? = null
     private val thinMemo = HashMap<Long, Boolean>()     // cell key -> thin flag (propagated per component)
     private val buckets = HashMap<Long, Boolean>()     // 1 m super-cell OCC presence
+    // FIX 10 (D3 perf): memoized per-cell OCC presence (same per-cycle cache idiom, and the top
+    // battery cost at 53-83 ms/cycle — the point window re-probes ~1000 cells per sample and the
+    // neighbouring samples share almost all of them). Pure caching of grid.query at cell centres;
+    // cleared on every clock tick AND grid-instance change, so no aliasing is possible.
+    private val occMemo = HashMap<Long, Boolean>(4096)
+
+    private fun occCell(grid: GridView, i: Int, j: Int, k: Int, nowMs: Long, cell: Float): Boolean {
+        if (epoch != nowMs || epochGrid !== grid) {
+            thinMemo.clear(); buckets.clear(); occMemo.clear(); epoch = nowMs; epochGrid = grid
+        }
+        val key = key3(k, i, j)
+        occMemo[key]?.let { return it }
+        val occ = grid.query((i + 0.5f) * cell, (j + 0.5f) * cell, (k + 0.5f) * cell, nowMs) == CellState.OCCUPIED
+        occMemo[key] = occ
+        return occ
+    }
+
+    /**
+     * FIX 10: drop every per-cycle cache (thin/bucket/occ) — called by PilotPlanner at each
+     * planDetailed entry so grid mutations that do NOT advance the injected clock are visible to
+     * the next cycle (same guard rationale as CrashEnvelope.invalidateMemo). NOTE: this also
+     * hardens the pre-existing thinMemo/bucket epoch guard against that hazard.
+     */
+    fun invalidateMemo() { thinMemo.clear(); buckets.clear(); occMemo.clear(); epoch = Long.MIN_VALUE; epochGrid = null }
 
     /** True when NO point of [pts] violates the thin-blob clearance. */
     fun polylineClear(grid: GridView, pts: List<RoutePoint>, crashContactM: Float, nowMs: Long, cell: Float): Boolean {
@@ -72,7 +97,9 @@ object ThinBlobClearance {
      */
     fun pointClear(grid: GridView, n: Float, e: Float, d: Float, crashContactM: Float, nowMs: Long, cell: Float): Boolean {
         if (crashContactM <= 0f) return true
-        if (epoch != nowMs) { thinMemo.clear(); buckets.clear(); epoch = nowMs }
+        if (epoch != nowMs || epochGrid !== grid) {
+            thinMemo.clear(); buckets.clear(); occMemo.clear(); epoch = nowMs; epochGrid = grid
+        }
         val r = requiredM(crashContactM)
         // Presence trigger: a thin blob cell whose VOLUME reaches the point has its CENTRE within
         // r + cell of it per axis; sweep 1 m buckets over that bounding box (cheap, cached).
@@ -93,7 +120,7 @@ object ThinBlobClearance {
                     val j = j0 + dj
                     val ge = max(max(j * cell - e, e - (j + 1) * cell), 0f)
                     if (gn2 + ge * ge + gd2 > r2) continue
-                    if (grid.query((i + 0.5f) * cell, (j + 0.5f) * cell, (k + 0.5f) * cell, nowMs) != CellState.OCCUPIED) continue
+                    if (!occCell(grid, i, j, k, nowMs, cell)) continue
                     if (thinAt(grid, i, j, k, nowMs, cell)) return false
                 }
             }
@@ -109,7 +136,7 @@ object ThinBlobClearance {
     fun thinAt(grid: GridView, i: Int, j: Int, k: Int, nowMs: Long, cell: Float): Boolean {
         val root = key3(k, i, j)
         thinMemo[root]?.let { return it }
-        if (grid.query((i + 0.5f) * cell, (j + 0.5f) * cell, (k + 0.5f) * cell, nowMs) != CellState.OCCUPIED) return true
+        if (!occCell(grid, i, j, k, nowMs, cell)) return true
         // BFS over the 8-neigh OCC component within the layer, capped at MAX_COMPONENT.
         val queue = ArrayList<Long>(64)
         val visited = HashSet<Long>(128)
@@ -125,7 +152,7 @@ object ThinBlobClearance {
                 val ni = ci + di; val nj = cj + dj
                 val nkey = key3(ck, ni, nj)
                 if (!visited.add(nkey)) continue
-                if (grid.query((ni + 0.5f) * cell, (nj + 0.5f) * cell, (ck + 0.5f) * cell, nowMs) == CellState.OCCUPIED) queue.add(nkey)
+                if (occCell(grid, ni, nj, ck, nowMs, cell)) queue.add(nkey)
             }
         }
         val thin = !thick
@@ -148,10 +175,10 @@ object ThinBlobClearance {
     private fun runLen(grid: GridView, i: Int, j: Int, k: Int, di: Int, dj: Int, nowMs: Long, cell: Float): Int {
         var len = 1
         for (s in 1..THIN_MAX_CELLS) {
-            if (grid.query((i + di * s + 0.5f) * cell, (j + dj * s + 0.5f) * cell, (k + 0.5f) * cell, nowMs) == CellState.OCCUPIED) len++ else break
+            if (occCell(grid, i + di * s, j + dj * s, k, nowMs, cell)) len++ else break
         }
         for (s in 1..THIN_MAX_CELLS) {
-            if (grid.query((i - di * s + 0.5f) * cell, (j - dj * s + 0.5f) * cell, (k + 0.5f) * cell, nowMs) == CellState.OCCUPIED) len++ else break
+            if (occCell(grid, i - di * s, j - dj * s, k, nowMs, cell)) len++ else break
         }
         return len
     }
@@ -178,7 +205,7 @@ object ThinBlobClearance {
             val cn = (i + 0.5f) * cell
             for (v in 0 until BUCKET) {
                 val j = bj * BUCKET + v
-                if (grid.query(cn, (j + 0.5f) * cell, (k + 0.5f) * cell, nowMs) == CellState.OCCUPIED) { hit = true; break@outer }
+                if (occCell(grid, i, j, k, nowMs, cell)) { hit = true; break@outer }
             }
         }
         buckets[key] = hit

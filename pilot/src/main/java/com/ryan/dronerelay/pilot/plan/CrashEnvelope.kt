@@ -2,6 +2,7 @@ package com.ryan.dronerelay.pilot.plan
 
 import com.ryan.dronerelay.pilot.map.CellState
 import com.ryan.dronerelay.pilot.map.GridView
+import com.ryan.dronerelay.pilot.map.VoxelKeys
 import kotlin.math.floor
 import kotlin.math.max
 
@@ -44,6 +45,36 @@ import kotlin.math.max
  */
 object CrashEnvelope {
 
+    // FIX 10 (D3 perf, t_bd5a3add smoke23): per-epoch cell-state memo (the ThinBlobClearance
+    // thinMemo / BlobEnvelope chunk caching idiom — single planner thread, the grid is immutable
+    // inside one plan cycle and every query here sits on a cell CENTRE). Pure caching of
+    // grid.query results keyed by the cell index triple; cleared whenever the injected clock
+    // advances or a different grid instance is probed, so cross-cycle/cross-grid aliasing is
+    // impossible. Measured (probeGateBatteryProfile): this gate = crash 27-39 ms and fog 52-67 ms
+    // per all-reject cycle at ~6400 OCC cells; the annulus/fan-out probes hammer the same cells
+    // (neighbouring polyline samples share windows) and the exp()-based decay-eff evaluation in
+    // RollingGrid.query dominates the saved calls.
+    private var memoEpoch = Long.MIN_VALUE
+    private var memoGrid: GridView? = null
+    private val stateMemo = HashMap<Long, CellState>(4096)
+
+    private fun cellState(grid: GridView, i: Int, j: Int, k: Int, nowMs: Long, cell: Float): CellState {
+        if (memoEpoch != nowMs || memoGrid !== grid) {
+            stateMemo.clear(); memoEpoch = nowMs; memoGrid = grid
+        }
+        val key = VoxelKeys.packIdx(i, j, k)
+        // containsKey-free probe: HashMap.get returns null only on miss (CellState values are non-null)
+        return stateMemo[key] ?: grid.query((i + 0.5f) * cell, (j + 0.5f) * cell, (k + 0.5f) * cell, nowMs)
+            .also { stateMemo[key] = it }
+    }
+
+    /**
+     * FIX 10: drop the cycle cache. The planner calls this at the top of every planDetailed so a
+     * caller that MUTATES the grid without advancing the injected clock (Plan3dGateGroundTest's
+     * clearGroundPlane idiom) can never be served stale state by the epoch guard alone.
+     */
+    fun invalidateMemo() { stateMemo.clear(); memoEpoch = Long.MIN_VALUE; memoGrid = null }
+
     /** True when NO point of [pts] has OCC space within [radius] metres. */
     fun polylineClear(grid: GridView, pts: List<RoutePoint>, radius: Float, nowMs: Long, cell: Float): Boolean {
         for (p in pts) if (!pointClear(grid, p.north, p.east, p.down, radius, nowMs, cell)) return false
@@ -72,7 +103,7 @@ object CrashEnvelope {
                     var k = dLo
                     while (k <= dHi) {
                         val c0 = (id0 + k) * cell; val gd = max(max(c0 - d, d - (c0 + cell)), 0f)
-                        if (qe2 + gd * gd <= r2 && grid.query(a0 + cell / 2f, b0 + cell / 2f, c0 + cell / 2f, nowMs) == CellState.OCCUPIED) return false
+                        if (qe2 + gd * gd <= r2 && cellState(grid, in0 + i, ie0 + j, id0 + k, nowMs, cell) == CellState.OCCUPIED) return false
                         k++
                     }
                 }
@@ -147,7 +178,7 @@ object CrashEnvelope {
                         val c0 = (id0 + k) * cell; val gd = max(max(c0 - d, d - (c0 + cell)), 0f); val gd2 = gd * gd
                         if (gd2 <= r2) {
                             val ccN = a0 + cell / 2f; val ccE = b0 + cell / 2f; val ccD = c0 + cell / 2f
-                            if (h2 + gd2 > ci2 && grid.query(ccN, ccE, ccD, nowMs) == CellState.OCCUPIED) {
+                            if (h2 + gd2 > ci2 && cellState(grid, in0 + i, ie0 + j, id0 + k, nowMs, cell) == CellState.OCCUPIED) {
                                 var di = -1
                                 while (di <= 1) {
                                     var dj = -1
@@ -157,7 +188,7 @@ object CrashEnvelope {
                                             val ugn = max(max((un - cell / 2f) - n, n - (un + cell / 2f)), 0f)
                                             val uge = max(max((ue - cell / 2f) - e, e - (ue + cell / 2f)), 0f)
                                             if (ugn * ugn + uge * uge + gd2 <= r2 &&
-                                                grid.query(un, ue, ccD, nowMs) == CellState.UNKNOWN) return false
+                                                cellState(grid, in0 + i + di, ie0 + j + dj, id0 + k, nowMs, cell) == CellState.UNKNOWN) return false
                                         }
                                         dj++
                                     }

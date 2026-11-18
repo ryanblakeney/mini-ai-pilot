@@ -119,6 +119,10 @@ class PilotPlanner(
 
     /** The full-cycle entry point the caller uses when it wants PlanOutput (logging, behaviour). */
     fun planDetailed(state: RobotState, goalN: Float, goalE: Float, goalD: Float, nowMs: Long): PlanOutput {
+        // FIX 10: fresh envelope cycle caches per plan cycle (grid may have mutated since the
+        // last cycle without the injected clock advancing — see CrashEnvelope.invalidateMemo).
+        CrashEnvelope.invalidateMemo()
+        ThinBlobClearance.invalidateMemo()
         val current = RoutePoint(state.north, state.east, state.down)
 
         // (a) ARRIVE gate first.
