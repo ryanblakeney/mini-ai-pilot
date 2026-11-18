@@ -7,6 +7,12 @@ plugins {
 def keyFile = file('../app_key.env')
 def appKey = ''
 if (keyFile.exists()) { keyFile.eachLine { if (it.startsWith('DJI_APP_KEY=')) appKey = it.substring(12).trim() } }
+// 0.15.2b (2026-11-18): a build with no key cannot register with DJI and never links the aircraft ("The app key was not provided").
+// That shipped once from a fresh worktree; any APK assemble now FAILS without the key (unit tests still run without it).
+gradle.taskGraph.whenReady { g ->
+    if (appKey.isEmpty() && g.allTasks.any { it.name.startsWith('assemble') || it.name.startsWith('package') })
+        throw new GradleException("DJI_APP_KEY missing: copy app_key.env (DJI_APP_KEY=...) into the checkout root before building an APK")
+}
 
 
 android {
@@ -17,7 +23,7 @@ android {
         minSdk 26
         targetSdk 33
         versionCode Integer.parseInt(new Date().format('yyMMddHH'))
-        versionName "0.15.2-scale"
+        versionName "0.15.3-scale"
         ndk { abiFilters 'arm64-v8a' }
         manifestPlaceholders = [DJI_APP_KEY: appKey]
         multiDexEnabled true
