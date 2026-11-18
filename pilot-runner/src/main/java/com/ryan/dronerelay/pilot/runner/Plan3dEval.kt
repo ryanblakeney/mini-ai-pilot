@@ -20,6 +20,7 @@ import com.ryan.dronerelay.pilot.plan3d.boxesFromJsonArray
 import com.ryan.dronerelay.pilot.plan3d.horizDist
 import com.ryan.dronerelay.pilot.plan3d.minBoxClearance
 import com.ryan.dronerelay.pilot.plan3d.pointBoxDistance
+import com.ryan.dronerelay.pilot.plan3d.twinContactDistanceM
 import com.ryan.dronerelay.pilot.plan3d.parseDepthJson
 import com.ryan.dronerelay.pilot.plan3d.parsePoseTrue
 import com.ryan.dronerelay.pilot.predict.LatencyPredictor
@@ -54,6 +55,9 @@ import kotlin.system.exitProcess
  * PLAN-3D CLOSED-LOOP EVAL (PLAN3D_EVAL_DECISIONS.md): perfect-eyes closed loop
  * depth -> MAP-1 RollingGrid -> Ryan A-Star/Safe pilot -> sim, one seed at a time over one
  * socket. Verdicts per seed: arrived / crashed / stuck / lost (see VerdictMonitor).
+ * FIX 7a: the CRASH verdict is the twin's physical contact sphere — Euclidean point->true-AABB
+ * surface distance <= 0.65 (CRASH_MARGIN_M), measured by the shared twinContactDistanceM that
+ * the GT monitor uses too; the per-face inflated AABB is NOT the verdict rule.
  *
  * Usage: Plan3dEval [--seeds 5000-5031,6000-6002] [--sim-host h[:p]] [--scenes <json>]
  *                   [--out-dir plan3d_eval] [--max-s 180] [--plan-contact-m 0.65]
@@ -107,7 +111,8 @@ fun loadScenes(path: String): Map<Int, SceneDef> {
 }
 
 private const val CAM_OFF_M = 0.30f          // depth viewpoint ahead of pose (SIM-1 calibration)
-private const val CRASH_MARGIN_M = 0.65f     // twin DRONE_CONTACT_M
+private const val CRASH_MARGIN_M = 0.65f     // twin DRONE_CONTACT_M — as a EUCLIDEAN contact SPHERE around the true
+                                             // box surface (twinContactDistanceM, FIX 7a), never a per-face AABB inflation
 private const val CRUISE_ALT_M = 4.7f        // locked cruise altitude AGL
 private const val SEND_INTERVAL_MS = 95L     // >= 10 Hz V cadence (Main.kt discipline)
 
@@ -385,7 +390,10 @@ private fun runSeed(
     val p0 = latestPose.get() ?: return done("lost", "link_lost")
 
     // ---- FIX C tripwire: spawn_invalid (NEVER counted as crashed — rig fault, not policy) ----
-    val spawnClr = minBoxClearance(p0.north, p0.east, p0.down, boxes, CRASH_MARGIN_M)
+    // FIX 7a: twin-sphere semantics via the shared twinContactDistanceM (see the loop below) —
+    // a spawn diagonally in a pole corner at Euclidean > 0.65 is a VALID spawn, matching the
+    // crash verdict exactly (the two tripwires can no longer disagree about the contact sphere).
+    val spawnClr = twinContactDistanceM(p0.north, p0.east, p0.down, boxes, CRASH_MARGIN_M)
     val spawnBad = spawnInvalidReason(p0.north, p0.east, p0.alt, startNED, spawnClr)
     if (spawnBad != null) {
         println("[seed $seed] SPAWN_INVALID: $spawnBad")
@@ -676,8 +684,16 @@ private fun runSeed(
         if (p == null) { Thread.sleep(50); continue }
         val clr0 = minBoxClearance(p.north, p.east, p.down, boxes, 0f)
         if (clr0 < minClr) minClr = clr0
+        // FIX 7a (t_bd5a3add, smoke21 seed 5000): the crash verdict is the twin's physical
+        // DRONE_CONTACT_M sphere — EUCLIDEAN point->true-AABB-surface distance <= CRASH_MARGIN_M —
+        // measured through the ONE shared function twinContactDistanceM (margin-0 surface distance
+        // minus the contact margin), identical semantics to the GT monitor above (gtMinOf feeds the
+        // same margin-0 minBoxClearance, violation threshold gtMargin = CRASH_MARGIN_M): verdict and
+        // gt_min/gt_viol can no longer disagree — smoke21's verdict=crashed with gt_viol=0 /
+        // min_clr=0.81 was the runner's per-face inflated AABB counting a diagonal corner 0.60/0.55
+        // off two faces as contact while the true surface distance was 0.81 > 0.65.
         val hit = monitor.tick(now, lastBehavior, p.alt, p.north, p.east,
-            minBoxClearance(p.north, p.east, p.down, boxes, CRASH_MARGIN_M))
+            twinContactDistanceM(p.north, p.east, p.down, boxes, CRASH_MARGIN_M))
         if (hit != null) {
             verdict = when (hit.verdict) {
                 EvalVerdict.ARRIVED -> "arrived"; EvalVerdict.CRASHED -> "crashed"

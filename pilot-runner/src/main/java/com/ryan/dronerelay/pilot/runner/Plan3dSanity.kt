@@ -15,11 +15,12 @@ import kotlin.math.sqrt
 
 /**
  * spawn_invalid tripwire: after the pre-flight settle, the spawn is invalid when EITHER
- * (a) the settled pose is inside the crash envelope ([marginClearanceM] = the signed
- * minBoxClearance WITH the CRASH_MARGIN_M 0.65 applied — <= 0 means the spawn cell is a
- * blocked cell), OR (b) the settled pose is farther than [maxSpawnDistM] in 3-D from the
- * scene start the bridge just reported ([startNED] = scene_load S reply [n, e, alt AGL];
- * 3-D covers wrong-ALTITUDE spawns like the observed 7.6 m landing of a 4.7 m scene).
+ * (a) the settled pose is inside the crash envelope ([marginClearanceM] = the FIX 7a twin-sphere
+ * clearance twinContactDistanceM — the Euclidean point->true-surface distance MINUS the contact
+ * margin 0.65; <= 0 means the spawn sits inside the twin's physical contact sphere), OR
+ * (b) the settled pose is farther than [maxSpawnDistM] in 3-D from the scene start the bridge
+ * just reported ([startNED] = scene_load S reply [n, e, alt AGL]; 3-D covers wrong-ALTITUDE
+ * spawns like the observed 7.6 m landing of a 4.7 m scene).
  * [startNED] null (scene without start_ned / older bridge) judges on (a) only.
  * Returns a human-readable defect detail, or null when the spawn is sane.
  */
