@@ -97,6 +97,27 @@ object ThinBlobClearance {
      */
     fun pointClear(grid: GridView, n: Float, e: Float, d: Float, crashContactM: Float, nowMs: Long, cell: Float): Boolean {
         if (crashContactM <= 0f) return true
+        val r = requiredM(crashContactM)
+        // FIX 17 refactor: the window scan moved into minThinDistanceSqToThin; pointClear is now
+        // exactly `a thin blob reaches the point`, i.e. min squared point->cell-VOLUME distance
+        // within requiredM — identical window, thin classification, presence trigger, EPS and
+        // per-cycle memoization as before, so every frozen ThinBlobClearance/pilot result is
+        // bit-for-bit the same verdict.
+        return minThinDistanceSqToThin(grid, n, e, d, crashContactM, nowMs, cell) > r * r + EPS
+    }
+
+    /**
+     * FIX 17 (t_bd5a3add, eval_full5 5020/5030 permanent thin-arm stall): the squared EUCLIDEAN
+     * distance from the point to the nearest THIN OCC cell VOLUME within requiredM(crashContactM)
+     * of it (same cell-VOLUME measurement yardstick as pointClear), or the sentinel
+     * [Float.MAX_VALUE] when no thin blob reaches within requiredM (thick clusters and raw-OCC
+     * presence outside the thin rule's business never contribute). Same presence trigger, window,
+     * thin classification and per-cycle memoization as pointClear (which is now `result > r*r`).
+     * Consumed by the PilotPlanner thinPoseEscape policy ONLY (the ThinBlobClearance semantics
+     * themselves — one rule shared with RyanAstar — are unchanged).
+     */
+    fun minThinDistanceSqToThin(grid: GridView, n: Float, e: Float, d: Float, crashContactM: Float, nowMs: Long, cell: Float): Float {
+        if (crashContactM <= 0f) return Float.MAX_VALUE
         if (epoch != nowMs || epochGrid !== grid) {
             thinMemo.clear(); buckets.clear(); occMemo.clear(); epoch = nowMs; epochGrid = grid
         }
@@ -105,10 +126,11 @@ object ThinBlobClearance {
         // r + cell of it per axis; sweep 1 m buckets over that bounding box (cheap, cached).
         val trig = r + cell
         val kLo = floor((d - r) / cell).toInt(); val kHi = floor((d + r) / cell).toInt()
-        if (!rawNear(grid, n, e, d, kLo, kHi, trig, nowMs, cell)) return true
+        if (!rawNear(grid, n, e, d, kLo, kHi, trig, nowMs, cell)) return Float.MAX_VALUE
         val r2 = r * r + EPS
         val i0 = floor(n / cell).toInt(); val j0 = floor(e / cell).toInt()
         val rad = (r / cell).toInt() + 1
+        var minSq = Float.MAX_VALUE
         for (k in kLo..kHi) {
             val gd = max(max(k * cell - d, d - (k + 1) * cell), 0f)
             val gd2 = gd * gd
@@ -119,13 +141,17 @@ object ThinBlobClearance {
                 for (dj in -rad..rad) {
                     val j = j0 + dj
                     val ge = max(max(j * cell - e, e - (j + 1) * cell), 0f)
-                    if (gn2 + ge * ge + gd2 > r2) continue
+                    val distSq = gn2 + ge * ge + gd2
+                    if (distSq > r2 || distSq >= minSq) continue
                     if (!occCell(grid, i, j, k, nowMs, cell)) continue
-                    if (thinAt(grid, i, j, k, nowMs, cell)) return false
+                    if (thinAt(grid, i, j, k, nowMs, cell)) {
+                        minSq = distSq
+                        if (minSq == 0f) return 0f
+                    }
                 }
             }
         }
-        return true
+        return minSq
     }
 
     /**

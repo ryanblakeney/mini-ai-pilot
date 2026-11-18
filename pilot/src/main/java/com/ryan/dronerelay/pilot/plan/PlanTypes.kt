@@ -78,6 +78,27 @@ data class PlanConfig(
      */
     val thinBlobClearance: Boolean = true,
     /**
+     * FIX 17 (t_bd5a3add, eval_full5 seeds 5020/5030 permanent thin-arm stall): pose-inside-thin-
+     * envelope NON-APPROACH escape. Evidence (Plan3dStallSubArmProbeTest @ 276a708): at the 5020/
+     * 5030 stall poses the pose-to-thin-blob clearance is 0.949 / 0.893 m, BELOW
+     * ThinBlobClearance.requiredM(0.65) = 1.10 m, so EVERY candidate violates the thin arm at
+     * worldPoints[0] (every polyline starts at the pose) — total wipeout, permanent honest stall:
+     * escape from the trap is impossible because the frozen rule rejects every candidate at the
+     * first sample. When true AND crashContactM > 0 AND thinBlobClearance, and the CURRENT pose is
+     * inside the thin smear envelope (i.e. ThinBlobClearance.pointClear(pose) is false), the thin
+     * arm for BOTH the chosen polyline AND the backup braking line relaxes to STRICT NON-APPROACH:
+     * a sample passes if its squared thin distance is >= the pose's squared thin distance minus
+     * 1e-3 (never closer to thin space than the pose already is; the pose sample itself trivially
+     * passes) OR its normal thin check passes. Outside escape mode the arm is EXACTLY the
+     * pre-existing pointClear per sample (byte-identical). The raw CrashEnvelope stays HARD (probe:
+     * the 21 raw first-vetoes at 5030 remain and are fine — the top scorer just comes from the
+     * survivors), BlobEnvelope/fog/band/backup untouched, RyanAstar untouched (one thin rule, its
+     * semantics unchanged — the escape is a PilotPlanner commit-gate policy). Default ON; live only
+     * when the envelope itself is live, so frozen envelope-off suites stay byte-identical; escape-
+     * OFF reproduces the pre-FIX-17 behavior byte-identically (it is what the probe measures).
+     */
+    val thinPoseEscape: Boolean = true,
+    /**
      * FIX 11a (t_bd5a3add smoke23 spawn-in-fog freeze): relax ONLY the first-slice KNOWN
      * requirement for the commit gate when the pose is certifiably clear — a first-slice cell
      * passes if it is NOT OCCUPIED AND (known-FREE OR within FIRST_SLICE_POSE_GRACE = 0.5 m of

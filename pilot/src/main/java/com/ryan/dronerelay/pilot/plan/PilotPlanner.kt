@@ -115,6 +115,12 @@ class PilotPlanner(
     var rejCorridor = 0
     /** FIX 14: survivors rejected by the blind-band veto (UNKNOWN beyond ±0.75 m of the pose altitude) on the last cycle. */
     var rejBand = 0
+    /**
+     * FIX 17 (cfg.thinPoseEscape): thin-arm samples that PASSED only via the pose-inside-thin-
+     * envelope non-approach escape on the last cycle (0 outside escape mode). Reported as the
+     * additive ` thin_esc=#` diag suffix on the planner tag; the existing rej= decode is unchanged.
+     */
+    var thinEscPasses = 0
     /** Commit point of the first backup-rejected candidate of the last cycle (null: none). */
     var lastBackupFailPC: RoutePoint? = null
     /** spec (fwd/right/down) of that candidate, for the eval diag line. */
@@ -195,6 +201,19 @@ class PilotPlanner(
         // FIX 15 (cfg.backupPerSampleGrace): the same per-sample UNKNOWN-only grace WITHOUT the
         // ring-majority eligibility, at any pose — mid-route mixed-paint edges (smoke27 class B1).
         val perSampleGraceOn = cfg.backupPerSampleGrace
+        // FIX 17 (cfg.thinPoseEscape, envelope-live only): pose-inside-thin-envelope NON-APPROACH
+        // escape mode for THIS cycle — the 5020/5030 permanent-stall class: the pose sits inside
+        // the ThinBlobClearance smear envelope, so every candidate violates the thin arm at
+        // worldPoints[0] and the frozen rule stalls forever (see PlanConfig.thinPoseEscape).
+        // Escape ON iff !pointClear(pose); poseThinSq = the pose's own squared distance to the
+        // nearest thin cell VOLUME (the non-approach floor). Outside escape mode the thin arm
+        // below is EXACTLY the pre-existing per-sample pointClear (byte-identical).
+        val thinEscMode = cfg.thinPoseEscape && cfg.thinBlobClearance && cfg.crashContactM > 0f &&
+            !ThinBlobClearance.pointClear(grid, state.north, state.east, state.down, cfg.crashContactM, nowMs, cfg.cell)
+        val poseThinSq = if (thinEscMode)
+            ThinBlobClearance.minThinDistanceSqToThin(grid, state.north, state.east, state.down, cfg.crashContactM, nowMs, cfg.cell)
+        else Float.MAX_VALUE
+        thinEscPasses = 0
         // A cell-list OCC hit within pathMargin of the START CELL CENTRE cannot veto motion:
         // that inflation bubble is centered where the drone already provably flies, and every
         // primitive's list contains it — so a pose whose centre sits exactly on the (inclusive)
@@ -372,13 +391,29 @@ class PilotPlanner(
                 // shares its rule with RyanAstar's inflation so routes bend around the smear shadow
                 // instead of threading lanes this gate eternally vetoes. cfg flag, envelope-live only.
                 if (cfg.thinBlobClearance) {
-                    if (!ThinBlobClearance.polylineClear(grid, c.worldPoints, cfg.crashContactM, nowMs, cfg.cell)) {
-                        rejContact++
-                        continue
-                    }
-                    if (!ThinBlobClearance.polylineClear(grid, backupLine(pc, vn, ve), cfg.crashContactM, nowMs, cfg.cell)) {
-                        rejContact++
-                        continue
+                    if (thinEscMode) {
+                        // FIX 17 escape mode: the thin arm for BOTH the chosen polyline AND the
+                        // backup braking line becomes STRICT NON-APPROACH (a sample passes only if
+                        // it stays no closer to thin space than the pose already is, or its normal
+                        // thin check passes; see PlanConfig.thinPoseEscape). Everything else in the
+                        // battery above/below stays byte-identical — the raw CrashEnvelope stays hard.
+                        if (!thinPolylineNonApproach(c.worldPoints, poseThinSq, nowMs)) {
+                            rejContact++
+                            continue
+                        }
+                        if (!thinPolylineNonApproach(backupLine(pc, vn, ve), poseThinSq, nowMs)) {
+                            rejContact++
+                            continue
+                        }
+                    } else {
+                        if (!ThinBlobClearance.polylineClear(grid, c.worldPoints, cfg.crashContactM, nowMs, cfg.cell)) {
+                            rejContact++
+                            continue
+                        }
+                        if (!ThinBlobClearance.polylineClear(grid, backupLine(pc, vn, ve), cfg.crashContactM, nowMs, cfg.cell)) {
+                            rejContact++
+                            continue
+                        }
                     }
                 }
                 // FIX 3 (t_bd5a3add smoke16 seed 5000, crash box_contact gt_min=0.411): fog that
@@ -522,7 +557,8 @@ class PilotPlanner(
                 candidates = loggedCandidates,
                 tag = "cruise: primitive#" + c.index +
                     " v=" + "%.2f".format(hypot(vn.toDouble(), ve.toDouble())) + " m/s" +
-                    (if (progressed) "" else " (no-progress: stall clock aging)"),
+                    (if (progressed) "" else " (no-progress: stall clock aging)") +
+                    (if (thinEscMode) " thin_esc=$thinEscPasses" else ""),
             )
         }
 
@@ -538,13 +574,16 @@ class PilotPlanner(
         val noSafe = if (stuckVeto)
             "stuck-veto: motion committable but no goal/carrot progress for look+stuck windows"
         else "no-committable-candidate: brake to hover"
+        // FIX 17: additive diag suffix — escape-mode cycles report their escape-pass count even on
+        // a stall (which samples got rescued by the non-approach rule before other gates killed them).
+        val escDiag = if (thinEscMode) " thin_esc=$thinEscPasses" else ""
         return when (behavior) {
             Behavior.LOOK -> PlanOutput(VelCmd(0f, 0f, 0f, cfg.lookYawRateDps), Behavior.LOOK, null, null,
-                loggedCandidates, "look: yaw-scan +${cfg.lookYawRateDps} deg/s, $noSafe")
+                loggedCandidates, "look: yaw-scan +${cfg.lookYawRateDps} deg/s, $noSafe$escDiag")
             Behavior.STUCK -> PlanOutput(VelCmd.ZERO, Behavior.STUCK, null, null,
-                loggedCandidates, "stuck: $noSafe for > look+stuck timeouts")
+                loggedCandidates, "stuck: $noSafe for > look+stuck timeouts$escDiag")
             else -> PlanOutput(VelCmd.ZERO, Behavior.CRUISE, null, null,
-                loggedCandidates, "stall: $noSafe")
+                loggedCandidates, "stall: $noSafe$escDiag")
         }
     }
 
@@ -684,6 +723,27 @@ class PilotPlanner(
             out.add(RoutePoint(commit.north + t * ux, commit.east + t * ue, commit.down))
         }
         return out
+    }
+
+    /**
+     * FIX 17 (cfg.thinPoseEscape): the escape-mode thin arm for one polyline. A sample PASSES if
+     * its normal thin check passes (pointClear) or its squared thin distance is >= poseThinSq minus
+     * THIN_ESC_NON_APPROACH_EPS_SQ — strict NON-APPROACH: no sample may come closer to thin space
+     * than the current pose already is (the pose sample itself trivially passes). Samples that pass
+     * only via the non-approach clause count into [thinEscPasses] (diag). Rejection semantics are
+     * the caller's: the first failing sample vetoes the polyline (rejContact), same as the frozen arm.
+     */
+    private fun thinPolylineNonApproach(pts: List<RoutePoint>, poseThinSq: Float, nowMs: Long): Boolean {
+        for (p in pts) {
+            if (ThinBlobClearance.pointClear(grid, p.north, p.east, p.down, cfg.crashContactM, nowMs, cfg.cell)) continue
+            if (ThinBlobClearance.minThinDistanceSqToThin(grid, p.north, p.east, p.down, cfg.crashContactM, nowMs, cfg.cell)
+                    >= poseThinSq - THIN_ESC_NON_APPROACH_EPS_SQ) {
+                thinEscPasses++
+                continue
+            }
+            return false
+        }
+        return true
     }
 
     /**
@@ -865,6 +925,12 @@ class PilotPlanner(
          * candidates; 0.5 m reaches only 66), see PlanConfig.backupPerSampleGrace.
          */
         const val BACKUP_OFFENDER_GRACE_M = 0.6f
+        /**
+         * FIX 17 (cfg.thinPoseEscape): non-approach tolerance on the squared thin distance —
+         * an escape-mode sample passes iff its thin distance^2 >= poseThin^2 - this (squared
+         * floats, so a plain 1e-3 slack; see PlanConfig.thinPoseEscape).
+         */
+        const val THIN_ESC_NON_APPROACH_EPS_SQ = 1e-3f
         /** FIX 12: [backupSampleVerdict] verdicts — clean / graced ring violation / fatal violation. */
         const val SAMPLE_CLEAN = 0
         const val SAMPLE_GRACED = 1
