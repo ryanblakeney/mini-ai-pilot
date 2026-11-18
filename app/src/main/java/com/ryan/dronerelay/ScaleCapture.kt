@@ -8,8 +8,17 @@ import java.util.Locale
  * SDK call it can reach (dji.sdk.gimbal.Gimbal.rotate with an ABSOLUTE_ANGLE Rotation — MSDK 4.18 has no GimbalManager).
  */
 object GimbalPresets {
-    /** The only two presets on this build, degrees pitch (0 = level, -20 = slightly down: the scale-capture look). */
-    val presets: List<Int> = listOf(0, -20)
+    /**
+     * 0.15.1: ONE fixed flight angle, used for training recordings AND for autopilot flight (Ryan 2026-11-18: "a preset
+     * gimbal angle ... for training and then for flying"). -15 deg: with the Mini's ~41 deg vertical view the frame spans
+     * +5 deg above the horizon to -35 deg below, so obstacles at flying height stay in view while the ground (metric
+     * scale from height) fills the lower third. Autopilot sets it on start; the live map uses the MEASURED angle anyway.
+     */
+    const val FLIGHT_DEG: Int = -15
+    /** The only two presets on this build, degrees pitch (0 = level, FLIGHT_DEG = the flight/training look). */
+    val presets: List<Int> = listOf(0, FLIGHT_DEG)
+    /** True when the measured gimbal pitch is more than 5 deg away from the flight angle (logged, shown on the HUD). */
+    fun offFlightAngle(measuredDeg: Float?): Boolean = measuredDeg != null && measuredDeg.isFinite() && kotlin.math.abs(measuredDeg - FLIGHT_DEG) > 5f
 
     /** A press may only fire with a live aircraft link; otherwise nothing is sent and the buttons show "not linked". */
     fun enabled(linked: Boolean): Boolean = linked

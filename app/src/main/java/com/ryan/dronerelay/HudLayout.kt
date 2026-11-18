@@ -42,7 +42,7 @@ class HudActions(
     val battery: () -> Unit = {},
     val worldView: () -> Unit = {},    // INT-1: World view overlay on/off (default off)
     val liveMap: () -> Unit = {},      // INT-1: live 3-D map pipeline on/off (default on)      // 0.13.20-field: open the battery-optimisation page // 0.13.19-field: "Upload frames on mobile data" toggle (Settings > Display)   // 0.13.18-field: ONE big AUTOPILOT button (real aircraft, airborne) -> chooser -> arm + engage + mode
-    val gimbalPreset: (Int) -> Unit = {},   // 0.15.0-scale: gimbal-only preset buttons (0 / -20 deg). HARD RULE: this hook may never reach a flight-control call.
+    val gimbalPreset: (Int) -> Unit = {},   // 0.15.0-scale: gimbal-only preset buttons (0 / FLIGHT_DEG -15 deg). HARD RULE: this hook may never reach a flight-control call.
     val newSegment: () -> Unit = {},        // 0.15.0-scale: capture checklist "New segment"
 )
 

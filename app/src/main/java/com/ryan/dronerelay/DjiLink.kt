@@ -369,8 +369,8 @@ class DjiLink(private val ctx: Context) : FlightLink {
     override fun cancelGoHome(done: (Boolean, String) -> Unit) { val f = fc() ?: return done(false, "no flight controller"); f.cancelGoHome(cb("cancel return to home", done)) }
 
     /**
-     * 0.15.0-scale: pitch the gimbal to an absolute preset (0 / -20 deg). HARD SAFETY RULE: this is the ONLY gimbal
-     * call in the app, fired only by the two preset buttons — no virtual stick / speed / altitude / flight-control
+     * 0.15.0-scale: pitch the gimbal to an absolute preset (0 / FLIGHT_DEG -15 deg). HARD SAFETY RULE: this is the ONLY gimbal
+     * call in the app, fired only by the two preset buttons and by autopilot start (0.15.1, FLIGHT_DEG) — no virtual stick / speed / altitude / flight-control
      * API anywhere near it. MSDK 4.18 has NO GimbalManager (that is MSDK 5.x): the component is
      * dji.sdk.gimbal.Gimbal.rotate() with an ABSOLUTE_ANGLE Rotation (verified against the 4.18 jar).
      * No aircraft link -> nothing is sent (done(false, "not linked")).

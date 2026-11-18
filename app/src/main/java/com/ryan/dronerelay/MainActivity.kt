@@ -571,7 +571,7 @@ class MainActivity : AppCompatActivity() {
         refreshButtons()
     }
     /**
-     * 0.15.0-scale: gimbal preset press (0 / -20 deg). HARD SAFETY RULE: gimbal only — this path may never gain a
+     * 0.15.0-scale: gimbal preset press (0 / FLIGHT_DEG -15 deg). HARD SAFETY RULE: gimbal only — this path may never gain a
      * stick / speed / altitude / flight-mode call. Not linked -> nothing is sent (the buttons say so too).
      */
     private fun gimbalPreset(deg: Int) {
@@ -790,6 +790,10 @@ class MainActivity : AppCompatActivity() {
         pilot.applyProfile(apProfile)      // profile caps + no horizontal fence for this flight (DJI's limits are the backstop)
         pilot.realObstacleGuard = apObstacleGuard
         ObstacleGuard.engageLog(true, apObstacleGuard)?.let { log(it); recorder.event("real-flight", it) }   // "obstacle guard: OFF (relative guard disabled in real flight)"
+        // 0.15.1: autopilot (hover or route) always flies with the camera at the fixed flight angle, same as the training
+        // recordings. Gimbal ONLY (DjiLink.setGimbalPitch -> Gimbal.rotate ABSOLUTE_ANGLE); a failure is logged, never blocks.
+        recorder.event("gimbal-flight", GimbalPresets.eventInfo(GimbalPresets.FLIGHT_DEG))
+        d.setGimbalPitch(GimbalPresets.FLIGHT_DEG) { ok, m -> runOnUiThread { log("AUTOPILOT: camera to ${GimbalPresets.FLIGHT_DEG}\u00b0 " + if (ok) "ok" else "FAILED: $m") } }
         val go = {
             if (c == Autopilot.Choice.ROUTE && plan != null) {
                 navPlan = plan; mapPage?.setPlan(plan)          // the map shows what is being flown
