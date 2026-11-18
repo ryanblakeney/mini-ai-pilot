@@ -8,10 +8,14 @@ import com.ryan.dronerelay.pilot.ports.Planner
 import com.ryan.dronerelay.pilot.ports.RobotState
 import kotlin.math.abs
 import kotlin.math.atan2
+import kotlin.math.ceil
+import kotlin.math.cos
 import kotlin.math.floor
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.sin
+import kotlin.math.sqrt
 
 /**
  * PLAN-3Da Layer-2 pilot: tick-order per cycle (locked, PLAN3DA_DECISIONS_20261116):
@@ -161,6 +165,14 @@ class PilotPlanner(
         // FIX 11a: hoisted grace constants (per-cycle, not per-candidate).
         val graceOn = cfg.firstSlicePoseGrace
         val graceSq = FIRST_SLICE_POSE_GRACE * FIRST_SLICE_POSE_GRACE
+        // FIX 12: backup-corridor pose grace switch (per-cycle; OFF = byte-identical frozen path).
+        val backupGraceOn = cfg.backupPoseGrace
+        // FIX 12 eligibility probe: the grace exists ONLY for the fog ring MAP-1 can never paint
+        // (camera 0.30 m ahead + min-ray shadow keeps ~0.5 m around the pose UNKNOWN forever). It
+        // must NOT grace merely-unpainted fog (lookable space that may hide a real, unmapped pole
+        // — the Plan3dRouteCorridorEscapeTest box_contact class). Evidence: sample the ring at
+        // radius POSE_BACKUP_GRACE-0.05; a majority-UNKNOWN ring is blind fog by construction.
+        val poseRingFog = backupGraceOn && poseRingIsBlindFog(state.north, state.east, state.down, nowMs)
         // A cell-list OCC hit within pathMargin of the START CELL CENTRE cannot veto motion:
         // that inflation bubble is centered where the drone already provably flies, and every
         // primitive's list contains it — so a pose whose centre sits exactly on the (inclusive)
@@ -365,7 +377,20 @@ class PilotPlanner(
                     continue
                 }
             }
-            if (!backup.backupSafe(grid, pc.north, pc.east, pc.down, vn, ve, vD, nowMs)) {
+            // FIX 12 (cfg.backupPoseGrace, default ON; t_bd5a3add smoke23 spawn-in-fog freeze,
+            // BACKUP arm): the braking corridor that starts within the pose-adjacent fog ring may
+            // grace that ring exactly like FIX 11a graced the first slice — every offending
+            // braking-line sample UNKNOWN-only and within POSE_BACKUP_GRACE of the CURRENT pose
+            // (see backupSafePoseGraced for the exact RyanSafeCheck-mirroring rule; the grace
+            // only ever RELAXES the checker's own verdict — an injected checker's false with no
+            // UNKNOWN-only ring violation behind it stays false). Graced passes count as backup
+            // passes (rejBackup keeps the meaning "failed the graced check"); the speed gate gets
+            // the matching graceful ray-walk as a floor RAISE only: max(base cap, graced cap),
+            // so grace ON never commits anything grace OFF would have rejected on speed. OFF
+            // (|| short-circuit and the backupGraceOn ? baseCap branch) is byte-identical frozen.
+            val backupOk = backup.backupSafe(grid, pc.north, pc.east, pc.down, vn, ve, vD, nowMs) ||
+                (poseRingFog && backupSafePoseGraced(pc, vn, ve, state.north, state.east, state.down, nowMs))
+            if (!backupOk) {
                 rejBackup++
                 if (lastBackupFailPC == null) {
                     lastBackupFailPC = pc
@@ -373,7 +398,11 @@ class PilotPlanner(
                 }
                 continue
             }
-            if (hypot(vn.toDouble(), ve.toDouble()) > backup.maxSafeSpeed(grid, pc.north, pc.east, pc.down, state.yawDeg, nowMs)) { rejSpeed++; continue }
+            val baseCap = backup.maxSafeSpeed(grid, pc.north, pc.east, pc.down, state.yawDeg, nowMs)
+            val speedCap = if (backupGraceOn)
+                max(baseCap, maxSafeSpeedPoseGraced(pc, state.yawDeg, state.north, state.east, state.down, nowMs))
+            else baseCap
+            if (hypot(vn.toDouble(), ve.toDouble()) > speedCap) { rejSpeed++; continue }
 
             // FIX 2: a commit clears the stall clock only when it witnesses progress on the
             // goal (forward-dominant) or on the world-fixed route anchor. See field docs.
@@ -610,6 +639,131 @@ class PilotPlanner(
         return out
     }
 
+    /**
+     * FIX 12 eligibility: is the POSE_BACKUP_GRACE ring around the pose BLIND fog — the fog
+     * MAP-1 can NEVER paint (minRay/pose shadow), as opposed to merely-unpainted LOOKABLE fog
+     * that may hide a real, unmapped obstacle (the frozen corridor-test crash class)? Eight
+     * azimuth samples at radius POSE_BACKUP_GRACE - 0.05: a majority (>= 4/8) UNKNOWN reads as
+     * the permanent spawn ring; the moment a mapped FREE region surrounds the pose the ring is
+     * lookable and the grace stays OFF (ambiguous evidence = frozen semantics, conservative).
+     */
+    private fun poseRingIsBlindFog(poseN: Float, poseE: Float, down: Float, nowMs: Long): Boolean {
+        val r = POSE_BACKUP_GRACE - 0.05f
+        var unknown = 0
+        for (k in 0 until 8) {
+            val a = Math.toRadians(45.0 * k)
+            val qn = poseN + (r * cos(a)).toFloat()
+            val qe = poseE + (r * sin(a)).toFloat()
+            if (grid.query(qn, qe, down, nowMs) == CellState.UNKNOWN) unknown++
+        }
+        return unknown >= 4
+    }
+
+    /**
+     * FIX 12 (cfg.backupPoseGrace): graced re-evaluation of the backup contract, planner-local
+     * (RyanSafeCheck.kt and BackupChecker are FROZEN). The braking polyline is recomputed with
+     * the SAME arithmetic as RyanSafeCheck.backupSafe / PlanTestSupport.brakingLineSamples —
+     * double d = v*L + v²/(2a) from PlanConfig, ceil(d/0.1) samples ending at min(d, s*0.1),
+     * degenerate d <= 1e-6 = single start sample, same float step (t*ux).toFloat(), and the same
+     * ±2-cell centre scan with the brakingCheckRadius + 1e-4 Euclidean gate. The check PASSES
+     * when every offending sample (a sample with a non-FREE cell centre in the 0.3 m disc — a
+     * "violation" in brakingContractViolation terms) is UNKNOWN-only AND within
+     * POSE_BACKUP_GRACE of the CURRENT pose: MAP-1 can never paint the ~0.5 m ring around its
+     * own pose (camera 0.30 m ahead of the pose origin + min-ray shadow), so that fog is
+     * structurally unfalsifiable and freezing on it freezes the drone forever (see
+     * PlanConfig.backupPoseGrace for the live-proof). An offending sample whose disc contains an
+     * OCCUPIED centre is fatal (a known hazard is never graced), UNKNOWN beyond the grace circle
+     * is fatal (the grace never extends into lookable fog), and a FULLY CLEAN recomputation is
+     * NOT grace-eligible: the grace only explains UNKNOWN-ring violations away, it never
+     * overrules a checker whose false verdict the re-computation cannot attribute to pose fog
+     * (a permissive map + an always-false fake checker stays always-false — frozen semantics).
+     */
+    private fun backupSafePoseGraced(commit: RoutePoint, velN: Float, velE: Float,
+                                     poseN: Float, poseE: Float, poseD: Float, nowMs: Long): Boolean {
+        val v = hypot(velN.toDouble(), velE.toDouble())
+        val d = v * cfg.latencyS.toDouble() + v * v / (2.0 * cfg.brakeAccel.toDouble())
+        val ux = if (v <= 1e-9) 0.0 else velN / v
+        val ue = if (v <= 1e-9) 0.0 else velE / v
+        val steps = if (d <= 1e-6) 0 else ceil(d / 0.1).toInt()
+        var gracedOffenders = false
+        for (s in 0..steps) {
+            val t = if (d <= 1e-6) 0.0 else minOf(d, s * 0.1)
+            val sn = commit.north + (t * ux).toFloat()
+            val se = commit.east + (t * ue).toFloat()
+            when (backupSampleVerdict(sn, se, commit.down, poseN, poseE, poseD, nowMs)) {
+                SAMPLE_FATAL -> return false
+                SAMPLE_GRACED -> gracedOffenders = true
+            }
+        }
+        return gracedOffenders
+    }
+
+    /**
+     * Per-sample verdict for [backupSafePoseGraced]: CLEAN = every centre within
+     * brakingCheckRadius + 1e-4 queries FREE (identical scan to RyanSafeCheck.sampleClean);
+     * GRACED = every violating centre is UNKNOWN and the sample itself lies within
+     * POSE_BACKUP_GRACE (3-D, same metric as FIX 11a's first-slice grace) of the current pose;
+     * FATAL = an OCCUPIED centre in the disc, or an UNKNOWN violation on a sample beyond it.
+     */
+    private fun backupSampleVerdict(sn: Float, se: Float, down: Float,
+                                    poseN: Float, poseE: Float, poseD: Float, nowMs: Long): Int {
+        val cell = cfg.cell
+        val ci = floor(sn / cell).toInt()
+        val cj = floor(se / cell).toInt()
+        var verdict = SAMPLE_CLEAN
+        for (di in -2..2) for (dj in -2..2) {
+            val cn = (ci + di) * cell + cell / 2f
+            val ce = (cj + dj) * cell + cell / 2f
+            if (hypot((cn - sn).toDouble(), (ce - se).toDouble()) <= cfg.brakingCheckRadius + 1e-4) {
+                val cs = grid.query(cn, ce, down, nowMs)
+                if (cs == CellState.FREE) continue
+                if (cs == CellState.OCCUPIED) return SAMPLE_FATAL
+                val dn = sn - poseN; val de = se - poseE; val dd = down - poseD
+                if (dn * dn + de * de + dd * dd > POSE_BACKUP_GRACE * POSE_BACKUP_GRACE) return SAMPLE_FATAL
+                verdict = SAMPLE_GRACED
+            }
+        }
+        return verdict
+    }
+
+    /**
+     * FIX 12: graceful twin of RyanSafeCheck.maxSafeSpeed for the speed gate (same geometry:
+     * ray-walk from the commit point along the heading, cell/4 = 0.0625 m steps, 20 m cap, same
+     * inverse v = (−1.6 + √(2.56 + 16·(free − margin)))/4). The pose-adjacent fog ring that the
+     * backup grace excuses is skipped here too — an UNKNOWN sample within POSE_BACKUP_GRACE of
+     * the CURRENT pose does NOT stop the walk; the first non-FREE beyond the ring sets the free
+     * distance; an OCCUPIED cell on the walk gives 0. The gate consumes this as a floor RAISE,
+     * max(backup.maxSafeSpeed, this), so a known hazard can never make grace ON stricter than
+     * grace OFF (only more permissive around the ring), and UNKNOWN is never graced beyond it.
+     */
+    private fun maxSafeSpeedPoseGraced(commit: RoutePoint, headingDeg: Float,
+                                       poseN: Float, poseE: Float, poseD: Float, nowMs: Long): Float {
+        val rad = Math.toRadians(headingDeg.toDouble())
+        val ux = cos(rad)
+        val ue = sin(rad)
+        val step = cfg.cell / 4.0
+        var free = 20.0
+        var t = 0.0
+        while (t <= 20.0) {
+            val qn = commit.north + (t * ux).toFloat()
+            val qe = commit.east + (t * ue).toFloat()
+            val cs = grid.query(qn, qe, commit.down, nowMs)
+            if (cs != CellState.FREE) {
+                if (cs == CellState.OCCUPIED) return 0f
+                val dn = qn - poseN; val de = qe - poseE; val dd = commit.down - poseD
+                if (dn * dn + de * de + dd * dd > POSE_BACKUP_GRACE * POSE_BACKUP_GRACE) {
+                    free = t
+                    break
+                }
+            }
+            t += step
+        }
+        val headroom = free - cfg.speedRuleMargin
+        if (headroom <= 0.0) return 0f
+        val v = (-1.6 + sqrt(2.56 + 16.0 * headroom)) / 4.0
+        return if (v < 0.0) 0f else v.toFloat()
+    }
+
     private companion object {
         /** Round-6 start-bubble backstop: past-commit-slice samples keep this from OCC space. */
         const val BUBBLE_MIN_CLEAR_M = 0.30f
@@ -630,6 +784,16 @@ class PilotPlanner(
          * MAP-1 sensor can never retrodict; see PlanConfig.firstSlicePoseGrace).
          */
         const val FIRST_SLICE_POSE_GRACE = 0.5f
+        /**
+         * FIX 12: backup-corridor pose grace radius (m) — offending braking-line samples that
+         * are UNKNOWN-only and within this of the CURRENT pose pass the backup gate (the ring
+         * MAP-1 can never paint; same radius as FIX 11a, own name for clarity of the two rules).
+         */
+        const val POSE_BACKUP_GRACE = FIRST_SLICE_POSE_GRACE
+        /** FIX 12: [backupSampleVerdict] verdicts — clean / graced ring violation / fatal violation. */
+        const val SAMPLE_CLEAN = 0
+        const val SAMPLE_GRACED = 1
+        const val SAMPLE_FATAL = 2
         /**
          * Round-6 envelope gate: every motion survivor is envelope-checked until one commits
          * (survivors <= 135 primitives, so this cap is never binding — measured worst case

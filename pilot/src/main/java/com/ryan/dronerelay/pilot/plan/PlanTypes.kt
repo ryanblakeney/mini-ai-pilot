@@ -93,6 +93,26 @@ data class PlanConfig(
      */
     val firstSlicePoseGrace: Boolean = true,
     /**
+     * FIX 12 (t_bd5a3add smoke23 spawn-in-fog freeze, BACKUP corridor arm): pose-adjacent fog
+     * grace for the BACKUP gate. At spawn the ring of cells within ~0.5 m of the pose is
+     * permanently UNKNOWN (camera sits 0.30 m ahead of the pose origin + min-ray shadow — MAP-1
+     * can never paint cells closer than ~0.5 m), so RyanSafeCheck's braking line (starting only
+     * 0.18-0.75 m from the pose) always crosses that ring: backupSafe=false for ~114/135
+     * candidates EVERY tick, maxSafeSpeed's ray-walk dies on its first step (UNKNOWN -> free=0
+     * -> v_cap=0), LOOK sweeps forever, drone frozen at spawn in 17/23 eval seeds. When true:
+     *  - backupSafe passes if its graced re-evaluation holds: every "offending" braking-line
+     *    sample (no known-FREE cell centre within brakingCheckRadius, same arithmetic as
+     *    RyanSafeCheck/PlanTestSupport) is UNKNOWN-only AND within POSE_BACKUP_GRACE = 0.5 m of
+     *    the CURRENT pose. An OCCUPIED centre behind any offending sample stays fatal.
+     *  - the speed gate uses the same ray-walk (cell/4 steps, 20 m cap, same v-rule inverse)
+     *    but UNKNOWN samples within 0.5 m of the pose are skipped (the walk continues); the
+     *    first non-FREE beyond the ring sets the free distance; OCCUPIED anywhere = v 0.
+     * OFF reproduces the frozen behavior byte-identically (RyanSafeCheck untouched, UNKNOWN
+     * strictly unsafe on the braking corridor). RyanSafeCheck.kt and the BackupChecker
+     * interface are FROZEN — the grace lives in a PilotPlanner-local wrapper.
+     */
+    val backupPoseGrace: Boolean = true,
+    /**
      * FIX 11b (t_bd5a3add smoke23 D1 closure): twin-actuation speed floor (m/s). The Blocks twin
      * attenuates/deadzones sub-0.35 m/s commands, and the constant-accel primitive ramp commits
      * the v=0.4 primitives at only ~0.33 m/s slice-average — slow commits physically never
