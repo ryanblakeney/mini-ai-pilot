@@ -63,6 +63,20 @@ data class PlanConfig(
      * frozen byte-identical suite (envelope off) is untouched.
      */
     val envelopeBlobSupport: Boolean = true,
+    /**
+     * FIX 7b (t_bd5a3add, smoke19/20/21 seed 5000): thin-map-blob smear-aware clearance. When true
+     * AND crashContactM > 0, a committed polyline (and its braking line) additionally keeps
+     * crashContactM + 0.45 m (ThinBlobClearance.requiredM) from the EUCLIDEAN surface of any THIN
+     * OCC blob (per-layer 8-connected region with max inscribed thickness <= 3 cells: smear
+     * columns, thin wall stubs) — the grid demonstrably displaces thin structures by up to ~0.5 m,
+     * so 0.65 per-cell around a smeared blob does NOT guarantee 0.65 from the true obstacle
+     * (smoke19/20: gt_min ~0.02 with every per-cell/blob test satisfied). Thick clusters (>= 4
+     * cells) keep exactly the previous behavior (0.65 + the unchanged FIX 6 closing). RyanAstar
+     * inflates thin blobs by the same radius (one rule, two consumers) so routes never thread lanes
+     * the commit gate eternally vetoes (smoke19/21 crawl-paralysis class). Default ON; live only
+     * when the envelope itself is live, so frozen envelope-off suites stay byte-identical.
+     */
+    val thinBlobClearance: Boolean = true,
     // --- behaviour timeouts / gates ---
     val lookTimeoutS: Float = 3.0f,              // LOOK after 3 s stalled
     val stuckTimeoutS: Float = 3.0f,             // STUCK after 3 s with no valid candidate

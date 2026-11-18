@@ -268,6 +268,25 @@ class PilotPlanner(
                         continue
                     }
                 }
+                // FIX 7b (t_bd5a3add smoke19/20/21 seed 5000, thin-blob smear awareness): the
+                // smeared blob of a thin true obstacle can hide the true surface OUTSIDE the 0.65
+                // per-cell envelope (committed points sat 0.78-0.90 m from mapped cells yet
+                // crossed the true pole at gt_min ~0.02). Same motion + braking-line pair now also
+                // keeps crashContactM + 0.45 SMEAR from THIN map blobs (per-layer 8-connected OCC
+                // regions <= 3 cells thick — the class the grid provably displaces by ~0.5 m);
+                // thick clusters are untouched (no new paralysis around real walls). ThinBlobClearance
+                // shares its rule with RyanAstar's inflation so routes bend around the smear shadow
+                // instead of threading lanes this gate eternally vetoes. cfg flag, envelope-live only.
+                if (cfg.thinBlobClearance) {
+                    if (!ThinBlobClearance.polylineClear(grid, c.worldPoints, cfg.crashContactM, nowMs, cfg.cell)) {
+                        rejContact++
+                        continue
+                    }
+                    if (!ThinBlobClearance.polylineClear(grid, backupLine(pc, vn, ve), cfg.crashContactM, nowMs, cfg.cell)) {
+                        rejContact++
+                        continue
+                    }
+                }
                 // FIX 3 (t_bd5a3add smoke16 seed 5000, crash box_contact gt_min=0.411): fog that
                 // TOUCHES a known obstacle counts as hostile — no motion (nor its braking line)
                 // may commit within crashContactM of an UNKNOWN cell adjacent to an OCCUPIED one.

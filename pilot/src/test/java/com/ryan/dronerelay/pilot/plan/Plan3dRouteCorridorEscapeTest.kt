@@ -54,6 +54,12 @@ class Plan3dRouteCorridorEscapeTest {
         lookTimeoutS = 4f,          // the Plan3dEval overrides (full-sweep LOOK config)
         stuckTimeoutS = 20f,
         lookYawRateDps = 25f,
+        // FIX 7b pin: this suite's contract is escape-BEARING discipline against an UNMAPPED pole
+        // (no map blob exists — smear logic is not its subject). The thin rule legitimately
+        // reorders which gate-passing escape primitive wins near the mapped wall blob, which is a
+        // different contract (pinned ON in Plan3dThinBlobSmearTest); pin the corridor behaviour
+        // exactly as FIX 4 froze it.
+        thinBlobClearance = false,
     )
 
     private fun freeDisc(g: TestGrid, cn: Float, ce: Float, r: Float) {

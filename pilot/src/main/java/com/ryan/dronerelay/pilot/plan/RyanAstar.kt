@@ -69,6 +69,21 @@ class RyanAstar(private val cfg: PlanConfig = PlanConfig()) : RoutePlanner {
     private val qE: FloatArray
     private val qOwn: BooleanArray
 
+    // FIX 7b: THIN-blob smear ring (see ThinBlobClearance for the shared rule). Offsets strictly
+    // BEYOND the FIX-1 margin whose Euclidean distance is <= thinMargin = margin + SMEAR + cell/2
+    // (cell/2 pad so a centre-based hit covers every cell whose VOLUME reaches the gate radius —
+    // conservative toward blocking, never under-inflating vs the commit gate). A coarse cell is
+    // additionally BLOCKED when a thin-blob OCC cell's centre lies in this ring; thick-blob cells
+    // in the ring are ignored, so real walls cost zero new inflation. Disabled (empty ring) when
+    // cfg.thinBlobClearance is off, the envelope is off, or coarseCell is not a whole multiple of
+    // cell — every frozen / frozen-off configuration keeps the pre-FIX search byte-identical.
+    private val thinAware: Boolean
+    private val perFine: Int
+    private val tN: FloatArray
+    private val tE: FloatArray
+    private val tCellI: IntArray
+    private val tCellJ: IntArray
+
     init {
         val f = cfg.cell
         val margin = max(cfg.pathMargin, cfg.crashContactM)
@@ -88,6 +103,35 @@ class RyanAstar(private val cfg: PlanConfig = PlanConfig()) : RoutePlanner {
         qN = FloatArray(ns.size) { ns[it] }
         qE = FloatArray(es.size) { es[it] }
         qOwn = BooleanArray(own.size) { own[it] }
+
+        val ratio = cfg.coarseCell / f
+        val integralCoarse = ratio >= 1f && abs(ratio - ratio.toInt()) < 1e-6f
+        thinAware = cfg.thinBlobClearance && cfg.crashContactM > 0f && integralCoarse
+        perFine = if (integralCoarse) ratio.toInt() else 0
+        val tn = ArrayList<Float>(); val te = ArrayList<Float>(); val ti = ArrayList<Int>(); val tj = ArrayList<Int>()
+        if (thinAware) {
+            val thinMargin = margin + ThinBlobClearance.SMEAR_MARGIN_M + f / 2f
+            val t2 = thinMargin * thinMargin
+            val tlo = kotlin.math.ceil(0.5f - thinMargin / f).toInt()
+            val thi = kotlin.math.floor(thinMargin / f + 0.5f).toInt()
+            for (di in tlo..thi) for (dj in tlo..thi) {
+                val dn = (di - 0.5f) * f
+                val de = (dj - 0.5f) * f
+                val d2 = dn * dn + de * de
+                if (d2 > m2 + 1e-6f && d2 <= t2 + 1e-6f) {
+                    tn.add(dn); te.add(de)
+                    // Fine-cell index containing (coarse centre + dn): centre = (ci*perFine +
+                    // perFine/2)*f and dn = (di-0.5)*f  =>  fine index = ci*perFine + perFine/2 + di - 1.
+                    // tCellI/tCellJ store the offset relative to ci*perFine (added in classify).
+                    ti.add(perFine / 2 + di - 1)
+                    tj.add(perFine / 2 + dj - 1)
+                }
+            }
+        }
+        tN = FloatArray(tn.size) { tn[it] }
+        tE = FloatArray(te.size) { te[it] }
+        tCellI = IntArray(ti.size) { ti[it] }
+        tCellJ = IntArray(tj.size) { tj[it] }
     }
 
     // --- per-instance scratch, reused across replans (generation-stamped) ---
@@ -255,6 +299,24 @@ class RyanAstar(private val cfg: PlanConfig = PlanConfig()) : RoutePlanner {
                 return blocked
             }
             if (qOwn[q] && st != CellState.FREE) allFree = false
+        }
+        // FIX 7b: THIN-blob smear ring — a coarse cell is ALSO blocked when an OCCUPIED fine
+        // cell further out (within routeMargin + SMEAR + cell/2) belongs to a THIN per-layer
+        // blob (ThinBlobClearance.thinAt, per-cycle memoized). Thick-blob cells in the ring are
+        // skipped: real walls cost no extra inflation (T3 no-paralysis guarantee). Conservative
+        // toward FREE bookkeeping: ring hits never demote a FREE cell to UNKNOWN (only the
+        // own-block 2x2 decides FREE, pre-FIX semantics).
+        if (thinAware && tN.isNotEmpty()) {
+            val kd = floor(down / cfg.cell).toInt()
+            val fi0 = ci * perFine; val fj0 = cj * perFine
+            for (q in tN.indices) {
+                if (grid.query(cc + tN[q], ce + tE[q], down, nowMs) == CellState.OCCUPIED &&
+                    ThinBlobClearance.thinAt(grid, fi0 + tCellI[q], fj0 + tCellJ[q], kd, nowMs, cfg.cell)) {
+                    cellClass[cellId] = blocked
+                    classStamp[cellId] = gen
+                    return blocked
+                }
+            }
         }
         val cls = if (allFree) free else unknown
         cellClass[cellId] = cls
