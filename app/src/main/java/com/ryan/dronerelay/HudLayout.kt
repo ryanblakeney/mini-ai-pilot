@@ -38,6 +38,7 @@ class HudActions(
     val tacHud: () -> Unit = {},   // tactical HUD on/off (Settings > Display)
     val recFrames: () -> Unit = {},   // REC-1: record camera frames + synced pose (Settings > Display)
     val camRec: () -> Unit = {},      // VID-1a: "Drone camera: record video on the drone" toggle (Settings, prefs "camrec", default ON)
+    val droneVideos: () -> Unit = {}, // VID-1c: "Drone videos" screen — onboard SD clips, Send to lab (Wi-Fi only by default)
     val ovWorld: () -> Unit = {},     // VID-1b: overlay checkbox "3-D world overlay" (Settings, prefs "ovWorld", default ON)
     val ovInfo: () -> Unit = {},      // VID-1b: overlay checkbox "flight info (ft/mph)" (Settings, prefs "ovInfo", default ON)
     val ovDepth: () -> Unit = {},     // VID-1b: overlay checkbox "AI depth panel" (Settings, prefs "ovDepth", default OFF)
@@ -312,6 +313,7 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
     val panelOvInfoBtn: Button
     val panelOvDepthBtn: Button
     val panelOvBlurBtn: Button
+    val panelDroneVideosBtn: Button   // VID-1c: opens the "Drone videos" screen (onboard SD clips)
     val panelDistTv: TextView
     val panelFenceTv: TextView
     val panelCloseBtn: Button
@@ -514,6 +516,8 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
         col.addView(panelRow(panelAvoidBtn))
         col.addView(panelRow(panelRecFramesBtn))
         col.addView(panelRow(panelCamRecBtn))
+        panelDroneVideosBtn = flat("Drone videos (SD card)") { actions.droneVideos() }
+        col.addView(panelRow(panelDroneVideosBtn))
         // VID-1b: what the pilot wants in the LAB render of this flight (VID-2). Remembered in prefs; the choices
         // ride the first line (k:'ov') of every recording. The phone itself never paints these onto the recorded frames.
         col.addView(header("Overlays (for the lab render)"))

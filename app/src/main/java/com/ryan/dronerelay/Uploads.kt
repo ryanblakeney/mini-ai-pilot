@@ -44,7 +44,12 @@ object Uploads {
     fun queue(ctx: Context): UploadQueue = UploadQueue(File(ctx.getExternalFilesDir(null), "flights"),
         uploadLog = { f -> Recorder.httpUpload(f) }, uploadFrame = { f, b -> Recorder.httpUploadFrame(f, b) },
         framesNetworkOk = { if (framesOnMobile(ctx)) anyNetwork(ctx) else unmetered(ctx) }, logsNetworkOk = { anyNetwork(ctx) }, onLog = { log(it) },
-        liveSettleMs = if (live(ctx)) 1500L else 0L)
+        liveSettleMs = if (live(ctx)) 1500L else 0L,
+        uploadVideo = { f, b -> Recorder.httpUploadVideo(f, b) },
+        videosNetworkOk = { if (videosOnMobile(ctx)) anyNetwork(ctx) else unmetered(ctx) })
+
+    /** VID-1c: onboard video is huge compared to logs/frames — Wi-Fi (unmetered) only unless this toggle is ON (default OFF). */
+    fun videosOnMobile(ctx: Context): Boolean = ctx.getSharedPreferences("relay", Context.MODE_PRIVATE).getBoolean("videosMobile", false)
 
     /** 0.15.6 (Ryan 2026-11-18: "live streaming this stuff if there's a connection instead of waiting until the flight lands"):
      *  frames go up DURING the recording. Settings "Live upload while flying" (prefs relay/liveUpload, default ON). */
@@ -91,7 +96,7 @@ object Uploads {
     /** Resume later even if the app is gone: network constraint per the toggle, plus a delay after server failures. */
     fun schedule(ctx: Context, delayMs: Long) { runCatching {
         val js = ctx.getSystemService(Context.JOB_SCHEDULER_SERVICE) as JobScheduler
-        val net = if (framesOnMobile(ctx)) JobInfo.NETWORK_TYPE_ANY else JobInfo.NETWORK_TYPE_UNMETERED
+        val net = if (framesOnMobile(ctx) || videosOnMobile(ctx)) JobInfo.NETWORK_TYPE_ANY else JobInfo.NETWORK_TYPE_UNMETERED
         js.schedule(JobInfo.Builder(JOB_ID, ComponentName(ctx, UploadJobService::class.java))
             .setRequiredNetworkType(net).setMinimumLatency(delayMs).setBackoffCriteria(30_000L, JobInfo.BACKOFF_POLICY_EXPONENTIAL).build())
     }.onFailure { Diag.d("upload", "job schedule failed: $it") } }

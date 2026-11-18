@@ -18,6 +18,7 @@ import androidx.core.app.ActivityCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.*
 import kotlin.math.sqrt
@@ -87,6 +88,9 @@ class MainActivity : AppCompatActivity() {
     private val camRecHandler = android.os.Handler(android.os.Looper.getMainLooper())
     /** 1 Hz driver for the k:'cr' cadence lines: runs only while an app recording is open (CameraRecorder decides what to write). */
     private val camRecTick = object : Runnable { override fun run() { camRecCtrl?.tick(); if (recorder.recording) camRecHandler.postDelayed(this, 500) } }
+    /** VID-1c: "Drone videos" page (onboard SD clips). Same camera-component-only link rule as camRecCtrl. */
+    private var videosPage: DroneVideosPage? = null
+    private val videosOps by lazy { DjiCameraOps(link = { if (link === dji) dji else null }) }
     /** 0.15.0-scale: the capture-checklist brain (pure); fed from the telemetry callback while SCALE is armed. */
     private val segCheck = SegmentCheck(autoAdvance = true)   // 0.15.4: passes advance by themselves
 
@@ -248,6 +252,7 @@ class MainActivity : AppCompatActivity() {
             ovInfo = { toggleOverlay(OverlayChoices.P_INFO, "flight info (ft/mph)", OverlayChoices.DEFAULT.info) },
             ovDepth = { toggleOverlay(OverlayChoices.P_DEPTH, "AI depth panel", OverlayChoices.DEFAULT.depth) },
             ovBlur = { toggleOverlay(OverlayChoices.P_BLUR, "blur people", OverlayChoices.DEFAULT.blur) },
+            droneVideos = { showDroneVideos() },   // VID-1c
             autopilot = { autopilotTap() },
             battery = { openBatterySettings() },
             worldView = { LiveMap.worldView = !LiveMap.worldView; prefs.edit().putBoolean("worldView", LiveMap.worldView).apply(); worldViewV?.show(LiveMap.worldView); refreshButtons() },
@@ -294,9 +299,15 @@ class MainActivity : AppCompatActivity() {
         ))
         mp.visibility = View.GONE
         mapPage = mp
+        // VID-1c: the "Drone videos" page sits in the same root stack as the map page (video/links stay alive under it).
+        val vp = DroneVideosPage(this, DroneVideoActions(
+            back = { showHud() }, refresh = { refreshVideos() }, send = { sendVideo(it) }, toggleMobile = { toggleVideosMobile() }))
+        vp.visibility = View.GONE
+        videosPage = vp
         val root = FrameLayout(this)
         root.addView(h, FrameLayout.LayoutParams(-1, -1))
         root.addView(mp, FrameLayout.LayoutParams(-1, -1))
+        root.addView(vp, FrameLayout.LayoutParams(-1, -1))
         setContentView(root)
         // immersive: hide system bars, transient on swipe
         WindowCompat.setDecorFitsSystemWindows(window, false)
@@ -321,8 +332,84 @@ class MainActivity : AppCompatActivity() {
 
     private fun showHud() {
         mapPage?.visibility = View.GONE
+        videosPage?.visibility = View.GONE   // VID-1c: the videos page closes the same way the map does
         hud?.bringToFront()
         showingMap = false
+    }
+
+    // ---------------- VID-1c: "Drone videos" — onboard SD clips, matched to flights, Send to lab over the link ----------------
+    private val flightsDir get() = File(getExternalFilesDir(null), "flights")
+
+    private fun showDroneVideos() {
+        val vp = videosPage ?: return   // fly layout only
+        vp.visibility = View.VISIBLE; vp.bringToFront()
+        vp.setMobilePolicy(Uploads.videosOnMobile(this))
+        refreshVideos()
+    }
+
+    /** Lists the SD videos (camera ops on a worker thread, honest 20 s timeout) and matches them to local flight logs. */
+    private fun refreshVideos() {
+        val vp = videosPage ?: return
+        vp.setStatus("Reading the drone's SD card...")
+        val ops = videosOps
+        val supported = runCatching { ops.downloadSupported() }.getOrDefault(false)
+        Thread {
+            var clips: List<OnboardClip> = emptyList(); var detail = ""
+            if (!runCatching { ops.available() }.getOrDefault(false)) detail = "No drone camera linked - connect the aircraft to read its SD card."
+            else {
+                val latch = java.util.concurrent.CountDownLatch(1)
+                ops.listVideos { c, d -> clips = c; detail = d; latch.countDown() }
+                if (!latch.await(20, java.util.concurrent.TimeUnit.SECONDS)) detail = "No answer from the drone's media manager (20 s) - refresh and try again."
+            }
+            val matches = DroneVideos.matchClips(flightsDir)
+            runOnUiThread {
+                vp.setDownloadSupported(supported, detail)
+                vp.setClips(clips.map { it.copy(flight = matches[it.name]) })
+                vp.setStatus(if (clips.isEmpty()) detail.ifEmpty { "No videos on the drone's SD card." } else "${clips.size} video(s) on the SD - $detail")
+            }
+        }.start()
+    }
+
+    /** Download one clip into flights/videos/<flight>/ then hand it to the persistent queue (Wi-Fi only by default). */
+    private fun sendVideo(clip: OnboardClip) {
+        val vp = videosPage ?: return
+        val ops = videosOps
+        val dir = DroneVideos.videoDir(flightsDir, clip.flight)
+        val dest = File(dir, clip.name)
+        if (dest.exists() && dest.length() > 0) {
+            vp.setSent(clip.name)
+            vp.setStatus("${clip.name} is already on the phone - it is in the upload queue (" + (if (Uploads.videosOnMobile(this)) "Wi-Fi or mobile data" else "Wi-Fi only") + ")")
+            Uploads.kick(applicationContext)
+            return
+        }
+        vp.setIdle(clip.name); vp.setProgress(clip.name, 0)
+        vp.setStatus("Downloading ${clip.name} (${DroneVideos.sizeMb(clip.sizeBytes)}) from the drone over the link...")
+        log("drone video: download ${clip.name} started")
+        Thread {
+            val latch = java.util.concurrent.CountDownLatch(1)
+            var ok = false; var det = "no answer from the drone media manager (10 min timeout)"
+            ops.downloadVideo(clip.name, dir, onProgress = { p -> runOnUiThread { vp.setProgress(clip.name, p) } }) { o, d -> ok = o; det = d; latch.countDown() }
+            val got = latch.await(10, java.util.concurrent.TimeUnit.MINUTES)
+            runOnUiThread {
+                if (got && ok) {
+                    vp.setSent(clip.name)
+                    vp.setStatus("$det - queued for upload (" + (if (Uploads.videosOnMobile(this)) "Wi-Fi or mobile data" else "Wi-Fi only") + ")")
+                    log("drone video: $det, queued"); Uploads.kick(applicationContext)
+                } else {
+                    vp.setIdle(clip.name)
+                    vp.setStatus("Download failed: $det")
+                    log("drone video: download of ${clip.name} FAILED: $det")
+                }
+            }
+        }.start()
+    }
+
+    private fun toggleVideosMobile() {
+        val v = !Uploads.videosOnMobile(this)
+        prefs.edit().putBoolean("videosMobile", v).apply()
+        videosPage?.setMobilePolicy(v)
+        log("video uploads on mobile data: " + if (v) "ON" else "off (Wi-Fi only)")
+        Uploads.kick(applicationContext)
     }
 
     // ---------------------------------------------------------------- NAV1 Step C: pre-flight, activation, runtime controls

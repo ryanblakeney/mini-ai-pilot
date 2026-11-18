@@ -10,9 +10,10 @@ import android.content.SharedPreferences
  * Card defaults: [x] world [x] info [ ] depth [x] blur.
  */
 data class OverlayChoices(val world: Boolean, val info: Boolean, val depth: Boolean, val blur: Boolean) {
-    /** Header line for the flight log (first line, k:'ov'): 1/0 per checkbox, phone time in t. */
+    /** Header line for the flight log (first line, k:'ov'): 1/0 per checkbox, phone time in t,
+     *  and the display units (VID-1: "ft/mph" — the lab renderer draws flight info in these units). */
     fun headerLine(t: Long): String =
-        """{"k":"ov","t":$t,"world":${if (world) 1 else 0},"info":${if (info) 1 else 0},"depth":${if (depth) 1 else 0},"blur":${if (blur) 1 else 0}}"""
+        """{"k":"ov","t":$t,"units":"${Units.DISPLAY}","world":${if (world) 1 else 0},"info":${if (info) 1 else 0},"depth":${if (depth) 1 else 0},"blur":${if (blur) 1 else 0}}"""
 
     companion object {
         /** Checkbox glyph + label for the Settings panel (same wording as the VID-1 card). */

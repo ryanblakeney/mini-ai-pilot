@@ -50,6 +50,11 @@ class CameraRecorderTest {
             val r = if (fileResults.isEmpty()) null to "SD listing empty (file may not be flushed yet)" else fileResults.removeFirst()
             done(r.first, r.second)
         }
+        // VID-1c seams (honest minimal fakes — the screen's logic is tested in DroneVideosTest, the DJI glue is not JVM-testable)
+        var dlSupported = false
+        override fun downloadSupported(): Boolean = dlSupported
+        override fun listVideos(done: (List<OnboardClip>, String) -> Unit) { calls += "list-videos"; done(emptyList(), "fake ops: no listing") }
+        override fun downloadVideo(name: String, destDir: java.io.File, onProgress: (Int) -> Unit, done: (Boolean, String) -> Unit) { calls += "download"; done(false, "fake ops: no download") }
     }
 
     private var now = 0L

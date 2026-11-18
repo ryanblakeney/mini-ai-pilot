@@ -32,6 +32,10 @@ class UploadQueue(
     private val logEveryMs: Long = 10_000L,
     /** 0.15.6 LIVE: frames of the recording in progress go up too once they are this old (fully written). 0 = old behaviour. */
     private val liveSettleMs: Long = 0L,
+    /** VID-1c: drone onboard video (flights/videos/<flight>/<clip>) — uploaded LAST, the files are large. */
+    private val uploadVideo: (File, String) -> Boolean = { _, _ -> false },
+    /** VID-1c: videos ride Wi-Fi only unless Ryan flips the toggle (files are large). */
+    private val videosNetworkOk: () -> Boolean = { true },
 ) {
     companion object {
         const val MANIFEST = ".uploaded"
@@ -40,7 +44,7 @@ class UploadQueue(
         fun nextPassDelayMs(failedPasses: Int): Long = 30_000L shl (failedPasses - 1).coerceIn(0, 4)
     }
 
-    enum class Kind { LOG, FRAME }
+    enum class Kind { LOG, FRAME, VIDEO }
     data class Item(val kind: Kind, val base: String, val file: File)
     enum class Stop { DONE, NO_NETWORK, SERVER, NOTHING }
     data class Result(val uploaded: Int, val left: Int, val stop: Stop)
@@ -49,6 +53,8 @@ class UploadQueue(
     data class Active(val logName: String?, val frameBase: String?) { companion object { val NONE = Active(null, null) } }
 
     private val framesRoot get() = File(flightsDir, "frames")
+    /** VID-1c: downloaded drone clips wait here, one dir per matched flight ("unmatched" when no log names the clip). */
+    private val videosRoot get() = File(flightsDir, "videos")
 
     private fun readSet(f: File): Set<String> = runCatching { f.readLines().map { it.trim() }.filter { it.isNotEmpty() }.toSet() }.getOrDefault(emptySet())
     fun confirmedLogs(): Set<String> = readSet(File(flightsDir, JSONL_MANIFEST))
@@ -73,6 +79,12 @@ class UploadQueue(
                     (!live || now - it.lastModified() >= liveSettleMs) }?.sortedBy { it.name }
                 ?.forEach { out += Item(Kind.FRAME, d.name, it) }
         }
+        // VID-1c: videos last (big files must never starve logs/frames). ".part-*" staging dirs and dot files are invisible here.
+        videosRoot.listFiles()?.filter { it.isDirectory && !it.name.startsWith(".") }?.sortedBy { it.name }?.forEach { d ->
+            val done = confirmedFrames(d)
+            d.listFiles()?.filter { it.isFile && !it.name.startsWith(".") && !it.name.endsWith(".part") && it.length() > 0 && it.name !in done }
+                ?.sortedBy { it.name }?.forEach { out += Item(Kind.VIDEO, d.name, it) }
+        }
         return out
     }
 
@@ -83,8 +95,16 @@ class UploadQueue(
         return f.name in confirmedFrames(dir)
     }
 
-    private fun send(it: Item): Boolean = runCatching { if (it.kind == Kind.LOG) uploadLog(it.file) else uploadFrame(it.file, it.base) }.getOrDefault(false)
-    private fun netOk(it: Item) = runCatching { if (it.kind == Kind.LOG) logsNetworkOk() else framesNetworkOk() }.getOrDefault(false)
+    private fun send(it: Item): Boolean = runCatching { when (it.kind) {
+        Kind.LOG -> uploadLog(it.file)
+        Kind.FRAME -> uploadFrame(it.file, it.base)
+        Kind.VIDEO -> uploadVideo(it.file, it.base)     // base = flight dir name ("unmatched" when no log names the clip)
+    } }.getOrDefault(false)
+    private fun netOk(it: Item) = runCatching { when (it.kind) {
+        Kind.LOG -> logsNetworkOk()
+        Kind.FRAME -> framesNetworkOk()
+        Kind.VIDEO -> videosNetworkOk()
+    } }.getOrDefault(false)
 
     /** Upload until nothing is left, the network policy says wait, or the server keeps failing. [active] is re-read every batch. */
     fun runOnce(active: () -> Active = { Active.NONE }): Result {

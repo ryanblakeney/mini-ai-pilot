@@ -30,8 +30,9 @@ class OverlayHeaderTest {
     }
 
     @Test fun headerLineIsStableJsonWithOneZeroPerBox() {
-        assertEquals("""{"k":"ov","t":42,"world":1,"info":1,"depth":0,"blur":1}""", OverlayChoices.DEFAULT.headerLine(42))
-        assertEquals("""{"k":"ov","t":42,"world":0,"info":0,"depth":1,"blur":0}""", OverlayChoices(false, false, true, false).headerLine(42))
+        assertEquals("""{"k":"ov","t":42,"units":"ft/mph","world":1,"info":1,"depth":0,"blur":1}""", OverlayChoices.DEFAULT.headerLine(42))
+        assertEquals("""{"k":"ov","t":42,"units":"ft/mph","world":0,"info":0,"depth":1,"blur":0}""", OverlayChoices(false, false, true, false).headerLine(42))
+        assertEquals("ft/mph", Units.DISPLAY)   // 0.16.0: the header states the app's display units for the lab renderer
     }
 
     @Test fun checkboxChoicesAreRememberedInPrefs() {
@@ -59,7 +60,7 @@ class OverlayHeaderTest {
         r.recorder.telemetry(Telemetry(1000L, "test", 0.0, 0.0, 0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 90, 0.0, true, 10))
         r.recorder.stop()
         val lines = r.flightLines()
-        assertEquals("""{"k":"ov","t":123,"world":1,"info":1,"depth":0,"blur":1}""", lines.first())
+        assertEquals("""{"k":"ov","t":123,"units":"ft/mph","world":1,"info":1,"depth":0,"blur":1}""", lines.first())
         assertTrue(lines.indexOfFirst { it.contains("\"e\":\"frames\"") } > 0)
         assertTrue(lines.indexOfFirst { it.contains("\"k\":\"t\"") } > 0)
     }

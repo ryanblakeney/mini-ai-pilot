@@ -146,6 +146,8 @@ class Recorder(private val ctx: Context, private val onLog: (String) -> Unit,
         fun httpUpload(f: File): Boolean = post("$SINK?name=${f.name}", f)
         /** frames land under flights/<flightBase>/ on the sink (see tools/logsink.py). */
         fun httpUploadFrame(f: File, base: String): Boolean = post("$SINK?name=${f.name}&flight=$base", f)
+        /** VID-1c: downloaded drone clips land under flights/<flightBase>/ too — next to the log and frames of their flight. */
+        fun httpUploadVideo(f: File, base: String): Boolean = post("$SINK?name=${f.name}&flight=$base", f)
         private fun post(url: String, f: File): Boolean = try {
             val c = URL(url).openConnection() as HttpURLConnection
             c.connectTimeout = 4000; c.readTimeout = 8000; c.requestMethod = "POST"; c.doOutput = true

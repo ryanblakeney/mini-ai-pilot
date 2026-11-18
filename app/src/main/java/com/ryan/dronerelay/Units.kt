@@ -9,6 +9,9 @@ import java.util.Locale
 object Units {
     const val FT_PER_M = 3.28084
     const val MPH_PER_MS = 2.23694
+    /** VID-1: what units the screen shows, stated in the recording's k:'ov' header so the lab renderer (VID-2)
+     *  draws flight info in the SAME units the pilot saw. Display only — recordings stay metric inside. */
+    const val DISPLAY = "ft/mph"
     fun ft(m: Double): Double = m * FT_PER_M
     fun mph(ms: Double): Double = ms * MPH_PER_MS
     fun degF(c: Double): Double = c * 9.0 / 5.0 + 32.0

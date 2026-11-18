@@ -1,5 +1,7 @@
 package com.ryan.dronerelay
 
+import java.io.File
+
 /**
  * VID-1a: narrow seam over the drone's OWN onboard camera recording (DJI MSDK 4.18: dji.sdk.camera.Camera
  * + its MediaManager — all DJI-specific glue lives in DjiCamera.kt). Every method is completion-style:
@@ -20,6 +22,12 @@ interface DroneCameraOps {
     fun watchRecordingSeconds(onSeconds: (Int) -> Unit): (() -> Unit)?
     /** Newest video file on the drone's SD card (name null = not listable yet); detail is honest context. */
     fun newestVideoFile(done: (name: String?, detail: String) -> Unit)
+    /** VID-1c: can this link PULL files from the drone at all (Camera.isMediaDownloadModeSupported)? False = say so plainly. */
+    fun downloadSupported(): Boolean
+    /** VID-1c: every video on the SD (flight left null; the screen matches flights itself). Empty list + honest detail on any failure. */
+    fun listVideos(done: (clips: List<OnboardClip>, detail: String) -> Unit)
+    /** VID-1c: fetch one clip into destDir (progress 0..100). Lands as <name>.part, renamed only when fully written. */
+    fun downloadVideo(name: String, destDir: File, onProgress: (pct: Int) -> Unit, done: (ok: Boolean, detail: String) -> Unit)
 }
 
 /**
