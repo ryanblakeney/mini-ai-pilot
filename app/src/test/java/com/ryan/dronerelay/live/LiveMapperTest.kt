@@ -11,17 +11,17 @@ import org.junit.Test
 class LiveMapperTest {
     private val none = ParallaxProvider { _, _, _ -> emptyList() }
 
-    /** Hover 3 m up, gimbal -10, ultrasonic 3 m; [n] frames at 4 Hz against a wall 30 m north. */
-    private fun run(n: Int, wall: Float = 30f, usUsed: Boolean = true, alt: Double = 3.0, provider: ParallaxProvider = none, vel: Double = 0.0): Pair<LiveMapper, List<LiveUpdate?>> {
+    /** Hover 3 m up, gimbal [gimbal] (default -20: MS-7 gate — only gimbal <= -15 feeds ground scale), ultrasonic 3 m; [n] frames at 4 Hz against a wall 30 m north. */
+    private fun run(n: Int, wall: Float = 30f, usUsed: Boolean = true, alt: Double = 3.0, gimbal: Double = -20.0, provider: ParallaxProvider = none, vel: Double = 0.0): Pair<LiveMapper, List<LiveUpdate?>> {
         val m = LiveMapper(parallax = provider)
         val ups = ArrayList<LiveUpdate?>()
         var t = 0L
         for (i in 0 until n) {
             // telemetry at 20 Hz for the frame's pose
-            repeat(5) { k -> m.onTelemetry(LiveTestScene.tele(t + k * 50L, alt = alt, gimbal = -10.0, us = alt, usUsed = usUsed, north = vel * (t + k * 50L) / 1000.0, velN = vel)); }
+            repeat(5) { k -> m.onTelemetry(LiveTestScene.tele(t + k * 50L, alt = alt, gimbal = gimbal, us = alt, usUsed = usUsed, north = vel * (t + k * 50L) / 1000.0, velN = vel)); }
             t += 250L
             val north = (vel * (t - 200L) / 1000.0).toFloat()
-            ups += m.onDisparity(LiveTestScene.disparity(north, alt.toFloat(), 0f, -10f, wall), t)?.first
+            ups += m.onDisparity(LiveTestScene.disparity(north, alt.toFloat(), 0f, gimbal.toFloat(), wall), t)?.first
         }
         return m to ups
     }
@@ -85,7 +85,7 @@ class LiveMapperTest {
         val u = ups.last()!!
         assertTrue("total ${u.stage.total} grid ${u.stage.grid}", u.stage.total >= u.stage.grid); assertTrue(u.stage.grid >= 0)
         val st = JSONObject(u.stageJson()); assertEquals("st", st.getString("k")); assertTrue(st.has("scale") && st.has("grid") && st.has("plan") && st.has("total") && st.has("depth"))
-        assertTrue(u.stageJson(), st.has("pitch") && st.has("gimbal") && st.has("roll")); assertEquals(u.stageJson(), -10.0, st.getDouble("gimbal"), 1e-2)       // (c) both logged
+        assertTrue(u.stageJson(), st.has("pitch") && st.has("gimbal") && st.has("roll")); assertEquals(u.stageJson(), -20.0, st.getDouble("gimbal"), 1e-2)       // (c) both logged
         val ps = JSONObject(u.scaleJson()); assertEquals("ps", ps.getString("k")); assertTrue(ps.getDouble("a") > 0)
         val snap = JSONObject(m.gridSnapshotJson(2500L, u.pose)); assertEquals("g", snap.getString("k")); assertEquals(0, snap.getJSONArray("c").length() % 3); assertTrue("n=${snap.getInt("n")}", snap.getInt("n") > 0)
         assertEquals(0.25, snap.getDouble("cell"), 1e-6)
@@ -99,8 +99,8 @@ class LiveMapperTest {
 
     @Test fun updateIsFastEnoughOnTheJvm() {
         val m = LiveMapper(); val ms = ArrayList<Long>(); var t = 0L
-        repeat(40) { i -> repeat(5) { k -> m.onTelemetry(LiveTestScene.tele(t + k * 50L, north = 2.0 * (t + k * 50L) / 1000.0, velN = 2.0)) }; t += 250L
-            val d = LiveTestScene.disparity((2.0 * (t - 200L) / 1000.0).toFloat(), 3f, 0f, -10f, 60f)
+        repeat(40) { i -> repeat(5) { k -> m.onTelemetry(LiveTestScene.tele(t + k * 50L, gimbal = -20.0, north = 2.0 * (t + k * 50L) / 1000.0, velN = 2.0)) }; t += 250L
+            val d = LiveTestScene.disparity((2.0 * (t - 200L) / 1000.0).toFloat(), 3f, 0f, -20f, 60f)
             val t0 = System.nanoTime(); val u = m.onDisparity(d, t)?.first; val e = (System.nanoTime() - t0) / 1_000_000; if (u != null && !u.unscaled) ms += e }
         println("LiveMapper JVM per frame (scale + grid + planner every 500 ms): median ${ms.sorted()[ms.size / 2]} ms, max ${ms.maxOrNull()} ms over ${ms.size} frames; grid stage median ${m.lastUpdate!!.stage.grid} ms")
         assertTrue(ms.isNotEmpty())
@@ -108,8 +108,8 @@ class LiveMapperTest {
 
     @Test fun theShadowPlannerRunsInThePipeline_andItsDecisionLineIsEmitted() {
         val m = LiveMapper(); var t = 0L; var sp: String? = null; var snap: String? = null
-        repeat(14) { repeat(5) { k -> m.onTelemetry(LiveTestScene.tele(t + k * 50L, gimbal = -10.0, velN = 0.0)) }; t += 250L
-            m.onDisparity(LiveTestScene.disparity(0f, 3f, 0f, -10f, 25f), t)?.second?.forEach { l -> if (l.contains("\"k\":\"sp\"")) sp = l; if (l.contains("\"k\":\"g\"")) snap = l } }
+        repeat(14) { repeat(5) { k -> m.onTelemetry(LiveTestScene.tele(t + k * 50L, gimbal = -20.0, velN = 0.0)) }; t += 250L
+            m.onDisparity(LiveTestScene.disparity(0f, 3f, 0f, -20f, 25f), t)?.second?.forEach { l -> if (l.contains("\"k\":\"sp\"")) sp = l; if (l.contains("\"k\":\"g\"")) snap = l } }
         assertNotNull("no shadow decision line", sp); assertNotNull("no grid snapshot line", snap)
         val d = m.lastDecision!!; assertTrue(d.clearanceAheadM.isFinite()); assertEquals(25f, d.clearanceAheadM, 3f)      // the wall 25 m ahead, in metres
         assertTrue(m.lastUpdate!!.stage.plan >= 0)

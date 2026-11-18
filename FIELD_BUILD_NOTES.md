@@ -1,3 +1,19 @@
+# Drone Relay 0.15.x-ms7 (shadow fuse — **NOT shipped as APK**)
+
+Branch `ms7-scale-fuse` (worktree `.worktrees/ms7`) from `ms2-scale-capture` (0.15.0-scale). Local only, never pushed, **no APK built, versionName unchanged** — next APK only after the MS-2 flights.
+Tests: `./build.sh :app:testDebugUnitTest` + `:pilot:test` — counts in the MS-7 RESULT note of the plan (all green; +14 new live-package tests).
+
+## What it is (MS-7, shadow only)
+The phone now keeps **three independent scale estimators** and cross-checks them every frame instead of trusting one pooled fit: GROUND pairs (only at gimbal **<= -15 deg** — a height scale is worthless at a shallow pitch), PARALLAX-2 pairs, and a ModelAnchor seam for a future metric-capable model (null on the phone today — the deployed DA-V2 is relative). Per source: `s_i = fit.zOf(dRef)` (metres claimed at the frame's median disparity). Fuse = median of the active `s_i`, keep sources agreeing within **15 % inclusive**, refit on the agreed sources' pooled pairs; **>= 2 active with nobody agreeing = UNSCALED** (MS-0 showed one metric claim alone can be scene-driven garbage: W1 anchor bias 0.341). Pure display + REC-1 — the grid/tracker/planner paths are unchanged and ShadowPlanner has zero diff.
+
+## What changed
+- `ScaleFuse.kt` (new): `SourceFit`, `ScaleDecision` + the new REC-1 **`k:"sf"` line** every processed frame: `{t, sg, sp, sm, s(chosen metres), chosen, agree, unscaled}` — every source's claim logged even when rejected.
+- `LiveMapper.kt`: `TimedPairs` tags pairs by source ("ground"/"parallax"/"model"); new cfg `groundScaleMaxGimbalDeg = -15` (grid ground filter UNCHANGED — only the scale feed is gated); injectable `ModelAnchor` seam (claims capped 150/frame); per-frame per-source fits -> `ScaleFuse.fuse` -> pooled agreed-pairs refit -> the existing `ScaleTracker` (EMA + temporal gate) unchanged; `LiveUpdate.scaleDecision`.
+- `WorldView.kt` top line: `scale: ground+parallax 21.4 m`, or on conflict `UNSCALED (gnd 21.3 m ≠ par 6.9 m)` — every claim shown, pure display.
+- Tests (+14): `ScaleFuseTest` (single source, 3-source majority vs a model outlier, two disagreeing = UNSCALED, inclusive 15 % boundary, invalid fit inactive, dRef) and `LiveMapperScaleFuseTest` (gimbal 0 gates ground out of scale but pairs still count, gimbal -20 -> chosen "ground", injected fake metric anchor: truthful claim becomes the chosen source, 3x-wrong claim rejected by the majority, sf JSON shape on the wire). `LiveMapperTest` scenes moved from gimbal -10 to -20 (the old scenes assert the pooled-fit behaviour the locked gate replaces).
+- Root cause found while wiring the parallax fixture: ground is nearer than a wall while `dd/dn > alt/wallDist` — a metric wall fixture must only emit points where the wall is actually what the camera sees, else the fit gets ground disparity against wall distances.
+- Fold-7 timing for the fuse stage is NOT measured here — it lands with the replay phase (JVM-on-sable numbers are labelled as such) and the APK after MS-2.
+
 # Drone Relay 0.15.0-scale ("Scale capture" recording mode)
 
 Branch `ms2-scale-capture` (worktree `.worktrees/ms2`) from `int1-shadow` (0.14.0-field). Local only, not pushed, not installed.

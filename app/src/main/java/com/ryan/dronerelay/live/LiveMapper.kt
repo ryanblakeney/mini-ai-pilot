@@ -18,6 +18,13 @@ import kotlin.math.hypot
 /** Source of metric parallax points (PARALLAX-2 estimator on the phone, a fake in tests). */
 fun interface ParallaxProvider { fun points(frames: List<GrayFrame>, poses: List<PoseSample>, intr: Intrinsics): List<ParallaxPoint> }
 
+/**
+ * MS-7 seam for source 3: a METRIC-CAPABLE depth model's own claim as (disp_at_pixel, 1/claim_m) pairs (claim 3-8 m, capped per frame
+ * by the caller). The deployed phone model is RELATIVE and has no claim -> null on the phone build; the seam is wired and JVM-tested
+ * via injection (the replay harness injects MS-0's anchor recipe offline).
+ */
+fun interface ModelAnchor { fun pairsFor(disp: FloatArray, tMs: Long): List<DispPair>? }
+
 data class LiveConfig(
     val depthW: Int = 448, val depthH: Int = 252,
     val grayW: Int = 320, val grayH: Int = 180,
@@ -32,6 +39,7 @@ data class LiveConfig(
     val snapEveryMs: Long = 2_000L,
     val snapMaxCells: Int = 3_000,
     val takeoffGroundFallback: Boolean = true, // no ultrasonic: assume the ground is at take-off level (flagged in the log)
+    val groundScaleMaxGimbalDeg: Float = -15f, // MS-7: ground pairs feed SCALE only at gimbal <= this (TanDepth: height scale fails at shallow pitch); the grid ground filter is NOT gated
     val gridCfg: GridConfig = GridConfig.live(),
 )
 
@@ -41,6 +49,7 @@ data class LiveUpdate(
     val tMs: Long, val stage: StageMs, val fit: AffineFit?, val unscaled: Boolean, val groundPairs: Int, val parallaxPairs: Int,
     val occupied: Int, val groundFiltered: Int, val pending: Int, val groundDown: Float, val groundSource: String,
     val pose: NavSample?, val poseLagMs: Long,
+    val scaleDecision: ScaleDecision? = null,
 ) {
     fun stageJson(): String = """{"k":"st","t":$tMs,"scale":${stage.scale},"grid":${stage.grid},"plan":${stage.plan},"total":${stage.total},"depth":${stage.depth},"parallax":${stage.parallax},""" +
         """"occ":$occupied,"gf":$groundFiltered,"pend":$pending,"gp":$groundPairs,"pp":$parallaxPairs,"unscaled":$unscaled,"gsrc":"$groundSource","gdown":${fmt(groundDown)},""" +
@@ -69,6 +78,7 @@ class LiveMapper(
     val history: PoseHistory = PoseHistory(),
     private val parallax: ParallaxProvider = ParallaxProvider { f, p, i -> Parallax.estimator().estimate(f, p, i) },
     private val nanos: () -> Long = System::nanoTime,
+    private val modelAnchor: ModelAnchor? = null,
 ) {
     val grid = RollingGrid(cfg.gridCfg)
     val tracker = ScaleTracker()
@@ -81,7 +91,7 @@ class LiveMapper(
     private val rx = cfg.gridCfg.raysX; private val ry = cfg.gridCfg.raysY
     private val rayFrameGeom = DepthFrame(0L, rx, ry, fx * rx / cfg.depthW, fy * ry / cfg.depthH, cx * rx / cfg.depthW, cy * ry / cfg.depthH, FloatArray(rx * ry))
 
-    private class TimedPairs(val tMs: Long, val pairs: List<DispPair>, val ground: Boolean)
+    private class TimedPairs(val tMs: Long, val pairs: List<DispPair>, val src: String)
     private val pairBuf = ArrayList<TimedPairs>()
     private class Snap(val tMs: Long, val disp: FloatArray, var done: Boolean = false)
     private val snaps = ArrayList<Snap>()
@@ -114,7 +124,7 @@ class LiveMapper(
         // ---- ground height: ultrasonic when it is in use, else (flagged) take-off level
         val us = nav.ultrasonicM
         pairBuf.removeAll { tMs - it.tMs > cfg.pairWindowMs }
-        val pp = pairBuf.filter { !it.ground }.sumOf { it.pairs.size }
+        val pp = pairBuf.filter { it.src == ScaleFuse.PARALLAX }.sumOf { it.pairs.size }
         val usOk = nav.ultrasonicUsed && us.isFinite() && us in US_MIN..US_MAX
         // height above ground for the ground pairs + the ground filter: ultrasonic when in use; otherwise (flagged, only when parallax has
         // not given scale pairs) the height above take-off, i.e. "the ground is flat at take-off level"
@@ -124,17 +134,35 @@ class LiveMapper(
         if (usOk) { groundDown = pose.down + us; gsrc = "ultrasonic" }
         else if (takeoffOk) { groundDown = 0f; gsrc = "takeoff" }
         else { groundDown = Float.NaN; gsrc = "none" }
-        // ---- scale
+        // ---- scale (MS-7 shadow fuse: per-source fits -> median + 15 % agreement gate -> pooled refit of the agreed sources only)
         val ts0 = nanos()
         var gp = 0
-        if (hag.isFinite()) { val g = groundPairs(pose, hag, disp); gp = g.size; if (g.isNotEmpty()) pairBuf += TimedPairs(tMs, g, true) }
-        val fit = tracker.update(AffineDepth.fit(pairBuf.flatMap { it.pairs }, tMs), tMs)
+        if (hag.isFinite()) {
+            val g = groundPairs(pose, hag, disp); gp = g.size
+            // ground feeds SCALE only at a steep-enough gimbal (TanDepth: a height scale is worthless at a shallow pitch); the grid ground filter above is unchanged
+            if (g.isNotEmpty() && nav.gimbalPitchDeg <= cfg.groundScaleMaxGimbalDeg) pairBuf += TimedPairs(tMs, g, ScaleFuse.GROUND)
+        }
+        val anchor = modelAnchor
+        if (anchor != null) {
+            val mp = runCatching { anchor.pairsFor(disp, tMs) }.getOrNull()?.take(MODEL_PAIRS_CAP) ?: emptyList()
+            if (mp.isNotEmpty()) pairBuf += TimedPairs(tMs, mp, ScaleFuse.MODEL)
+        }
+        val dRef = ScaleFuse.dRef(disp)
+        fun pairsOf(src: String) = pairBuf.filter { it.src == src }.flatMap { it.pairs }
+        val gBuf = pairsOf(ScaleFuse.GROUND); val pBuf = pairsOf(ScaleFuse.PARALLAX); val mBuf = pairsOf(ScaleFuse.MODEL)
+        val sources = listOf(SourceFit(ScaleFuse.GROUND, AffineDepth.fit(gBuf, tMs), gBuf.size),
+            SourceFit(ScaleFuse.PARALLAX, AffineDepth.fit(pBuf, tMs), pBuf.size),
+            SourceFit(ScaleFuse.MODEL, AffineDepth.fit(mBuf, tMs), mBuf.size))
+        var fusedFit: AffineFit? = null
+        val decision = ScaleFuse.fuse(sources, dRef, tMs) { agreed ->
+            fusedFit = AffineDepth.fit(pairBuf.filter { it.src in agreed }.flatMap { it.pairs }, tMs); fusedFit }
+        val fit = tracker.update(fusedFit, tMs)
         val scaleMs = (nanos() - ts0) / 1_000_000
         if (snaps.isEmpty() || tMs - snaps.last().tMs >= 150) { snaps += Snap(tMs, disp); while (snaps.size > 12) snaps.removeAt(0) }
         if (fit == null) {
             framesUnscaled++
-            val u = LiveUpdate(tMs, StageMs(scaleMs, 0, 0, (nanos() - t0) / 1_000_000, lastDepthMs, lastParallax?.ms ?: 0), null, true, gp, pp, grid.occupiedCount(tMs), 0, 0, groundDown, gsrc, nav, history.videoLagMs)
-            lastUpdate = u; return u to listOf(u.stageJson(), u.scaleJson())
+            val u = LiveUpdate(tMs, StageMs(scaleMs, 0, 0, (nanos() - t0) / 1_000_000, lastDepthMs, lastParallax?.ms ?: 0), null, true, gp, pp, grid.occupiedCount(tMs), 0, 0, groundDown, gsrc, nav, history.videoLagMs, decision)
+            lastUpdate = u; return u to listOf(u.stageJson(), u.scaleJson(), decision.json())
         }
         // ---- metric depth at ray resolution -> grid
         val frame = metricRayFrame(tMs, disp, fit)
@@ -154,9 +182,9 @@ class LiveMapper(
             planMs = (nanos() - tp0) / 1_000_000
             if (d != null) { lastDecision = d; lines += d.toJson() }
         }
-        val u = LiveUpdate(tMs, StageMs(scaleMs, gridMs, planMs, (nanos() - t0) / 1_000_000, lastDepthMs, lastParallax?.ms ?: 0), fit, false, gp, pp, grid.occupiedCount(tMs), grid.lastGroundFiltered, grid.lastPending, groundDown, gsrc, nav, history.videoLagMs)
+        val u = LiveUpdate(tMs, StageMs(scaleMs, gridMs, planMs, (nanos() - t0) / 1_000_000, lastDepthMs, lastParallax?.ms ?: 0), fit, false, gp, pp, grid.occupiedCount(tMs), grid.lastGroundFiltered, grid.lastPending, groundDown, gsrc, nav, history.videoLagMs, decision)
         lastUpdate = u
-        lines += u.stageJson(); lines += u.scaleJson()
+        lines += u.stageJson(); lines += u.scaleJson(); lines += decision.json()
         if (tMs - lastSnapMs >= cfg.snapEveryMs) { lastSnapMs = tMs; lines += gridSnapshotJson(tMs, nav) }
         return u to lines
     }
@@ -236,7 +264,7 @@ class LiveMapper(
         }
         val ms = (nanos() - t0) / 1_000_000
         val run = ParallaxRun(nowMs, pts.size, pairs.size, ms)
-        synchronized(lock) { if (pairs.isNotEmpty()) pairBuf += TimedPairs(snap.tMs, pairs, false); lastParallax = run }
+        synchronized(lock) { if (pairs.isNotEmpty()) pairBuf += TimedPairs(snap.tMs, pairs, ScaleFuse.PARALLAX); lastParallax = run }
         return run
     }
 
@@ -276,5 +304,5 @@ class LiveMapper(
         WorldSnapshot(nowMs, nav, out.toFloatArray(), lastDecision, tracker.current, lastUpdate, lastParallax, grid.groundDown)
     }
 
-    private companion object { const val US_MIN = 0.1f; const val US_MAX = 8f }
+    private companion object { const val US_MIN = 0.1f; const val US_MAX = 8f; const val MODEL_PAIRS_CAP = 150 }
 }

@@ -90,7 +90,18 @@ class WorldView(ctx: Context, private val snapshot: () -> WorldSnapshot?) : View
         c.drawText("nearest: $ahead", 8f * dens, hh - 7f * dens, txt)
         val verdict = when { d == null -> "planner: -"; d.wouldBrake -> "WOULD BRAKE"; !d.backupSafe -> "no safe backup"; else -> d.behavior.name }
         c.drawText("v %.1f  stop %.1f m  $verdict".format(v, stop), mapW + 6f * dens, hh - 7f * dens, small)
+        // MS-7 shadow scale display (PURE DISPLAY — the fuse decision feeds nothing else here): chosen source + metres at ref, or UNSCALED with every source's claim
         val fit = s.fit
-        c.drawText(if (fit == null) "UNSCALED" else "scale n=${fit.n}", 8f * dens, 14f * dens, small)
+        val dec = s.update?.scaleDecision
+        val scaleTxt = if (fit != null) {
+            if (dec != null && dec.sFused != null) "scale: ${dec.chosen} ${String.format(java.util.Locale.US, "%.1f", dec.sFused)} m" else "scale n=${fit.n}"
+        } else {
+            val parts = dec?.let { d -> listOfNotNull(
+                d.sGround?.let { "gnd " + String.format(java.util.Locale.US, "%.1f", it) + " m" },
+                d.sParallax?.let { "par " + String.format(java.util.Locale.US, "%.1f", it) + " m" },
+                d.sModel?.let { "mod " + String.format(java.util.Locale.US, "%.1f", it) + " m" }) }
+            if (parts.isNullOrEmpty()) "UNSCALED" else "UNSCALED (" + parts.joinToString(" \u2260 ") + ")"
+        }
+        c.drawText(scaleTxt, 8f * dens, 14f * dens, small)
     }
 }
