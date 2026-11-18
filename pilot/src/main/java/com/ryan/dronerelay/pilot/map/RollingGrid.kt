@@ -21,6 +21,10 @@ class RollingGrid(override val cfg: GridConfig = GridConfig()) : MemoryGrid {
     private var keys = LongArray(cap) { EMPTY }
     private var lo = FloatArray(cap)
     private var ts = LongArray(cap)
+    // PLAN-3Db step2a2: per-cell OCCUPIED-hit confirmation counter (parallel byte[] — same slot
+    // addressing as keys/lo/ts, same lifecycle: grown with grow(), carried by prune(), implicitly
+    // zeroed when the table is rebuilt). Incremented on every positive-delta (lHit) ray-hit insert.
+    private var hits = ByteArray(cap)
     private var size = 0
     private var hasOrigin = false
     private var oN = 0; private var oE = 0; private var oD = 0
@@ -40,9 +44,9 @@ class RollingGrid(override val cfg: GridConfig = GridConfig()) : MemoryGrid {
     }
 
     private fun grow() {
-        val ok = keys; val ol = lo; val ot = ts
-        cap = cap shl 1; keys = LongArray(cap) { EMPTY }; lo = FloatArray(cap); ts = LongArray(cap); size = 0
-        for (i in ok.indices) if (ok[i] != EMPTY) { val s = slotOf(ok[i]); keys[s] = ok[i]; lo[s] = ol[i]; ts[s] = ot[i]; size++ }
+        val ok = keys; val ol = lo; val ot = ts; val oh = hits
+        cap = cap shl 1; keys = LongArray(cap) { EMPTY }; lo = FloatArray(cap); ts = LongArray(cap); hits = ByteArray(cap); size = 0
+        for (i in ok.indices) if (ok[i] != EMPTY) { val s = slotOf(ok[i]); keys[s] = ok[i]; lo[s] = ol[i]; ts[s] = ot[i]; hits[s] = oh[i]; size++ }
     }
 
     private fun eff(l: Float, t: Long, nowMs: Long): Float {
@@ -64,6 +68,12 @@ class RollingGrid(override val cfg: GridConfig = GridConfig()) : MemoryGrid {
     // letting the cutoff erase thin 5-12 cm poles to 1-3 surviving z-levels. The neighbour test
     // reads the stored evidence directly (the neighbour may itself be a fading pair-partner, so a
     // whole synchronized pole column decaying together stays alive while any adjacent pair holds).
+    //
+    // PLAN-3Db step2a2: the 32-seed sim eval proved the bare vertical-pair keep too permissive —
+    // two independent single-sighting specks stacked vertically kept each other alive as phantom
+    // walls. Refined keep rule: a fading occupied-direction cell is kept ONLY when THIS cell has
+    // >= 2 hit confirmations (hits[slot] >= 2) AND a direct vertical neighbour still carries
+    // occupied-direction evidence. Single-hit speckle pairs die again at the cutoff.
     private fun positiveEvidenceIn(ks: LongArray, ls: FloatArray, tsArr: LongArray, key: Long, nowMs: Long): Boolean {
         if (!cfg.poleSafeVerticalKeep) return false
         val s = slotOfIn(ks, key)
@@ -77,11 +87,16 @@ class RollingGrid(override val cfg: GridConfig = GridConfig()) : MemoryGrid {
             positiveEvidenceIn(ks, ls, tsArr, VoxelKeys.packIdx(n, e, d + 1), nowMs)
     }
 
-    /** stateOf(e) plus the step2a pole-safe keep: fading occupied-direction cells with an
-     *  occupied-direction vertical neighbour stay OCCUPIED instead of decaying to UNKNOWN. */
-    private fun stateForKey(key: Long, e: Float, nowMs: Long): CellState {
+    /** PLAN-3Db step2a2 keep predicate: this cell's own confirmation count clears the threshold. */
+    private fun confirmedHere(hitCount: Byte): Boolean = hitCount.toInt() >= 2
+
+    /** stateOf(e) plus the step2a/step2a2 pole-safe keep: fading occupied-direction cells with
+     *  >= 2 hit confirmations AND an occupied-direction vertical neighbour stay OCCUPIED instead
+     *  of decaying to UNKNOWN. [slot] is the caller's already-probed slot of [key] in keys/lo/ts/hits. */
+    private fun stateForKey(slot: Int, e: Float, nowMs: Long): CellState {
         val s = stateOf(e)
-        if (s == CellState.UNKNOWN && e > cfg.occAt && verticalPoleEvidenceIn(keys, lo, ts, key, nowMs)) {
+        if (s == CellState.UNKNOWN && e > cfg.occAt && cfg.poleSafeVerticalKeep && confirmedHere(hits[slot]) &&
+            verticalPoleEvidenceIn(keys, lo, ts, keys[slot], nowMs)) {
             return CellState.OCCUPIED
         }
         return s
@@ -94,12 +109,15 @@ class RollingGrid(override val cfg: GridConfig = GridConfig()) : MemoryGrid {
         if (keys[s] != key) { keys[s] = key; size++ }
         lo[s] = (base + delta).coerceIn(cfg.lMin, cfg.lMax)
         ts[s] = nowMs
+        // PLAN-3Db step2a2: count OCCUPIED-direction ray hits (positive delta = lHit insert) as
+        // confirmations; saturating byte, reset only with the cell's own lifecycle (prune rebuild).
+        if (delta > 0f && hits[s] < 127) hits[s] = (hits[s] + 1).toByte()
     }
 
     override fun queryCell(key: Long, nowMs: Long): CellState {
         val s = slotOf(key)
         if (keys[s] != key) return CellState.UNKNOWN
-        return stateForKey(key, eff(lo[s], ts[s], nowMs), nowMs)
+        return stateForKey(s, eff(lo[s], ts[s], nowMs), nowMs)
     }
 
     override fun query(north: Float, east: Float, down: Float, nowMs: Long): CellState {
@@ -110,31 +128,33 @@ class RollingGrid(override val cfg: GridConfig = GridConfig()) : MemoryGrid {
     }
 
     override fun prune(pose: GridPose): Int {
-        val old = keys; val ol = lo; val ot = ts
+        val old = keys; val ol = lo; val ot = ts; val oh = hits
         var removed = 0
         cap = 1 shl 15; while (cap * 7 < old.size * 0 + size * 10 + 1) cap = cap shl 1
-        keys = LongArray(cap) { EMPTY }; lo = FloatArray(cap); ts = LongArray(cap); size = 0
+        keys = LongArray(cap) { EMPTY }; lo = FloatArray(cap); ts = LongArray(cap); hits = ByteArray(cap); size = 0
         for (i in old.indices) {
             val k = old[i]; if (k == EMPTY) continue
             val e = eff(ol[i], ot[i], pose.tMs)
             if (abs(e) < cfg.decayCutoff) {
-                // PLAN-3Db step2a: pole-safe vertical-neighbour keep — do not drop a fading
-                // occupied-direction cell whose direct vertical neighbour still carries
-                // occupied-direction evidence in the OLD store (probe old arrays, not the new one).
-                if (e > cfg.occAt && verticalPoleEvidenceIn(old, ol, ot, k, pose.tMs)) {
-                    val s = slotOf(k); keys[s] = k; lo[s] = ol[i]; ts[s] = ot[i]; size++
+                // PLAN-3Db step2a / step2a2: pole-safe keep on prune — do not drop a fading
+                // occupied-direction cell only if THIS cell has >= 2 hit confirmations AND its
+                // direct vertical neighbour still carries occupied-direction evidence in the OLD
+                // store (probe old arrays, not the new one). Single-hit speckle pairs are pruned.
+                if (e > cfg.occAt && cfg.poleSafeVerticalKeep && oh[i].toInt() >= 2 &&
+                    verticalPoleEvidenceIn(old, ol, ot, k, pose.tMs)) {
+                    val s = slotOf(k); keys[s] = k; lo[s] = ol[i]; ts[s] = ot[i]; hits[s] = oh[i]; size++
                     continue
                 }
                 removed++; continue
             }
-            val s = slotOf(k); keys[s] = k; lo[s] = ol[i]; ts[s] = ot[i]; size++
+            val s = slotOf(k); keys[s] = k; lo[s] = ol[i]; ts[s] = ot[i]; hits[s] = oh[i]; size++
         }
         return removed
     }
 
     override fun occupiedCount(nowMs: Long): Int {
         var c = 0
-        for (i in keys.indices) if (keys[i] != EMPTY && stateForKey(keys[i], eff(lo[i], ts[i], nowMs), nowMs) == CellState.OCCUPIED) c++
+        for (i in keys.indices) if (keys[i] != EMPTY && stateForKey(i, eff(lo[i], ts[i], nowMs), nowMs) == CellState.OCCUPIED) c++
         return c
     }
 
@@ -193,14 +213,14 @@ class RollingGrid(override val cfg: GridConfig = GridConfig()) : MemoryGrid {
             val k = keys[i]
             if (k == EMPTY) continue
             val e = eff(lo[i], ts[i], nowMs)
-            if (stateForKey(k, e, nowMs) == CellState.OCCUPIED) out.add(k to e)
+            if (stateForKey(i, e, nowMs) == CellState.OCCUPIED) out.add(k to e)
         }
         return out
     }
 
     override fun toPly(path: String, nowMs: Long) {
         val pts = ArrayList<FloatArray>()
-        for (i in keys.indices) if (keys[i] != EMPTY && stateForKey(keys[i], eff(lo[i], ts[i], nowMs), nowMs) == CellState.OCCUPIED) pts.add(VoxelKeys.centerOf(cfg, keys[i]))
+        for (i in keys.indices) if (keys[i] != EMPTY && stateForKey(i, eff(lo[i], ts[i], nowMs), nowMs) == CellState.OCCUPIED) pts.add(VoxelKeys.centerOf(cfg, keys[i]))
         File(path).bufferedWriter().use { w ->
             w.write("ply\nformat ascii 1.0\nelement vertex ${pts.size}\nproperty float x\nproperty float y\nproperty float z\nend_header\n")
             for (p in pts) w.write("${p[1]} ${p[0]} ${-p[2]}\n")   // x=east, y=north, z=up (MeshLab Z-up)
