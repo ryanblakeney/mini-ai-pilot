@@ -1,3 +1,23 @@
+# Drone Relay 0.15.0-scale ("Scale capture" recording mode)
+
+Branch `ms2-scale-capture` (worktree `.worktrees/ms2`) from `int1-shadow` (0.14.0-field). Local only, not pushed, not installed.
+APK: `~/projects/dji-relay/apks/DroneRelay-0.15.0-scale.apk` (versionName `0.15.0-scale`).
+Tests: `./build.sh :app:testDebugUnitTest` = **467 tests, 0 failures** (2 env-gated skips; +10 new). `:pilot:test` = 157 tests, 0 failures.
+
+## What it is
+A recording mode that captures what the depth-label work needs: ~10 Hz frames + telemetry with ultrasonic height and per-frame pose, gimbal presets, and an on-screen capture checklist.
+
+## What changed
+- **Rec frames is now a 3-state cycle** off -> REC-1 -> SCALE -> off (prefs `recframes` + new `recscale`; label "Rec frames: off / REC-1 / SCALE"). REC-1 behaviour stays byte-identical (200 ms gate, JPEG q80, 90 ms telemetry gate).
+- **SCALE mode**: frames gate 100 ms (10 Hz target) + `Jpeg90Encoder` (960x540 q90); telemetry logs EVERY incoming FC-state sample (~7.6 Hz observed, the 90 ms gate is dropped in SCALE only). The Fold 7 decode rate caps frames below 10 Hz — **the app LOGS the real rate**: at stop the frames-summary event carries `frames <Hz> Hz tele <Hz> Hz` plus one onLog line (measured, never claimed).
+- **k:'f' lines are v2 (additive)**: `us` (ultrasonic m or null), `usok`, `vp` (vision-positioning), `vts` (null: MSDK 4.18 exposes NO decoder frame timestamp — VideoDataListener/YuvDataCallback carry none; the decode wall-clock in `t` stays the honest stamp). Details in docs/REC1_FORMAT.md (v2 section). `Telemetry.visionPos` is now populated from `FlightControllerState.isVisionPositioningSensorBeingUsed` (the only vision source MSDK 4.18 exposes), fail-closed like the ultrasonic.
+- **Gimbal preset buttons** "Gimbal 0°" / "Gimbal -20°" in the Settings panel. HARD SAFETY RULE: gimbal ONLY — `DjiLink.setGimbalPitch` (MSDK 4.18 `Gimbal.rotate`, ABSOLUTE_ANGLE `Rotation`; there is no GimbalManager in 4.18) is the only call, fired only by these buttons; no virtual sticks / speed / altitude / flight-control anywhere near it (autopilot/guard/RealFlightGate untouched). No aircraft link -> nothing sent, buttons say "(not linked)". Each press logs `e:"gimbal-preset"`.
+- **On-screen capture checklist** (`SegmentCheck.kt`, pure + tested): editable segment name, DISTANCE since segment start (dt-capped velocity integration), SPEED, TILT (gimbal pitch), big "SEGMENT GOOD ✓" light. GOOD = >= 15 m in ONE straight run at 1..4 m/s (yaw within +/-10 deg of the run mean; wobble or speed excursion resets the run, breaks are counted). First GOOD fires `e:"segment-good" i:"<name> dist=.. avg_speed=.."`.
+- Invariants kept: FlightService swap-survival, single quiet notification (NotifPolicy untouched), Uploads persistent queue, all autopilot/guard tests unchanged and green.
+
+## Props-off check (before any flight with this build)
+Settings > Display: tap "Rec frames" twice -> label must read SCALE. Tap "Gimbal 0°" without a link -> log line says not linked, nothing sent. FC-sim or a bench flight: the flight jsonl must show k:'f' lines with us/usok/vp/vts and a frames-summary ending in the measured rates.
+
 # Drone Relay 0.14.0-field (INT-1 "shadow mode": the live 3-D map on the phone)
 
 Branch `int1-shadow` (worktree `.worktrees/int1`) from `ns-n0-realflight` (0.13.23-field). Local only, not pushed, not installed.

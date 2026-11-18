@@ -89,4 +89,43 @@ class RecorderFramesTest {
         assertTrue(logs.none { it.startsWith("frames") })
         assertEquals(1, uploads.size)                               // just the jsonl
     }
+
+    // 0.15.0-scale SCALE mode: the 90 ms gate is dropped (EVERY incoming sample is logged) and the measured
+    // rates ride the frames-summary event + one onLog line. Injected clock -> deterministic duration.
+    @Test fun scaleModeLogsEverySampleAndMeasuresRates() {
+        val uploads = mutableListOf<String>()
+        val logs = mutableListOf<String>()
+        var fake = 1000L
+        val ctx = RuntimeEnvironment.getApplication()
+        val r = Recorder(ctx, { logs += it }, uploadFile = { uploads += it.name; true }, clock = { fake })
+        r.framesWanted = true; r.scaleMode = true
+        r.frames.encoder = FrameEncoder { byteArrayOf(0xff.toByte(), 0xd8.toByte()) }
+        r.frames.scaleEncoder = FrameEncoder { byteArrayOf(0xff.toByte(), 0xd8.toByte()) }   // SCALE mode encodes with scaleEncoder
+        r.frames.uploader = { _, _ -> true }
+        r.frames.sync = true
+        r.networkOk = { true }; r.syncUploads = true
+        r.start()
+        // 50 ms apart: REC-1 would write 1 of these 4; SCALE must write ALL FOUR.
+        for (ms in listOf(1000L, 1050L, 1100L, 1150L)) r.telemetry(tele(ms, 1.0))
+        r.frames.offer("p", 1150)
+        fake = 2000L                                                 // 1000 ms recording
+        r.stop()
+        val lines = File(ctx.getExternalFilesDir(null), "flights").listFiles { _, n -> n.endsWith(".jsonl") }!!
+            .single().readLines().filter { it.isNotBlank() }.map { JSONObject(it) }
+        assertEquals(4, lines.count { it.optString("k") == "t" })   // every sample, no 90 ms gate
+        val ev = lines.first { it.optString("e") == "frames" }
+        assertEquals("on scale", ev.getString("i"))                  // SCALE mode announces itself in the log
+        val sum = lines.first { it.optString("e") == "frames-summary" }.getString("i")
+        assertTrue(sum, sum.startsWith("saved 1 dropped 0 cap 3600"))
+        assertTrue(sum, sum.contains("frames 1.0 Hz tele 4.0 Hz"))  // measured, not claimed
+        assertTrue(logs.toString(), logs.any { it == "measured rates: frames 1.0 Hz tele 4.0 Hz" })
+        // REC-1 (scaleMode = false) keeps the ~10 Hz gate: from 50 ms-apart samples it writes ~every 100 ms -> 2 of 4
+        val logs2 = mutableListOf<String>()
+        val r2 = Recorder(ctx, { logs2 += it }, uploadFile = { true }, clock = { fake })
+        r2.networkOk = { false }; r2.syncUploads = true
+        r2.start(); for (ms in listOf(1000L, 1050L, 1100L, 1150L)) r2.telemetry(tele(ms, 1.0)); r2.stop()
+        val tLines = File(ctx.getExternalFilesDir(null), "flights").listFiles { _, n -> n.endsWith(".jsonl") }!!
+            .sortedBy { it.name }.last().readLines().filter { it.isNotBlank() }.count { it.contains("\"k\":\"t\"") }
+        assertEquals(2, tLines)
+    }
 }

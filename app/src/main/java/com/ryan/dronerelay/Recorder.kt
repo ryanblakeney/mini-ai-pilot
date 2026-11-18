@@ -14,7 +14,9 @@ import java.util.Locale
  * REC-1: camera frames ride along (FrameRecorder) — one k:'f' line per saved frame in the SAME file.
  */
 class Recorder(private val ctx: Context, private val onLog: (String) -> Unit,
-               private val uploadFile: (File) -> Boolean = { f -> httpUpload(f) }) {
+               private val uploadFile: (File) -> Boolean = { f -> httpUpload(f) },
+               /** 0.15.0-scale: injected clock for the measured-rate summary (tests make the duration deterministic). */
+               private val clock: () -> Long = { System.currentTimeMillis() }) {
     private var file: File? = null
     private var w: java.io.BufferedWriter? = null
     @Volatile var recording = false; private set
@@ -23,7 +25,9 @@ class Recorder(private val ctx: Context, private val onLog: (String) -> Unit,
     @Volatile var latestTele: Telemetry? = null; private set
     /** REC-1 frames toggle (prefs "recframes"). The video callback pays exactly one volatile read when off. */
     @Volatile var framesWanted = false
-    val frames = FrameRecorder(onLog = onLog, tele = { latestTele }, encoder = Jpeg80Encoder, uploader = { f, base -> httpUploadFrame(f, base) })
+    /** 0.15.0-scale SCALE mode (prefs "recscale", only meaningful with framesWanted): 10 Hz gate + JPEG q90 + EVERY telemetry sample logged. */
+    @Volatile var scaleMode = false
+    val frames = FrameRecorder(onLog = onLog, tele = { latestTele }, encoder = Jpeg80Encoder, scaleEncoder = Jpeg90Encoder, uploader = { f, base -> httpUploadFrame(f, base) })
 
     // ---- 0.13.19-field: uploads go through ONE persistent queue owned by [Uploads] (outlives the Activity and this recording).
     /** Test seam: network policy for the synchronous queue run. */
@@ -39,12 +43,13 @@ class Recorder(private val ctx: Context, private val onLog: (String) -> Unit,
         val dir = File(ctx.getExternalFilesDir(null), "flights").also { it.mkdirs() }
         val f = File(dir, "flight_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".jsonl")
         file = f; w = f.bufferedWriter(); recording = true
+        teleLines = 0; recStartMs = clock()          // 0.15.0-scale: measured-rate bookkeeping
         onLog("recording to ${f.name}")
         var base: String? = null
         if (framesWanted) {
             base = f.nameWithoutExtension
-            frames.begin(File(dir, "frames/$base"), base) { s -> line(s); flushLine() }
-            event("frames", "on")
+            frames.begin(File(dir, "frames/$base"), base, scale = scaleMode) { s -> line(s); flushLine() }
+            event("frames", if (scaleMode) "on scale" else "on")
         }
         Uploads.active = UploadQueue.Active(f.name, base)    // the queue never touches files that are still being written
     }
@@ -55,7 +60,12 @@ class Recorder(private val ctx: Context, private val onLog: (String) -> Unit,
         val summary = frames.finish()
         synchronized(this) {
             if (!recording) return
-            if (summary != null) event("frames-summary", summary)   // while still recording: line() drops otherwise
+            if (summary != null) {
+                // 0.15.0-scale: the MEASURED rates ride the same frames-summary event (never a claimed 10 Hz).
+                val rate = RateSummary.summary(frames.savedCount, teleLines, clock() - recStartMs)
+                event("frames-summary", "$summary $rate")
+                onLog("measured rates: $rate")
+            }
             recording = false
             try { w?.flush(); w?.close() } catch (_: Exception) {}
             val f = file ?: return
@@ -70,6 +80,9 @@ class Recorder(private val ctx: Context, private val onLog: (String) -> Unit,
     fun awaitUploads() = Unit   // uploads run in [Uploads]; tests use [syncUploads]
 
     private var lastFlush = 0L
+    /** 0.15.0-scale: k:'t' lines written this recording + the start stamp, for the measured-rate summary at stop. */
+    private var teleLines = 0
+    private var recStartMs = 0L
     private fun line(s: String) { synchronized(this) { if (recording) try {
         w?.write(s); w?.write("\n")
         val now = System.currentTimeMillis()
@@ -80,8 +93,11 @@ class Recorder(private val ctx: Context, private val onLog: (String) -> Unit,
 
     fun telemetry(t: Telemetry) {
         latestTele = t   // REC-1: frames always sync to the LATEST sample, even sub-90 ms ones
-        if (!recording || t.tMs - lastTele < 90) return   // ~10 Hz is plenty
-        lastTele = t.tMs
+        // 0.15.0-scale: SCALE mode drops the 90 ms gate — EVERY incoming sample is logged (FC state callback is the
+        // source rate, ~7.6 Hz observed). The frames target is 10 Hz, but the Fold 7 decode rate caps frames below
+        // 10 Hz: the frames-summary at stop carries the REAL measured rate, the app never claims 10.
+        if (!recording || (!scaleMode && t.tMs - lastTele < 90)) return
+        lastTele = t.tMs; teleLines++
         line("""{"k":"t","t":${t.tMs},"pitch":${t.pitch},"roll":${t.roll},"yaw":${t.yaw},"lat":${t.lat},"lon":${t.lon},"alt":${t.altM},"vn":${t.velN},"ve":${t.velE},"vd":${t.velD},"batt":${t.batteryPct},"gimbal":${t.gimbalPitch},"flying":${t.flying},"sats":${t.sats},"us":${if (t.ultrasonicM.isFinite()) t.ultrasonicM.toString() else "null"},"usu":${t.ultrasonicUsed},"mode":"${t.flightMode}"}""")
     }
     fun command(now: Long, mode: String, proposed: VelCmd, sent: VelCmd, why: List<String>) {

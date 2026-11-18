@@ -45,3 +45,37 @@ bash tools/rec1_selftest.sh                                        # synthetic e
 Converter assumptions (see its docstring): equirectangular local metres around the first valid fix
 (x=(lat−lat0)·111320, y=(lon−lon0)·111320·cos lat0, z=−alt), quaternion `qYaw(z)·qPitch(y)·qRoll(x)`
 from DJI degrees (NED), PLACEHOLDER intrinsics fx=fy=641 @ 960x540, frames without a valid fix skipped + counted.
+
+---
+
+# v2 — additive fields (0.15.0-scale, "Scale capture" recording mode)
+
+**v2 is ADDITIVE: nothing removed, nothing renamed.** The v1 keys above stay the frozen contract; every `k:'f'`
+line now also carries four new keys. `FrameRecorder.kt` writes them; `Recorder.kt` owns the mode switch.
+
+```json
+{..., "us": <m|null>, "usok": <bool>, "vp": <bool>, "vts": null}
+```
+
+- `us` = ultrasonic height (m) of the synced telemetry sample, `null` when there is no reading (NaN). The raw
+  field rides through even when `usok` is false (then it is a stale reading — believe it only with `usok`).
+- `usok` = `Telemetry.ultrasonicUsed` (`FlightControllerState.isUltrasonicBeingUsed`, MSDK 4.18).
+- `vp` = `Telemetry.visionPos` (`FlightControllerState.isVisionPositioningSensorBeingUsed`). MSDK 4.18 exposes
+  exactly this one boolean — no vision-position source/quality detail — plumbed fail-closed in `DjiLink` with the
+  same `runCatching` pattern as the ultrasonic.
+- `vts` = decoder frame presentation timestamp if MSDK exposed one. **It does not**: neither
+  `VideoFeeder.VideoDataListener.onReceive(byte[], int)` nor `DJICodecManager.YuvDataCallback` carries any
+  timestamp, so `vts` is always `null` and the honest stamp remains the decode wall-clock in `t`.
+
+## SCALE mode (Rec frames 3-state: off -> REC-1 -> SCALE -> off, prefs `recframes` + `recscale`)
+
+REC-1 behaviour is byte-identical. SCALE changes (same file, same lines):
+- frames gate 100 ms (10 Hz target) + JPEG q90 at 960x540 (`Jpeg90Encoder`). The Fold 7 decode rate caps
+  frames below 10 Hz — the app logs the REAL rate, never claims 10.
+- telemetry: the 90 ms gate is dropped — EVERY incoming FC-state sample (~7.6 Hz observed) is written as k:'t'.
+- the frames event is `e:"frames" i:"on scale"`; the frames-summary at stop carries the measured rates appended:
+  `... frames <Hz> Hz tele <Hz> Hz` (also one onLog line `measured rates: ...`). `n/a` if the duration is 0.
+- new recorder events: `e:"gimbal-preset" i:"0"|"-20"` (the two gimbal preset button presses; gimbal-only API,
+  `Gimbal.rotate` ABSOLUTE_ANGLE — MSDK 4.18 has no GimbalManager) and
+  `e:"segment-good" i:"<name> dist=<m> avg_speed=<m/s>"` when a capture segment first meets
+  >= 15 m in one straight run at 1..4 m/s (yaw within +/-10 deg of the run mean; `SegmentCheck.kt`).

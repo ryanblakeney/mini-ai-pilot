@@ -23,6 +23,8 @@ import dji.common.flightcontroller.virtualstick.YawControlMode
 import dji.common.util.CommonCallbacks
 import dji.common.flightcontroller.simulator.InitializationData
 import dji.common.model.LocationCoordinate2D
+import dji.common.gimbal.Rotation
+import dji.common.gimbal.RotationMode
 import dji.sdk.flightcontroller.FlightController
 import android.media.MediaFormat
 import java.nio.ByteBuffer
@@ -65,6 +67,7 @@ class DjiLink(private val ctx: Context) : FlightLink {
     @Volatile private var batt = -1; @Volatile private var gimbal = 0.0
     @Volatile private var flying = false; @Volatile private var sats = 0
     @Volatile private var usM = Double.NaN; @Volatile private var usUsed = false      // INT-1: ultrasonic height + 'being used' flag
+    @Volatile private var vp = false                                                   // 0.15.0-scale: vision-positioning in use (FC state)
     /** Raw video packets counted per second, for the on-screen "video alive" readout. */
     @Volatile var videoBytes = 0L
     private val videoListener = VideoFeeder.VideoDataListener { buf, size ->
@@ -122,6 +125,9 @@ class DjiLink(private val ctx: Context) : FlightLink {
                 homeSet = s.isHomeLocationSet; s.homeLocation?.let { homeLat = it.latitude; homeLon = it.longitude }
                 goingHome = s.isGoingHome; fmode = s.flightModeString ?: ""; motors = s.areMotorsOn()
                 runCatching { usUsed = s.isUltrasonicBeingUsed; usM = if (usUsed) s.ultrasonicHeightInMeters.toDouble() else Double.NaN }.onFailure { usUsed = false; usM = Double.NaN }
+                // 0.15.0-scale: vision-positioning flag for the SCALE frame lines (v2 field vp). MSDK 4.18 exposes exactly
+                // this one getter on FlightControllerState (no vision-position source/quality details), same fail-closed pattern.
+                runCatching { vp = s.isVisionPositioningSensorBeingUsed }.onFailure { vp = false }
                 emit()
             }
             try { (p as? Aircraft)?.remoteController?.setHardwareStateCallback { hs ->
@@ -162,10 +168,9 @@ class DjiLink(private val ctx: Context) : FlightLink {
     }
 
     private fun emit() {
-        // TODO(vision_pos): surface DJI vision-positioning availability on Telemetry.visionPos once a reliable 4.18 state source is chosen; stays false for now.
         lastTelemMs = System.currentTimeMillis()
         onTelemetry?.invoke(Telemetry(System.currentTimeMillis(), "dji", pitch, roll, yaw, lat, lon, alt, vn, ve, vd, batt, gimbal, flying, sats,
-            homeLat, homeLon, homeSet, goingHome, fmode, motors, ultrasonicM = usM, ultrasonicUsed = usUsed))
+            homeLat, homeLon, homeSet, goingHome, fmode, motors, ultrasonicM = usM, ultrasonicUsed = usUsed, visionPos = vp))
     }
 
     override fun disconnect() { codec?.cleanSurface(); codec = null; started = false }
@@ -362,4 +367,18 @@ class DjiLink(private val ctx: Context) : FlightLink {
     override fun land(done: (Boolean, String) -> Unit) { val f = fc() ?: return done(false, "no flight controller"); f.startLanding(cb("land", done)) }
     override fun goHome(done: (Boolean, String) -> Unit) { val f = fc() ?: return done(false, "no flight controller"); f.startGoHome(cb("return to home", done)) }
     override fun cancelGoHome(done: (Boolean, String) -> Unit) { val f = fc() ?: return done(false, "no flight controller"); f.cancelGoHome(cb("cancel return to home", done)) }
+
+    /**
+     * 0.15.0-scale: pitch the gimbal to an absolute preset (0 / -20 deg). HARD SAFETY RULE: this is the ONLY gimbal
+     * call in the app, fired only by the two preset buttons — no virtual stick / speed / altitude / flight-control
+     * API anywhere near it. MSDK 4.18 has NO GimbalManager (that is MSDK 5.x): the component is
+     * dji.sdk.gimbal.Gimbal.rotate() with an ABSOLUTE_ANGLE Rotation (verified against the 4.18 jar).
+     * No aircraft link -> nothing is sent (done(false, "not linked")).
+     */
+    fun setGimbalPitch(deg: Int, done: (Boolean, String) -> Unit) {
+        val g = (DJISDKManager.getInstance().product as? Aircraft)?.gimbal ?: return done(false, "not linked")
+        try {
+            g.rotate(Rotation.Builder().mode(RotationMode.ABSOLUTE_ANGLE).pitch(deg.toFloat()).build(), cb("gimbal pitch $deg", done))
+        } catch (t: Throwable) { log("gimbal pitch $deg threw: ${t.javaClass.simpleName}: ${t.message}"); done(false, t.message ?: "gimbal rotate threw") }
+    }
 }

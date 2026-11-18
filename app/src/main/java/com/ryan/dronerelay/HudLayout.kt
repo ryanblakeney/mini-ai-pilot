@@ -42,6 +42,8 @@ class HudActions(
     val battery: () -> Unit = {},
     val worldView: () -> Unit = {},    // INT-1: World view overlay on/off (default off)
     val liveMap: () -> Unit = {},      // INT-1: live 3-D map pipeline on/off (default on)      // 0.13.20-field: open the battery-optimisation page // 0.13.19-field: "Upload frames on mobile data" toggle (Settings > Display)   // 0.13.18-field: ONE big AUTOPILOT button (real aircraft, airborne) -> chooser -> arm + engage + mode
+    val gimbalPreset: (Int) -> Unit = {},   // 0.15.0-scale: gimbal-only preset buttons (0 / -20 deg). HARD RULE: this hook may never reach a flight-control call.
+    val newSegment: () -> Unit = {},        // 0.15.0-scale: capture checklist "New segment"
 )
 
 /** Line icons drawn in code (no drawable resources in this project). All drawn in a 24-unit box. */
@@ -256,6 +258,15 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
     val panelBatteryBtn: Button
     val panelWorldBtn: Button
     val panelLiveBtn: Button
+    // --- 0.15.0-scale: scale-capture section (gimbal presets + big capture checklist) ---
+    val panelGimbal0Btn: Button
+    val panelGimbalM20Btn: Button
+    val segmentNameEt: EditText
+    val segmentNewBtn: Button
+    val segDistTv: TextView
+    val segSpeedTv: TextView
+    val segTiltTv: TextView
+    val segGoodTv: TextView
     // --- bottom dock ---
     val dock: LinearLayout
     val leftCol: LinearLayout            // flight group (kept under the old name for the tests)
@@ -479,6 +490,29 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
         panelLiveBtn = flat("Live 3-D map: ON") { actions.liveMap() }
         panelWorldBtn = flat("World view: off") { actions.worldView() }
         col.addView(panelRow(panelLiveBtn, panelWorldBtn))
+        // ---------- 0.15.0-scale: scale capture (gimbal presets + big checklist). Gimbal ONLY — no flight control lives here. ----------
+        col.addView(header("Scale capture"))
+        panelGimbal0Btn = flat("Gimbal 0\u00b0") { actions.gimbalPreset(0) }
+        panelGimbalM20Btn = flat("Gimbal -20\u00b0") { actions.gimbalPreset(-20) }
+        col.addView(panelRow(panelGimbal0Btn, panelGimbalM20Btn))
+        segmentNameEt = EditText(ctx).apply { hint = "segment name"; textSize = 14f; setTextColor(Color.WHITE); setHintTextColor(Color.GRAY) }
+        segmentNewBtn = flat("New segment") { actions.newSegment() }
+        col.addView(panelRow(segmentNameEt, segmentNewBtn))
+        fun bigRow(t: String) = shade(TextView(ctx), 26f).apply {
+            text = t; typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD); gravity = Gravity.CENTER
+        }
+        segDistTv = bigRow("DISTANCE --")
+        segSpeedTv = bigRow("SPEED --")
+        segTiltTv = bigRow("TILT --")
+        col.addView(segDistTv); col.addView(segSpeedTv); col.addView(segTiltTv)
+        segGoodTv = TextView(ctx).apply {
+            text = "SEGMENT GOOD"; textSize = 28f; letterSpacing = 0.05f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            gravity = Gravity.CENTER; setTextColor(Color.argb(70, 255, 255, 255))
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            background = GradientDrawable().apply { cornerRadius = dcpf(10); setColor(Color.argb(40, 255, 255, 255)) }
+        }
+        col.addView(segGoodTv)
         col.addView(panelRow(flat("legacy layout") { actions.legacyLayout() }))
         col.addView(header("Diagnostics"))
         visionTv = shade(TextView(ctx), 10f, Color.LTGRAY)
@@ -557,6 +591,13 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
         alertTv.text = top.text + if (list.size > 1) "   (+${list.size - 1})" else ""
         (alertTv.background as GradientDrawable).setColor(if (top.level == AlertLevel.DANGER) Color.rgb(198, 40, 40) else Color.rgb(176, 104, 0))
         alertTv.visibility = VISIBLE
+    }
+
+    /** 0.15.0-scale: the big GOOD light of the capture checklist (lit = the segment met its straight-run criterion). */
+    fun setSegmentGood(lit: Boolean) {
+        segGoodTv.text = if (lit) "SEGMENT GOOD \u2713" else "SEGMENT GOOD"
+        segGoodTv.setTextColor(if (lit) Color.rgb(60, 230, 120) else Color.argb(70, 255, 255, 255))
+        (segGoodTv.background as GradientDrawable).setColor(if (lit) Color.argb(120, 11, 130, 88) else Color.argb(40, 255, 255, 255))
     }
 
     companion object { const val HOLD_MS = 900L }

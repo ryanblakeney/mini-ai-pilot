@@ -80,6 +80,8 @@ class MainActivity : AppCompatActivity() {
     private val preReFinder = PreEngageReFinder()   // appearance re-lock of the tap selection BEFORE Engage (FollowBehavior's only runs in Pilot.tick while engaged)
     private lateinit var recorder: Recorder
     private lateinit var autoRecState: AutoRecordState
+    /** 0.15.0-scale: the capture-checklist brain (pure); fed from the telemetry callback while SCALE is armed. */
+    private val segCheck = SegmentCheck()
 
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
@@ -104,6 +106,7 @@ class MainActivity : AppCompatActivity() {
         FlightService.stop = { runOnUiThread { takeoffWaitToken++; awaitingTakeoff = false; pilot.stop("STOP (notification)"); pcLink?.stopAll("STOP (notification)") } }
         recorder = Recorder(applicationContext, onLog = { s -> Diag.d("rec", s); runOnUiThread { log(s) } })
         recorder.framesWanted = prefs.getBoolean("recframes", false)   // REC-1: frames off by default
+        recorder.scaleMode = prefs.getBoolean("recscale", false)       // 0.15.0-scale: SCALE capture (off by default)
         Uploads.onLog = { s -> runOnUiThread { log(s) } }    // 0.13.19-field: one persistent upload queue (logs + frames), process-wide
         Uploads.kick(applicationContext)                      // resume whatever the server has not confirmed (survives app/process restarts)
         batteryPromptOnce()
@@ -208,7 +211,9 @@ class MainActivity : AppCompatActivity() {
             worldView = { LiveMap.worldView = !LiveMap.worldView; prefs.edit().putBoolean("worldView", LiveMap.worldView).apply(); worldViewV?.show(LiveMap.worldView); refreshButtons() },
             liveMap = { LiveMap.enabled = !LiveMap.enabled; prefs.edit().putBoolean("liveMap", LiveMap.enabled).apply(); log("live 3-D map: " + if (LiveMap.enabled) "ON" else "off"); refreshButtons() },
             framesMobile = { val v = !Uploads.framesOnMobile(this); prefs.edit().putBoolean("framesMobile", v).apply()
-                log("frame uploads on mobile data: " + if (v) "ON" else "off (Wi-Fi only)"); Uploads.kick(applicationContext); refreshButtons() }
+                log("frame uploads on mobile data: " + if (v) "ON" else "off (Wi-Fi only)"); Uploads.kick(applicationContext); refreshButtons() },
+            gimbalPreset = { deg -> gimbalPreset(deg) },
+            newSegment = { newSegment() }
         ))
         h.setVideo(video)
         worldViewV = WorldView(this) { LiveMap.mapper.worldSnapshot(System.currentTimeMillis()) }.also { wv ->
@@ -226,6 +231,13 @@ class MainActivity : AppCompatActivity() {
         engageBtn = h.engageBtn; rthBtn = h.rthBtn; recBtn = h.recBtn; trackBtn = h.trackBtn
         avoidBtn = h.panelAvoidBtn; boxesBtn = h.panelBoxesBtn; distTv = h.panelDistTv; fenceTv = h.panelFenceTv
         recFramesBtn = h.panelRecFramesBtn
+        // 0.15.0-scale: the checklist segment name stays editable; the brain holds the value.
+        h.segmentNameEt.setText(segCheck.segmentName)
+        h.segmentNameEt.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun afterTextChanged(s: android.text.Editable?) { val n = s?.toString()?.trim(); if (!n.isNullOrEmpty()) segCheck.segmentName = n }
+        })
         // NAV1 §1: root stacks [FlyHud, MapPage]. No setContentView swap — video surface and links stay alive under the map.
         val mp = MapPage(this, MapActions(
             video = { showHud() },
@@ -549,8 +561,38 @@ class MainActivity : AppCompatActivity() {
     private fun toggleBoxes() { overlay.showBoxes = !overlay.showBoxes; prefs.edit().putBoolean("boxes", overlay.showBoxes).apply(); refreshButtons() }
     private fun toggleRecFrames() {
         if (dji?.realGate?.armed == true && recorder.framesWanted) { log("REAL FLIGHT is armed: Rec frames stays ON (disarm first)"); return }
-        val v = !prefs.getBoolean("recframes", false)
-        prefs.edit().putBoolean("recframes", v).apply(); recorder.framesWanted = v; refreshButtons()
+        // 0.15.0-scale: three-state cycle off -> REC-1 -> SCALE -> off ("recframes" stays the frames-wanted boolean, "recscale" picks the mode).
+        val on = prefs.getBoolean("recframes", false)
+        val scale = prefs.getBoolean("recscale", false)
+        val (newOn, newScale) = when { !on -> true to false; !scale -> true to true; else -> false to false }
+        prefs.edit().putBoolean("recframes", newOn).putBoolean("recscale", newScale).apply()
+        recorder.framesWanted = newOn; recorder.scaleMode = newScale
+        log("Rec frames: " + when { !newOn -> "off"; newScale -> "SCALE (10 Hz gate, JPEG q90, every telemetry sample)"; else -> "REC-1" })
+        refreshButtons()
+    }
+    /**
+     * 0.15.0-scale: gimbal preset press (0 / -20 deg). HARD SAFETY RULE: gimbal only — this path may never gain a
+     * stick / speed / altitude / flight-mode call. Not linked -> nothing is sent (the buttons say so too).
+     */
+    private fun gimbalPreset(deg: Int) {
+        if (!GimbalPresets.enabled(dji != null && link === dji)) { log("gimbal $deg\u00b0: not linked (no aircraft) \u2014 nothing sent"); return }
+        recorder.event("gimbal-preset", GimbalPresets.eventInfo(deg))
+        dji!!.setGimbalPitch(deg) { ok, m -> runOnUiThread { log("gimbal $deg\u00b0: " + if (ok) "ok" else m); refreshButtons() } }
+    }
+    /** 0.15.0-scale: checklist "New segment": resets the run counters (the name stays for editing). */
+    private fun newSegment() {
+        segCheck.newSegment()
+        log("new capture segment: ${segCheck.segmentName}")
+        hud?.setSegmentGood(false); updateSegmentUi()
+    }
+    /** 0.15.0-scale: big-text checklist readouts (panel only — no text layout while it is closed). */
+    private fun updateSegmentUi() {
+        val h = hud ?: return
+        if (!h.isPanelOpen) return
+        h.segDistTv.text = "DISTANCE " + (if (segCheck.distanceM.isFinite()) "%.1f m".format(segCheck.distanceM) else "-- m")
+        h.segSpeedTv.text = "SPEED " + (if (segCheck.speedMs.isFinite()) "%.1f m/s".format(segCheck.speedMs) else "-- m/s")
+        h.segTiltTv.text = "TILT " + (if (segCheck.tiltDeg.isFinite()) "%.0f\u00b0".format(segCheck.tiltDeg) else "--\u00b0")
+        h.setSegmentGood(segCheck.good)
     }
     /** Stand the selected target at a measured distance, enter it, and the range estimate is scaled to match. */
     private fun calibrateRange() {
@@ -614,7 +656,10 @@ class MainActivity : AppCompatActivity() {
         engageBtn.text = if (pilot.engaged) "ENGAGED: ${pilot.mode}" else "ENGAGE (hover)"
         avoidBtn.text = "Avoid: " + if (pilot.avoid) "ON" else "off"
         recBtn.text = "Record: " + (if (recorder.recording) "ON" else "off") + (if (recorder.framesWanted) " (+f)" else "")   // (+f) = REC-1 frames armed
-        recFramesBtn?.text = "Rec frames: " + if (recorder.framesWanted) "ON" else "off"
+        recFramesBtn?.text = "Rec frames: " + when { !recorder.framesWanted -> "off"; recorder.scaleMode -> "SCALE"; else -> "REC-1" }   // 0.15.0-scale: 3-state label
+        val gLinked = GimbalPresets.enabled(dji != null && link === dji)   // 0.15.0-scale: gimbal buttons show the honest link state
+        hud?.panelGimbal0Btn?.text = GimbalPresets.label(0, gLinked)
+        hud?.panelGimbalM20Btn?.text = GimbalPresets.label(-20, gLinked)
         hud?.panelFramesMobileBtn?.text = "Upload frames on mobile data: " + if (Uploads.framesOnMobile(this)) "ON" else "off"
         hud?.panelWorldBtn?.text = "World view: " + if (LiveMap.worldView) "ON" else "off"
         hud?.panelLiveBtn?.text = "Live 3-D map: " + if (LiveMap.enabled) "ON" else "off"
@@ -836,6 +881,11 @@ class MainActivity : AppCompatActivity() {
             updateCamRates(t)
             autoRecState.autoRecord(t)   // auto-record each flight (ownership lives in AutoRecordState)
             recorder.telemetry(t)
+            // 0.15.0-scale: the capture checklist runs on the SAME telemetry stream, only while SCALE capture is armed.
+            if (recorder.scaleMode && recorder.framesWanted) {
+                val segGood = segCheck.feed(t)
+                if (segGood != null) { recorder.event("segment-good", segGood); runOnUiThread { log("SEGMENT GOOD: $segGood"); updateSegmentUi() } }
+            }
             server.publish(t)
             pcLink?.onTelemetry(t)
             val now = System.currentTimeMillis()
@@ -856,6 +906,7 @@ class MainActivity : AppCompatActivity() {
                         pilot.lastCmd.fwd, pilot.lastCmd.right, pilot.lastCmd.down, pilot.lastCmd.yawRate,
                         dji?.let { "   video ${it.videoPackets}" } ?: "")
                     updateFlyChrome(t)
+                    updateSegmentUi()   // 0.15.0-scale: checklist readouts ride the same ~5 Hz UI throttle
                 }
                 refreshButtons()
             }
