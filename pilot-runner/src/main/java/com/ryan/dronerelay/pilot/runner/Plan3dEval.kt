@@ -147,6 +147,49 @@ internal fun applyAltFloor(cmd: VelCmd, altAgl: Float, floorActive: Boolean): Pa
     return VelCmd(cmd.fwd, cmd.right, down, cmd.yawRate) to true
 }
 
+// ---- FIX 16a (t_bd5a3add eval_full5, PLAN3D_C_FORENSICS.md): STALE-DEPTH-FEED HOVER GUARD ----
+// BOTH remaining crashes (5000, 5031) show a ~20.2 s gap between the last planner cycle and
+// the verdict: the D (depth) feed goes stale, the 10 Hz re-send loop kept streaming the last
+// velocity command through the outage, and the drone glided OUTSIDE planner activity into
+// geometry at 0.65-0.69 m. The twin has no terrain-aware failsafe, so the runner owns the
+// feed-freshness rule: once D has been absent longer than [staleMs], the re-send stream
+// hovers (VelCmd.ZERO) instead of replaying a command the planner can no longer justify.
+// When D resumes, lastDepthRecvMs refreshes on the next ingest and the normal plan path
+// updates lastCmd again — no other state is needed. Pure function — pinned by
+// Plan3dStaleFeedTest (mirrors applyAltFloor's pure-fn discipline).
+internal fun staleFeedCmd(nowMs: Long, lastDepthRecvMs: Long, lastCmd: VelCmd, staleMs: Long = 1_000): VelCmd =
+    if (nowMs - lastDepthRecvMs > staleMs) VelCmd.ZERO else lastCmd
+
+// ---- FIX 16b (t_bd5a3add eval_full5): RUNNER ALTITUDE CEILING (FIX 9 mirror) ----
+// The thin seeds 6000/6001/6002 slowly CLIMB from 5.2 m past 9 m AGL while cruising forward
+// and die at the AGL fence band [0.5, 9] (VerdictConfig.altMaxM = 9, reason fence_alt). FIX 9
+// already owns the floor; this is its exact mirror on the ceiling: above ALT_CEIL_AGL_M every
+// ASCENDING command (down < 0 = climbing) is rewritten to a gentle descent (+0.25 m/s down;
+// stronger planner descents are kept) until the pose is back at or below ALT_CEIL_BAND_LO_M.
+// The band [7.55, 8.0] never touches level flight or descents, so wall overfly geometry below
+// the fence stays legal. Pure function + active flag — pinned by Plan3dAltCeilingTest.
+internal const val ALT_CEIL_AGL_M = 8.0f
+internal const val ALT_CEIL_BAND_LO_M = 7.55f
+private const val ALT_CEIL_DESCENT_DOWN = 0.25f     // gentle descent (VelCmd.down: positive = DOWN)
+
+/**
+ * FIX 16: one step of the runner altitude ceiling. Returns the (possibly rewritten) command
+ * and the new active flag. Engaged when measured AGL rises ABOVE ALT_CEIL_AGL_M; while engaged
+ * any climbing or level up-command becomes a gentle descent (planner descents stronger than
+ * +0.25 are kept); released once the pose is back at or below ALT_CEIL_BAND_LO_M.
+ * Pure function — pinned by Plan3dAltCeilingTest.
+ */
+internal fun applyAltCeiling(cmd: VelCmd, altAgl: Float, ceilActive: Boolean): Pair<VelCmd, Boolean> {
+    var active = ceilActive
+    if (!active && altAgl > ALT_CEIL_AGL_M) active = true
+    // release at the band's UPPER edge: an undershoot below 7.55 must never keep forcing a descent
+    if (active && altAgl <= ALT_CEIL_BAND_LO_M) active = false
+    if (!active) return cmd to false
+    // clamp ALL climb to a gentle descent; preserve a stronger planner descent if one exists
+    val down = if (cmd.down < ALT_CEIL_DESCENT_DOWN) ALT_CEIL_DESCENT_DOWN else cmd.down
+    return VelCmd(cmd.fwd, cmd.right, down, cmd.yawRate) to true
+}
+
 private class ResultsFile(val path: File) {
     val rows = JSONArray()
     fun add(row: JSONObject) { rows.put(row); path.writeText(rows.toString(1) + "\n") }
@@ -552,6 +595,9 @@ private fun runSeed(
     // FIX 9: runner altitude-floor state (engaged below 4.0 m AGL, released at 4.55 m; applied on
     // every plan tick — the 10 Hz stream re-sends the floored command between plan ticks).
     var altFloorActive = false
+    // FIX 16b: runner altitude-CEILING state (engaged above 8.0 m AGL, released at 7.55 m —
+    // the fence_alt climb-out class; applied on every plan tick right after the floor).
+    var altCeilActive = false
     var pred: RobotState? = null
     var lastBehavior: Behavior? = null
     var lastTag: String?
@@ -698,7 +744,16 @@ private fun runSeed(
                 if (!floored.second && altFloorActive)
                     println("[seed $seed] ALT_FLOOR released alt=%.2f".format(p.alt.toDouble()))
                 altFloorActive = floored.second
-                lastCmd = floored.first
+                // FIX 16b: RUNNER ALTITUDE CEILING (see applyAltCeiling docs) — applied
+                // immediately after the floor so the ceiling governs the same command stream
+                // the floor does (thin-seed fence_alt climb-out class, eval_full5 6000-6002).
+                val ceiled = applyAltCeiling(floored.first, p.alt, altCeilActive)
+                if (ceiled.second && !altCeilActive)
+                    println("[seed $seed] ALT_CEIL engaged alt=%.2f".format(p.alt.toDouble()))
+                if (!ceiled.second && altCeilActive)
+                    println("[seed $seed] ALT_CEIL released alt=%.2f".format(p.alt.toDouble()))
+                altCeilActive = ceiled.second
+                lastCmd = ceiled.first
                 if (outp.behavior == Behavior.ARRIVE && reachedErr.isNaN())
                     reachedErr = horizDist(p.north, p.east, goalN, goalE).toDouble()
                 val yawRad2 = Math.toRadians(p.yawDeg.toDouble())
@@ -712,8 +767,9 @@ private fun runSeed(
                         // to the tag — every planner tick (the 10 Hz sink re-sends exactly this
                         // until the next plan), so fpvlog pairs cmd -> achieved vel for lag fits.
                         lastTag + " b=" + lastBehavior +
-                            " cmd=(%.2f,%.2f,%.2f)".format(lastCmd.fwd, lastCmd.right, lastCmd.down) +
-                            (if (altFloorActive) " alt_floor" else ""),
+                        " cmd=(%.2f,%.2f,%.2f)".format(lastCmd.fwd, lastCmd.right, lastCmd.down) +
+                        (if (altFloorActive) " alt_floor" else "") +
+                        (if (altCeilActive) " alt_ceil" else ""),
                         outp.chosen?.let { fitPts(it) }, outp.backup?.let { fitPts(it) },
                         outp.candidates.take(8).map { fitPts(it) },
                     )
@@ -749,8 +805,11 @@ private fun runSeed(
             break
         }
         if (readerLost.get()) break
-        if (now - lastDepthRecvMs > 1_000) { /* >=1 s without D: keep re-sending the last command */ }
-        if (now - lastSendMs >= SEND_INTERVAL_MS) { sink.sendVel(lastCmd); lastSendMs = now }
+        // FIX 16a: STALE-DEPTH-FEED HOVER GUARD (see staleFeedCmd docs). >=1 s without D the
+        // 10 Hz re-send stream HOVER instead of replaying the last command — crashes 5000/5031
+        // glided into geometry at 0.65-0.69 m during a ~20 s D outage, outside planner activity.
+        val resendCmd = staleFeedCmd(now, lastDepthRecvMs, lastCmd)
+        if (now - lastSendMs >= SEND_INTERVAL_MS) { sink.sendVel(resendCmd); lastSendMs = now }
         Thread.sleep(40)
     }
     writer.close()
