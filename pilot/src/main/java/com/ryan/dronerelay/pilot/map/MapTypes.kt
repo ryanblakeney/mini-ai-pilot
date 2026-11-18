@@ -18,12 +18,17 @@ data class GridPose(val tMs: Long, val north: Float, val east: Float, val down: 
  * Metric depth image in metres (row-major `meters[row * width + col]`), with the pinhole
  * intrinsics that produced it (M5_DESIGN §4). Non-finite values mean "no return" (sky).
  *
+ * `camPitchDeg` (PLAN-3Db, t_2875e54f) carries the camera gimbal pitch the DEPTH was captured
+ * with (degrees, NEGATIVE = looking down — same convention as GridPose.camPitchDeg), parsed
+ * from the bridge 'D' field `cam_pitch_deg`; default 0f keeps every pre-PLAN-3Db caller and
+ * fixture valid. The eval runner forwards it into GridPose so the rays match the rig pitch.
+ *
  * Optional per-pixel confidence in `0..1` (M5_DESIGN §5): a ray whose sampled pixel has
  * `conf < cfg.minConf` inserts NOTHING (no free, no hit). `maskBox` zeroes the confidence
  * over an inclusive rectangle — the app calls it for every live person bbox before insertion
  * so tracked people never map as walls and the space behind them stays UNKNOWN, not false-free.
  */
-class DepthFrame(val tMs: Long, val width: Int, val height: Int, val fx: Float, val fy: Float, val cx: Float, val cy: Float, val meters: FloatArray, var conf: FloatArray? = null) {
+class DepthFrame(val tMs: Long, val width: Int, val height: Int, val fx: Float, val fy: Float, val cx: Float, val cy: Float, val meters: FloatArray, var conf: FloatArray? = null, val camPitchDeg: Float = 0f) {
     fun at(row: Int, col: Int): Float = meters[row * width + col]
 
     /** Confidence at (row, col); a null array means "everything trusted" (1.0). */

@@ -86,11 +86,14 @@ fun parseSeedSpec(spec: String): List<Int> {
 
 /**
  * `--rays N` -> GridConfig (t_bd5a3add): raysX = N, raysY = N*9/16 — the 16:9 aspect of the
- * bridge capture, integer-exact at every size the bridge ships: 192->108 (the D frame's native
- * w x h, ray-per-pixel — the DEFAULT: 64 rays across a 192-wide frame subsamples the angles 3x
- * and lets thin 12 cm poles fall BETWEEN rays, a verified crash root cause), 96->54, 64->36.
- * parseDepthJson already scales intrinsics to the D frame's own w/h generically, so at
- * rays = 192 the DepthFrame and the grid share pixel space exactly (see DepthParse192x108Test).
+ * bridge capture, integer-exact at every size the bridge ships: 448->252 (PLAN-3Db NEW DEFAULT
+ * INTENT: the phone's native 448x252 native depth, ray-per-pixel with sx=sy=1 and the -15 deg
+ * gimbal pitch carried in DepthFrame.camPitchDeg), 192->108 (the FIX G D frame's native w x h,
+ * still the flag DEFAULT and fully working: 64 rays across a 192-wide frame subsamples the
+ * angles 3x and lets thin 12 cm poles fall BETWEEN rays, a verified crash root cause),
+ * 96->54, 64->36. parseDepthJson already scales intrinsics to the D frame's own w/h generically,
+ * so at rays = the D frame's width the DepthFrame and the grid share pixel space exactly
+ * (see DepthParse192x108Test, DepthParse448x252Test).
  */
 fun plan3dGridConfig(rays: Int): GridConfig {
     require(rays > 0) { "--rays must be > 0 (got $rays)" }
@@ -496,7 +499,7 @@ private fun runSeed(
             val gNow = System.currentTimeMillis()
             val gYaw = Math.toRadians(p0.yawDeg.toDouble())
             grid.update(GridPose(gNow, p0.north + CAM_OFF_M * cos(gYaw).toFloat(),
-                p0.east + CAM_OFF_M * sin(gYaw).toFloat(), p0.down, p0.yawDeg, 0f), dep.first)
+                p0.east + CAM_OFF_M * sin(gYaw).toFloat(), p0.down, p0.yawDeg, dep.first.camPitchDeg), dep.first)
             // FIX I: ground-plane band -> FREE BEFORE the probe and before the planner ever sees
             // the grid (mapped ground returns are not in-flight obstacles; see clearGroundPlane).
             val gCleared = clearGroundPlane(grid, groundElevDownM, gNow)
@@ -629,7 +632,7 @@ private fun runSeed(
             lastDepthRecvMs = now
             val yawRad = Math.toRadians(p.yawDeg.toDouble())
             grid.update(GridPose(now, p.north + CAM_OFF_M * cos(yawRad).toFloat(), p.east + CAM_OFF_M * sin(yawRad).toFloat(),
-                p.down, p.yawDeg, 0f), depth.first)
+                p.down, p.yawDeg, depth.first.camPitchDeg), depth.first)
             // INGEST FIX (deadlock at spawn): the depth viewpoint sits CAM_OFF_M=0.30 m AHEAD of
             // the pose (SIM-1 calibration) and MAP-1 DDA walks are monotone, so the rays start a
             // full cell in front of the drone and can NEVER mark the cell the drone occupies FREE.

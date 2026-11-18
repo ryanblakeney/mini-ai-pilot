@@ -29,12 +29,14 @@ fun parsePoseTrue(js: String, recvMs: Long): PoseTrue {
 
 /**
  * Parse a bridge `D` depth payload into the MAP-1 [DepthFrame] for the w x h grid.
- * Intrinsics arrive in FULL-frame pixels (fw x fh, e.g. 960x540) and are SCALED to the grid:
+ * Intrinsics arrive in FULL-frame pixels (fw x fh) and are SCALED to the grid:
  * fx*w/fw, fy*h/fh, cx*w/fw, cy*h/fh. Invalid cells (<= 0, all-invalid blocks emit -1.0) map to
  * Float.NaN — the MAP-1 "no return" contract. meters is row-major. Parsing is generic in w/h.
- * FIX G: "d" is now the bridge's 192x108 5x5px-block MEDIAN pool (dmode "median-4x4"); the
- * obsolete "dmed" channel was dropped from the wire. sx = w/fw = 192/960 = 0.2, sy = 0.2 —
- * see DepthParse192x108Test in :pilot-runner for the pinned contract.
+ * PLAN-3Db (t_2875e54f): the bridge ships the depth NATIVELY at 448x252 (fw=fw, h=fh, dmode
+ * "native") and adds `cam_pitch_deg` (the -15 deg gimbal), parsed onto DepthFrame.camPitchDeg;
+ * absent => 0f, so every pre-PLAN-3Db fixture still parses. The older FIX G contract
+ * (192x108 5x5px block-MEDIAN, sx = w/fw = 192/960 = 0.2) stays supported by the same generic
+ * scaling — see DepthParse192x108Test in :pilot-runner for the pinned legacy numbers.
  */
 fun parseDepthJson(js: String, recvMs: Long): DepthFrame {
     val j = JSONObject(js)
@@ -42,6 +44,7 @@ fun parseDepthJson(js: String, recvMs: Long): DepthFrame {
     val fw = if (j.has("fw")) j.getInt("fw") else 960
     val fh = if (j.has("fh")) j.getInt("fh") else 540
     val sx = w.toDouble() / fw; val sy = h.toDouble() / fh
+    val camPitchDeg = if (j.has("cam_pitch_deg")) j.getDouble("cam_pitch_deg").toFloat() else 0f
     val d = j.getJSONArray("d")
     require(d.length() == w * h) { "D payload d has ${d.length()} entries, expected ${w * h}" }
     val meters = FloatArray(w * h)
@@ -53,7 +56,7 @@ fun parseDepthJson(js: String, recvMs: Long): DepthFrame {
         recvMs, w, h,
         (j.getDouble("fx") * sx).toFloat(), (j.getDouble("fy") * sy).toFloat(),
         (j.getDouble("cx") * sx).toFloat(), (j.getDouble("cy") * sy).toFloat(),
-        meters,
+        meters, camPitchDeg = camPitchDeg,
     )
 }
 
