@@ -90,7 +90,7 @@ class Ms7ReplayTest {
         val depthMs = ArrayList<Long>(); val scaleMs = ArrayList<Long>(); val gridMs = ArrayList<Long>(); val totalMs = ArrayList<Long>()
         val chosenHist = HashMap<String, Int>(); val sModelVals = ArrayList<Float>(); val sModelRatio = ArrayList<Double>()
         var mapped = 0; var unscaled = 0; var modelInAgree = 0; var noPose = 0; var anchorFramesSeen = 0; var anchorPairsFed = 0
-        var noneNoSource = 0; var noneDisagree = 0
+        var noneNoSource = 0; var noneDisagree = 0; var modelUncorroborated = 0
         var lastDepthT = 0L; var lastGrayT = 0L; var lastParT = 0L; var nDepth = 0
         val fTs = ArrayList<Long>(); val teleTs = ArrayList<Long>()
         jsonl.useLines { lines -> for (ln in lines) {
@@ -119,7 +119,7 @@ class Ms7ReplayTest {
                             if (u.stage.grid > 0) gridMs += u.stage.grid
                             if (u.unscaled) unscaled++ else mapped++
                             chosenHist.merge(dec.chosen, 1, Int::plus)
-                            if (dec.chosen == "none") { val act = listOfNotNull(dec.sGround, dec.sParallax, dec.sModel).size; if (act >= 2) noneDisagree++ else noneNoSource++ }
+                            if (dec.chosen == "none") { if (dec.uncorroborated) modelUncorroborated++ else { val act = listOfNotNull(dec.sGround, dec.sParallax, dec.sModel).size; if (act >= 2) noneDisagree++ else noneNoSource++ } }
                             if (dec.agreed.contains(ScaleFuse.MODEL)) modelInAgree++
                             dec.sModel?.let { mv -> sModelVals += mv; dec.sParallax?.let { sp -> if (sp > 0f) sModelRatio += mv.toDouble() / sp } }
                             rec.put("sf", JSONObject(dec.json())).put("scaleMs", u.stage.scale).put("gridMs", u.stage.grid)
@@ -150,8 +150,8 @@ class Ms7ReplayTest {
         sb.appendLine("measured rates: frames $fps Hz over ${if (fTs.size > 1) "%.0f".format((fTs.last() - fTs.first()) / 1000.0) else "-"} s (${fTs.size} f-lines), telemetry $tps Hz (${teleTs.size} lines)")
         sb.appendLine("this flight: gimbal 0.0 throughout, no us/usok fields -> ground scale source legitimately gated out (MS-2 -20 gimbal footage validates source 2 later)")
         sb.appendLine("processed frames: mapped $mapped  unscaled $unscaled  no-pose $noPose  chosen-source histogram $chosenHist")
-        sb.appendLine("GATE PROOF: frames where \"model\" appears in agree = $modelInAgree (expected 0). model pairs fed on $anchorPairsFed anchor frames (cap 150 uniform).")
-        sb.appendLine("unscaled-by-cause: no active source $noneNoSource, >=2 active disagreeing $noneDisagree. parallax source fit active on ${chosenHist["parallax"] ?: 0} alone + shared frames — see jsonl sp fields.")
+        sb.appendLine("GATE PROOF (MS-7b rule): frames where \"model\" appears in agree = $modelInAgree (expected 0: a model-only agreement is now marked uncorroborated instead of adopted). model pairs fed on $anchorPairsFed anchor frames (cap 150 uniform).")
+        sb.appendLine("unscaled-by-cause: no active source $noneNoSource, model-only uncorroborated $modelUncorroborated, >=2 active disagreeing $noneDisagree. parallax source fit active on ${chosenHist["parallax"] ?: 0} alone + shared frames — see jsonl sp fields.")
         sb.appendLine("sModel (metres the hyp claims at ref disp): n=${sModelVals.size} median ${fmed(sModelVals)}; sModel/sParallax ratio median ${if (sModelRatio.isEmpty()) "-" else "%.3f".format(sModelRatio.sorted()[sModelRatio.size / 2])} (expect ~0.2-0.4x of parallax)")
         sb.appendLine("stage ms median/p95 — depth(model) ${med(depthMs)}/${p95(depthMs)}  scale ${med(scaleMs)}/${p95(scaleMs)}  grid ${med(gridMs)}/${p95(gridMs)}  total(no model) ${med(totalMs)}/${p95(totalMs)}   [JVM on sable CPU, NOT the Fold 7]")
         File(outDir, "ms7_replay.jsonl").writeText(recs.joinToString("\n") + "\n")

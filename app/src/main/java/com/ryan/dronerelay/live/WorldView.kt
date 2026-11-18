@@ -93,7 +93,10 @@ class WorldView(ctx: Context, private val snapshot: () -> WorldSnapshot?) : View
         // MS-7 shadow scale display (PURE DISPLAY — the fuse decision feeds nothing else here): chosen source + metres at ref, or UNSCALED with every source's claim
         val fit = s.fit
         val dec = s.update?.scaleDecision
-        val scaleTxt = if (fit != null) {
+        val scaleTxt = if (dec?.uncorroborated == true) {
+            // MS-7b: the ONLY claim was the model's own metric prior — say WHY there is no scale (sModel is logged, not adopted)
+            "UNSCALED (model prior only" + (dec.sModel?.let { ": ${String.format(java.util.Locale.US, "%.1f", it)} m" } ?: "") + ")"
+        } else if (fit != null) {
             if (dec != null && dec.sFused != null) "scale: ${dec.chosen} ${String.format(java.util.Locale.US, "%.1f", dec.sFused)} m" else "scale n=${fit.n}"
         } else {
             val parts = dec?.let { d -> listOfNotNull(

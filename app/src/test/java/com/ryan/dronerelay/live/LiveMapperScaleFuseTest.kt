@@ -16,9 +16,10 @@ class LiveMapperScaleFuseTest {
     private val none = ParallaxProvider { _, _, _ -> emptyList() }
 
     private fun run(n: Int, gimbal: Double, alt: Double = 3.0, wall: Float = 30f, usUsed: Boolean = true,
-                    provider: ParallaxProvider = none, anchor: ModelAnchor? = null, parallaxRun: Boolean = false)
+                    provider: ParallaxProvider = none, anchor: ModelAnchor? = null, parallaxRun: Boolean = false,
+                    corroboration: Boolean = true)
             : Pair<LiveMapper, List<Pair<LiveUpdate, List<String>>>> {
-        val m = LiveMapper(parallax = provider, modelAnchor = anchor)
+        val m = LiveMapper(LiveConfig(modelNeedsCorroboration = corroboration), parallax = provider, modelAnchor = anchor)
         val ups = ArrayList<Pair<LiveUpdate, List<String>>>()
         var t = 0L
         for (i in 0 until n) {
@@ -81,14 +82,43 @@ class LiveMapperScaleFuseTest {
         assertTrue(m.framesMapped > 4)
     }
 
-    @Test fun modelAnchorTruthClaimBecomesTheChosenSource() {
-        // gimbal -10: ground is gated OUT of scale; the injected metric model claims the scene truth -> "model" is the only source and is used
-        val (_, ups) = run(8, gimbal = -10.0, anchor = anchorClaiming(1.0))
+    @Test fun modelAnchorTruthClaimAloneIsUncorroborated() {
+        // MS-7b through the whole mapper: gimbal -10 gates ground OUT of scale, so the injected claim — even one that IS the scene
+        // truth — is a model-only self-report with nothing independent to check it: UNSCALED, claim logged, nothing mapped.
+        val (m, ups) = run(8, gimbal = -10.0, anchor = anchorClaiming(1.0))
+        val (u, lines) = ups.last()
+        assertTrue("a model-only claim must not set scale alone", u.unscaled)
+        assertEquals(0, m.framesMapped)
+        val d = u.scaleDecision!!
+        assertTrue(d.uncorroborated); assertEquals("none", d.chosen); assertNull(d.sGround); assertNotNull(d.sModel)
+        assertTrue(d.sModel!! > 0f)
+        val sf = JSONObject(lines.first { it.contains("\"k\":\"sf\"") })
+        assertEquals("none", sf.getString("chosen")); assertTrue(sf.getBoolean("uncorroborated")); assertTrue(sf.getBoolean("unscaled"))
+        assertTrue(sf.getDouble("sm") > 0)                                          // sModel logged even when uncorroborated
+    }
+
+    @Test fun modelAnchorTruthClaimBecomesTheChosenSourceWhenCorroborated() {
+        // honest fix of the child-1 test: under MS-7b a truth claim is adopted only when an INDEPENDENT source agrees — here parallax
+        // triangulates the same wall the anchor claims, model + parallax agree within the gate -> "model" is chosen (corroborated).
+        val (_, ups) = run(8, gimbal = -10.0, wall = 8f, provider = wallProvider(8.0), anchor = anchorClaiming(1.0), parallaxRun = true)
         val (u, _) = ups.last()
         assertFalse(u.unscaled)
         val d = u.scaleDecision!!
-        assertEquals("model", d.chosen); assertNull(d.sGround); assertNotNull(d.sModel)
+        assertFalse(d.uncorroborated); assertEquals("model+parallax", d.chosen)
+        assertNull(d.sGround); assertNotNull(d.sModel); assertNotNull(d.sParallax)
         assertTrue(d.sModel!! > 0f)
+        assertTrue(kotlin.math.abs(d.sModel!! / d.sParallax!! - 1f) <= 0.15f)         // the corroboration that earned adoption
+    }
+
+    @Test fun modelAnchorAloneAdoptedWhenCorroborationFlagFalse() {
+        // the flag=false legacy path (future D2 metric model opt-in): the model-only truth claim is adopted as-is again
+        val (m, ups) = run(8, gimbal = -10.0, anchor = anchorClaiming(1.0), corroboration = false)
+        val (u, lines) = ups.last()
+        assertFalse(u.unscaled)
+        val d = u.scaleDecision!!
+        assertEquals("model", d.chosen); assertFalse(d.uncorroborated); assertNotNull(d.sModel)
+        assertFalse(JSONObject(lines.first { it.contains("\"k\":\"sf\"") }).getBoolean("uncorroborated"))
+        assertTrue(m.framesMapped > 4)
     }
 
     @Test fun threeXWrongModelClaimIsRejectedByTheMajority() {

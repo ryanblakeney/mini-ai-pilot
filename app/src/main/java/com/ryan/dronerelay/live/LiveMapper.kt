@@ -40,6 +40,15 @@ data class LiveConfig(
     val snapMaxCells: Int = 3_000,
     val takeoffGroundFallback: Boolean = true, // no ultrasonic: assume the ground is at take-off level (flagged in the log)
     val groundScaleMaxGimbalDeg: Float = -15f, // MS-7: ground pairs feed SCALE only at gimbal <= this (TanDepth: height scale fails at shallow pitch); the grid ground filter is NOT gated
+    /**
+     * MS-7b: the model's OWN metric claim (source "model") must never set scale alone — an agreed set that is exactly ["model"] is
+     * treated as uncorroborated and the frame is UNSCALED (sModel still logged, sf line carries "uncorroborated":true). Rationale:
+     * MS-0 measured the model's anchor claim at 0.34x/0.19x of true depth and the run-1 replay showed the old adopt-single-source rule
+     * passing that ~0.3x bias straight into the map scale (54/90 frames). "ground" and "parallax" are metric physics sources and stay
+     * adoptable alone. Set false ONLY to restore the legacy "single active source adopted as-is" rule — reserved for a future D2
+     * metric model that has demonstrated independent metric reliability and opts in.
+     */
+    val modelNeedsCorroboration: Boolean = true,
     val gridCfg: GridConfig = GridConfig.live(),
 )
 
@@ -134,7 +143,7 @@ class LiveMapper(
         if (usOk) { groundDown = pose.down + us; gsrc = "ultrasonic" }
         else if (takeoffOk) { groundDown = 0f; gsrc = "takeoff" }
         else { groundDown = Float.NaN; gsrc = "none" }
-        // ---- scale (MS-7 shadow fuse: per-source fits -> median + 15 % agreement gate -> pooled refit of the agreed sources only)
+        // ---- scale (MS-7 shadow fuse: per-source fits -> median + 15 % agreement gate -> pooled refit of the agreed sources only; MS-7b: a model-only agreement is uncorroborated)
         val ts0 = nanos()
         var gp = 0
         if (hag.isFinite()) {
@@ -154,7 +163,7 @@ class LiveMapper(
             SourceFit(ScaleFuse.PARALLAX, AffineDepth.fit(pBuf, tMs), pBuf.size),
             SourceFit(ScaleFuse.MODEL, AffineDepth.fit(mBuf, tMs), mBuf.size))
         var fusedFit: AffineFit? = null
-        val decision = ScaleFuse.fuse(sources, dRef, tMs) { agreed ->
+        val decision = ScaleFuse.fuse(sources, dRef, tMs, cfg.modelNeedsCorroboration) { agreed ->
             fusedFit = AffineDepth.fit(pairBuf.filter { it.src in agreed }.flatMap { it.pairs }, tMs); fusedFit }
         val fit = tracker.update(fusedFit, tMs)
         val scaleMs = (nanos() - ts0) / 1_000_000
