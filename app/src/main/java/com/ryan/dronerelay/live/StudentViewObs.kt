@@ -136,8 +136,8 @@ class StudentViewObs {
         out[IDX_GOAL_DIST] = min(gd / 10.0, 2.0).toFloat()
         out[IDX_GOAL_SIN] = sin(gb).toFloat()
         out[IDX_GOAL_COS] = cos(gb).toFloat()
-        out[IDX_VEL_FWD] = (c * s.velN + sn * s.velE)
-        out[IDX_VEL_RIGHT] = (-sn * s.velN + c * s.velE)
+        out[IDX_VEL_FWD] = (c * s.velN + sn * s.velE).toFloat()
+        out[IDX_VEL_RIGHT] = (-sn * s.velN + c * s.velE).toFloat()
         out[IDX_YAW_RATE] = (StudentScan.wrap(yawRad - yawPrevRad) / YAW_RATE_NORM).toFloat()
         out[IDX_LAST_A0] = lastAct01?.getOrNull(0) ?: 0f
         out[IDX_LAST_A1] = lastAct01?.getOrNull(1) ?: 0f

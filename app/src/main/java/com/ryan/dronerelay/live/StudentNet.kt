@@ -36,5 +36,5 @@ class StudentNet private constructor(private val env: OrtEnvironment, private va
             }
         }
 
-    override fun close() = runCatching { session.close() }
+    override fun close() { runCatching { session.close() } }
 }
