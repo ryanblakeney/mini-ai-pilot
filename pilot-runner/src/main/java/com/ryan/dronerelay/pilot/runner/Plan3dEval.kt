@@ -61,7 +61,8 @@ import kotlin.system.exitProcess
  *
  * Usage: Plan3dEval [--seeds 5000-5031,6000-6002] [--sim-host h[:p]] [--scenes <json>]
  *                   [--out-dir plan3d_eval] [--max-s 180] [--plan-contact-m 0.65]
- *                   [--ground-elevation-m 0] [--rays 192] [--lead 0.3] [--dry]
+ *                   [--ground-elevation-m 0] [--rays 192] [--lead 0.3]
+ *                   [--degrade <k, default 0>] [--degrade-seed <int, default = route seed>] [--dry]
  * Exit 0 even on seed failures (it is an eval); non-zero only for connect/infra failures.
  */
 
@@ -252,6 +253,17 @@ fun main(args: Array<String>) {
         System.err.println("[plan3d] --rays: ${e.message}"); exitProcess(64)
     }
     val leadS = SimpleArgs.float(parsed, "lead", 0.3f)
+    // DEGRADE-1: measured phone depth-error level (see DepthDegrade.kt). k scales the WHOLE
+    // measured error; k=0 is the untouched pipeline (apply() is never called). --degrade-seed
+    // overrides the RNG base (default: each route's own seed).
+    val degradeK = try { SimpleArgs.float(parsed, "degrade", 0f) } catch (e: IllegalArgumentException) {
+        System.err.println("[plan3d] --degrade: ${e.message}"); exitProcess(64)
+    }
+    val degradeSeedBase: Int? = try { if (parsed.containsKey("degrade-seed")) SimpleArgs.int(parsed, "degrade-seed", 0) else null } catch (e: IllegalArgumentException) {
+        System.err.println("[plan3d] --degrade-seed: ${e.message}"); exitProcess(64)
+    }
+    // The reader thread degrades every depth frame through this per-seed slot (null = pass-through).
+    val injectorRef = java.util.concurrent.atomic.AtomicReference<DepthDegrade?>(null)
     val dry = parsed["dry"] == "true"
     val seeds = try {
         if (parsed.containsKey("seeds")) parseSeedSpec(parsed["seeds"]!!) else (5000..5031).toList()
@@ -291,7 +303,22 @@ fun main(args: Array<String>) {
                 val now = System.currentTimeMillis()
                 try {
                     when (type) {
-                        'D' -> latestDepth.set(Pair(parseDepthJson(String(payload), now), now))
+                        'D' -> {
+                            // DEGRADE-1 single choke point: the degraded frame (if any) is the ONLY
+                            // version every downstream consumer ever sees. k==0 (injectorRef null)
+                            // never calls apply — byte-identical pass-through.
+                            var df = parseDepthJson(String(payload), now)
+                            val inj = injectorRef.get()
+                            if (inj != null) {
+                                latestPose.get()?.let { pt ->
+                                    val yrD = Math.toRadians(pt.yawDeg.toDouble())
+                                    inj.setPose(GridPose(now, pt.north + CAM_OFF_M * cos(yrD).toFloat(),
+                                        pt.east + CAM_OFF_M * sin(yrD).toFloat(), pt.down, pt.yawDeg, df.camPitchDeg))
+                                }
+                                df = inj.apply(df)
+                            }
+                            latestDepth.set(Pair(df, now))
+                        }
                         'P' -> latestPose.set(parsePoseTrue(String(payload), now))
                         'S' -> sReplies.add(JSONObject(String(payload)))
                         'T' -> if (JSONObject(String(payload)).optBoolean("flying", false)) flyingSeen.set(true)
@@ -304,7 +331,7 @@ fun main(args: Array<String>) {
     }.apply { isDaemon = true; name = "plan3d-read" }.start()
 
     send('C', """{"cmd":"enable"}""")
-    println("[plan3d] connected ${sim.host}:${sim.port} seeds=${seeds.size} out=${outDir} dry=$dry rays=${gridCfg.raysX}x${gridCfg.raysY} lead_s=$leadS")
+    println("[plan3d] connected ${sim.host}:${sim.port} seeds=${seeds.size} out=${outDir} dry=$dry rays=${gridCfg.raysX}x${gridCfg.raysY} lead_s=$leadS degrade_k=$degradeK")
 
     // wait for a first P so infra problems surface once, not per seed
     val tConn = System.currentTimeMillis()
@@ -324,7 +351,7 @@ fun main(args: Array<String>) {
     for (seed in seeds) {
         val scene = scenes[seed]
         if (scene == null) { println("[seed $seed] SKIP no scene in $scenesPath"); continue }
-        val r = runSeed(seed, scene, send, sink, latestDepth, latestPose, sReplies, readerLost, outDir, maxMs, dry, planContactM, groundElevDownM, gridCfg, leadS)
+        val r = runSeed(seed, scene, send, sink, latestDepth, latestPose, sReplies, readerLost, outDir, maxMs, dry, planContactM, groundElevDownM, gridCfg, leadS, degradeK, degradeSeedBase ?: seed, injectorRef)
         results.add(r)
         val v = r.getString("verdict")
         counts[v] = (counts[v] ?: 0) + 1
@@ -370,13 +397,15 @@ private fun runSeed(
     sReplies: ConcurrentLinkedQueue<JSONObject>, readerLost: AtomicBoolean,
     outDir: File, maxMs: Long, dry: Boolean, planContactM: Float, groundElevDownM: Float,
     gridCfg: GridConfig, leadS: Float,
+    degradeK: Float, degradeSeedBase: Int, injectorRef: java.util.concurrent.atomic.AtomicReference<DepthDegrade?>,
 ): JSONObject {
-    val row = JSONObject().put("seed", seed)
+    val row = JSONObject().put("seed", seed).put("degrade_k", degradeK)
     fun done(verdict: String, reason: String, extra: JSONObject.() -> Unit = {}): JSONObject {
         row.put("verdict", verdict).put("reason", reason); extra(row); return row
     }
     println("[seed $seed] scene_load")
     System.out.flush()   // per-seed one-liners, tail-able as the eval walks the seed list
+    injectorRef.set(null)   // frames before this seed's injector exists pass through untouched
     send('C', """{"cmd":"scene_load","seed":$seed}""")
     var reply: JSONObject? = null
     val tWait = System.currentTimeMillis()
@@ -398,6 +427,14 @@ private fun runSeed(
         return done("scene_fail", rep.getString("error"))
     }
     val boxes: List<Box> = rep.optJSONArray("obstacles")?.let { boxesFromJsonArray(it) } ?: scene.obstacles
+    // DEGRADE-1: per-seed injector over the AUTHORITATIVE spawned boxes (thin classification
+    // included), freshly constructed here so no AR(1)/RNG state crosses seeds. k==0 => null =>
+    // the reader-thread choke point never calls apply.
+    val injector: DepthDegrade? =
+        if (degradeK != 0f) DepthDegrade(degradeK, boxes, deriveDegradeSeed(degradeSeedBase, degradeK)) else null
+    injectorRef.set(injector)
+    println("[seed $seed] DEGRADE k=$degradeK thin_boxes=${boxes.count { isThinBox(it) }}")
+    System.out.flush()
     // FIX C (t_bd5a3add): the bridge now echoes the scene start it respawned the drone to.
     val startNED = rep.optJSONArray("start_ned")?.let {
         if (it.length() == 3) doubleArrayOf(it.getDouble(0), it.getDouble(1), it.getDouble(2)) else null
@@ -846,6 +883,8 @@ private fun runSeed(
         (if (minClr != Float.MAX_VALUE) " min_clr=%.2fm".format(minClr) else "") +
         " gt_min=%s gt_viol=%d".format(fmtM(gtMin), gtViol))
     System.out.flush()   // one flushed one-liner per seed so progress tails live
+    println("[seed $seed] DEGRADE dropped=${injector?.droppedPixels ?: 0L} frames=${injector?.frameCount ?: 0L}")
+    System.out.flush()
 
     val mean = if (planSamples.isEmpty()) 0.0 else planSamples.sum().toDouble() / planSamples.size
     val mx = if (planSamples.isEmpty()) 0.0 else planSamples.max().toDouble()
@@ -856,6 +895,7 @@ private fun runSeed(
         .put("gt_min_clearance_m", num3(if (gtMin.isInfinite()) Double.NaN else gtMin))
         .put("gt_viol_ticks", gtViol)
         .put("reached_err_m", num(reachedErr))
+        .put("degrade_dropped", injector?.droppedPixels ?: 0L)
         .put("final_n", num(fin?.north?.toDouble() ?: Double.NaN))
         .put("final_e", num(fin?.east?.toDouble() ?: Double.NaN))
         .put("final_alt", num(fin?.alt?.toDouble() ?: Double.NaN))
