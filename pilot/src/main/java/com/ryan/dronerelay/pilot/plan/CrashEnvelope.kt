@@ -76,23 +76,34 @@ object CrashEnvelope {
     fun invalidateMemo() { stateMemo.clear(); memoEpoch = Long.MIN_VALUE; memoGrid = null; FineFusion.invalidate() }
 
     /** True when NO point of [pts] has OCC space within [radius] metres. */
-    fun polylineClear(grid: GridView, pts: List<RoutePoint>, radius: Float, nowMs: Long, cell: Float): Boolean {
-        for (p in pts) if (!pointClear(grid, p.north, p.east, p.down, radius, nowMs, cell)) return false
+    fun polylineClear(grid: GridView, pts: List<RoutePoint>, radius: Float, nowMs: Long, cell: Float, cs: CSpaceExpander? = null): Boolean {
+        for (p in pts) if (!pointClear(grid, p.north, p.east, p.down, radius, nowMs, cell, cs)) return false
         return true
     }
 
-    /** True when the point keeps [radius] metres from every OCCUPIED cell VOLUME (exact test). */
-    fun pointClear(grid: GridView, n: Float, e: Float, d: Float, radius: Float, nowMs: Long, cell: Float): Boolean {
-        if (radius <= 0f) return true
+    /**
+     * True when the point keeps [radius] metres from every OCCUPIED cell VOLUME (exact test).
+     *
+     * PLAN-3Db step3 (`cs`, null = byte-identical frozen path): when a [CSpaceExpander] is given,
+     * every OCCUPIED CELL's blocking radius grows with its horizontal distance from the expander's
+     * origin (the drone) — the coarse-occupancy C-space inflation r(d) applied per occupied cell
+     * CENTRE at scan time (max(radius, r(d)) — never below the caller's fixed margin). The window
+     * is sized to max(radius, cs.maxRadius) so every cell that can reach is visited; nothing else
+     * changes (fine-cell crash arm, fog arm, thin arm all untouched).
+     */
+    fun pointClear(grid: GridView, n: Float, e: Float, d: Float, radius: Float, nowMs: Long, cell: Float, cs: CSpaceExpander? = null): Boolean {
+        if (radius <= 0f && cs == null) return true
         // PLAN-3Db step2c: the crash arm KEEPS the fused fine-cell veto (cfg.fineInCrashArm, DEFAULT
         // TRUE) — this is the arm the eval proved prevents pole crashes: OCCUPIED fine cells (the
         // near-field 0.10 m grid, RollingGrid.fine) count as obstacles of their OWN cell volume at
         // this same margin. Flag off or multi-res disabled => O(1) skip, the verdict is the frozen base.
         if (FineFusion.crashArmEnabled(grid) && FineFusion.blocked(grid, n, e, d, radius, nowMs)) return false
         val r2 = radius * radius + 1e-5f                     // inclusive, matching the step-(d) eps convention
+        val winR = if (cs != null) max(radius, cs.maxRadius) else radius   // window bound (== radius frozen path)
+        val winR2 = winR * winR + 1e-5f
         val qn = n / cell; val qe = e / cell; val qd = d / cell
         val in0 = floor(qn).toInt(); val ie0 = floor(qe).toInt(); val id0 = floor(qd).toInt()
-        val rc = radius / cell
+        val rc = winR / cell
         // The box of cell i+k spans [(i+k)c, (i+k+1)c); its axis gap to the point is
         // max((i+k)c - p, p - (i+k+1)c, 0), so only k in [q - rc - 1, q + rc] can contribute.
         val nLo = ceilI(qn - in0 - rc - 1f); val nHi = floorI(qn - in0 + rc)
@@ -104,11 +115,16 @@ object CrashEnvelope {
             var j = eLo
             while (j <= eHi) {
                 val b0 = (ie0 + j) * cell; val ge = max(max(b0 - e, e - (b0 + cell)), 0f); val qe2 = qn2 + ge * ge
-                if (qe2 <= r2) {
+                if (qe2 <= winR2) {
                     var k = dLo
                     while (k <= dHi) {
                         val c0 = (id0 + k) * cell; val gd = max(max(c0 - d, d - (c0 + cell)), 0f)
-                        if (qe2 + gd * gd <= r2 && cellState(grid, in0 + i, ie0 + j, id0 + k, nowMs, cell) == CellState.OCCUPIED) return false
+                        val vol2 = qe2 + gd * gd
+                        // frozen path (cs == null): `vol2 <= r2` exactly as before, same order.
+                        // cs != null: additionally blocked when the range-inflated radius of THIS
+                        // cell (its centre a0/cell, b0/cell — horizontal d per the design) reaches.
+                        if ((vol2 <= r2 || (cs != null && vol2 <= cs.effectiveSq(radius, a0 + cell / 2f, b0 + cell / 2f))) &&
+                            cellState(grid, in0 + i, ie0 + j, id0 + k, nowMs, cell) == CellState.OCCUPIED) return false
                         k++
                     }
                 }
