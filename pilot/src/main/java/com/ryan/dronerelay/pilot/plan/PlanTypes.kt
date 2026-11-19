@@ -34,6 +34,17 @@ data class PlanConfig(
     val latencyS: Float = 0.4f,                  // L in the braking rule (total latency), s
     val speedRuleMargin: Float = 0.5f,           // v*L + v^2/(2a) <= freeDistance - margin
     val brakingCheckRadius: Float = 0.3f,        // drone-radius margin swept around the braking line
+    /**
+     * PLAN-3Db step 4 (t_2875e54f): SENSING-RANGE SPEED CAP (m/s) — the max speed that stops
+     * inside the distance where a 5 cm pole is still >= 3 px wide for the eval camera
+     * (d_see = fx·0.05/3), minus a 1.0 m sense buffer, inverted through the same braking model
+     * RyanSafeCheck certifies with (see [senseSpeedCapMps]). Null (default) = gate OFF, every
+     * frozen suite stays byte-identical. Non-null is MIN'd into the commit-gate speedCap AFTER
+     * every grace branch in PilotPlanner, so it is an absolute ceiling regardless of which
+     * grace branch was chosen. The eval runner sets it under --sense-speed and logs the
+     * un-minned d_see_m / v_sense_mps values into results.json.
+     */
+    val senseSpeedCapMps: Float? = null,
     // --- planning horizons ---
     val carrotM: Float = 5.0f,                   // carrot distance along the route
     val commitSliceS: Float = 0.5f,              // known-free hard rule window

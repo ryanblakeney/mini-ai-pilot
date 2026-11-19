@@ -484,11 +484,17 @@ class PilotPlanner(
                 continue
             }
             val baseCap = backup.maxSafeSpeed(grid, pc.north, pc.east, pc.down, state.yawDeg, nowMs)
-            val speedCap = when {
+            val speedCapGraceful = when {
                 backupGraceOn -> max(baseCap, maxSafeSpeedPoseGraced(pc, state.yawDeg, state.north, state.east, state.down, nowMs))
                 perSampleGraceOn -> max(baseCap, maxSafeSpeedGraced(pc, state.yawDeg, state.north, state.east, state.down, nowMs, BACKUP_OFFENDER_GRACE_M))
                 else -> baseCap
             }
+            // PLAN-3Db step 4 (t_2875e54f): the sensing-range speed cap is an ABSOLUTE ceiling —
+            // min'd in AFTER every grace branch above, so no grace arm can lift a commit above the
+            // speed that stops inside d_see (see PlanConfig.senseSpeedCapMps / SenseSpeed.kt).
+            // cfg.senseSpeedCapMps == null (the default) keeps the frozen when-block result
+            // byte-identical.
+            val speedCap = cfg.senseSpeedCapMps?.let { min(speedCapGraceful, it) } ?: speedCapGraceful
             if (hypot(vn.toDouble(), ve.toDouble()) > speedCap) { rejSpeed++; continue }
 
             // FIX 2: a commit clears the stall clock only when it witnesses progress on the

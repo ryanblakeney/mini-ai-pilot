@@ -11,6 +11,7 @@ import com.ryan.dronerelay.pilot.plan.PilotPlanner
 import com.ryan.dronerelay.pilot.plan.RyanAstar
 import com.ryan.dronerelay.pilot.plan.RyanSafeCheck
 import com.ryan.dronerelay.pilot.plan.RoutePoint
+import com.ryan.dronerelay.pilot.plan.senseSpeedCapMps
 import com.ryan.dronerelay.pilot.plan3d.Box
 import com.ryan.dronerelay.pilot.plan3d.EvalVerdict
 import com.ryan.dronerelay.pilot.plan3d.PoseTrue
@@ -252,6 +253,19 @@ fun main(args: Array<String>) {
         System.err.println("[plan3d] --rays: ${e.message}"); exitProcess(64)
     }
     val leadS = SimpleArgs.float(parsed, "lead", 0.3f)
+    // PLAN-3Db step 4 (t_2875e54f): sensing-range speed cap. --sense-speed (default OFF: the
+    // planner behaves exactly as before step 4) arms PlanConfig.senseSpeedCapMps, the max speed
+    // that stops inside the range where a 5 cm pole is still >= 3 px wide on the eval camera
+    // (--fx, default 338.43 px = HFOV 67 deg at width 448: fx = 224/tan(33.5 deg)). The sense
+    // braking budget is the agreed design constants: latency 0.8 s, a 2.0 m/s^2, sense buffer
+    // 1.0 m -> at the default fx: d_see ≈ 5.64 m, v_sense ≈ 3.0 m/s. Both values are logged into
+    // every seed's results.json row (d_see_m, v_sense_mps) whenever the flag is ON.
+    val senseSpeedOn = parsed["sense-speed"] == "true"
+    val senseFxPx = try { SimpleArgs.float(parsed, "fx", 338.43f) } catch (e: IllegalArgumentException) {
+        System.err.println("[plan3d] --fx: ${e.message}"); exitProcess(64)
+    }
+    val senseDSeeM = senseFxPx * 0.05f / 3.0f
+    val senseCapMps = if (senseSpeedOn) senseSpeedCapMps(senseFxPx, latencyS = 0.8f, brakeAccel = 2.0f) else null
     val dry = parsed["dry"] == "true"
     val seeds = try {
         if (parsed.containsKey("seeds")) parseSeedSpec(parsed["seeds"]!!) else (5000..5031).toList()
@@ -304,7 +318,8 @@ fun main(args: Array<String>) {
     }.apply { isDaemon = true; name = "plan3d-read" }.start()
 
     send('C', """{"cmd":"enable"}""")
-    println("[plan3d] connected ${sim.host}:${sim.port} seeds=${seeds.size} out=${outDir} dry=$dry rays=${gridCfg.raysX}x${gridCfg.raysY} lead_s=$leadS")
+    println("[plan3d] connected ${sim.host}:${sim.port} seeds=${seeds.size} out=${outDir} dry=$dry rays=${gridCfg.raysX}x${gridCfg.raysY} lead_s=$leadS" +
+        (if (senseCapMps != null) " sense_speed d_see_m=%.4f v_sense_mps=%.4f fx=%.2f".format(senseDSeeM, senseCapMps, senseFxPx) else ""))
 
     // wait for a first P so infra problems surface once, not per seed
     val tConn = System.currentTimeMillis()
@@ -324,7 +339,12 @@ fun main(args: Array<String>) {
     for (seed in seeds) {
         val scene = scenes[seed]
         if (scene == null) { println("[seed $seed] SKIP no scene in $scenesPath"); continue }
-        val r = runSeed(seed, scene, send, sink, latestDepth, latestPose, sReplies, readerLost, outDir, maxMs, dry, planContactM, groundElevDownM, gridCfg, leadS)
+        val r = runSeed(seed, scene, send, sink, latestDepth, latestPose, sReplies, readerLost, outDir, maxMs, dry, planContactM, groundElevDownM, gridCfg, leadS, senseCapMps)
+        // PLAN-3Db step 4: log the UN-MINNED sense-cap values for every seed when the flag is ON
+        // (absent entirely when OFF — flag-off results.json stays byte-identical).
+        if (senseCapMps != null) {
+            r.put("d_see_m", senseDSeeM.toDouble()).put("v_sense_mps", senseCapMps.toDouble())
+        }
         results.add(r)
         val v = r.getString("verdict")
         counts[v] = (counts[v] ?: 0) + 1
@@ -370,6 +390,7 @@ private fun runSeed(
     sReplies: ConcurrentLinkedQueue<JSONObject>, readerLost: AtomicBoolean,
     outDir: File, maxMs: Long, dry: Boolean, planContactM: Float, groundElevDownM: Float,
     gridCfg: GridConfig, leadS: Float,
+    senseSpeedCapMps: Float? = null,
 ): JSONObject {
     val row = JSONObject().put("seed", seed)
     fun done(verdict: String, reason: String, extra: JSONObject.() -> Unit = {}): JSONObject {
@@ -546,7 +567,7 @@ private fun runSeed(
     // ingest via clearGroundPlane (--ground-elevation-m), so own-column ground cells cannot
     // veto every move at worldPoints[0].
     require(planContactM > 0f) { "plan envelope disabled: crashContactM must be > 0 to keep the collision+backup gates ON (got $planContactM)" }
-    val planCfg = plan3dPlanConfig(planContactM)
+    val planCfg = plan3dPlanConfig(planContactM).copy(senseSpeedCapMps = senseSpeedCapMps)
     val planner = plan3dPilotPlanner(grid, planCfg) { System.currentTimeMillis() }
     // ---- DIAG gatestamp (t_bd5a3add): pin whether the crash-contact gates are REALLY ON in the
     // live path. cfg_crashContactM is read back from planCfg — the ACTUAL PlanConfig instance
