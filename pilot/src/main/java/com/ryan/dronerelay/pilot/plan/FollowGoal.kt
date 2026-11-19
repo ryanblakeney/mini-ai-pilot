@@ -63,3 +63,25 @@ fun followCarrot(
     val dirE = target.velE / sp
     return RoutePoint(pn - dirN * s, pe - dirE * s, cruiseDown)
 }
+
+/**
+ * FOL-1b CARROT HYSTERESIS (seed-5014 class): a target slowing near the drone makes the raw
+ * [followCarrot] side/direction flip between plan ticks (moving branch leads along velocity,
+ * stationary branch anchors on the drone->target line), and the flapping goal feeds the stuck
+ * veto. This filter re-anchors the issued carrot ONLY when the target is genuinely moving fast
+ * (targetSpeedMps >= [stallSpeedMps]) AND the raw carrot has drifted >= [releaseM] from the last
+ * frozen anchor; otherwise the frozen anchor is held (a moving carrot legitimately shifts <1.5 m
+ * per 150 ms tick — holding it is the point). Returns (issued, newFrozen); frozen == null on the
+ * first tick anchors immediately. Pure — pinned by FollowCarrotHysteresisTest.
+ */
+fun followCarrotHysteresis(
+    frozen: RoutePoint?,
+    carrot: RoutePoint,
+    targetSpeedMps: Float,
+    releaseM: Float = 1.5f,
+    stallSpeedMps: Float = 0.15f,
+): Pair<RoutePoint, RoutePoint> {
+    if (frozen == null) return Pair(carrot, carrot)
+    if (targetSpeedMps >= stallSpeedMps && horizDist(frozen, carrot) >= releaseM) return Pair(carrot, carrot)
+    return Pair(frozen, frozen)
+}

@@ -289,12 +289,20 @@ class PilotPlanner(
                     RoutePoint(goalN, goalE, goalD), FollowCam(cfg.hfovDeg, cfg.camPitchDeg),
                     cfg.followLosRangeM, nowMs)
             else 0f
+            // FOL-1b: nose-on-target yaw bias — smooth cone-centring gradient at the SAME candidate
+            // endpoint + end yaw as visScore. wNoseBias default 0f skips the compute entirely (same
+            // gating pattern), so the frozen PLAN-3Da wall is byte-identical at defaults.
+            val noseScore = if (cfg.wNoseBias != 0f)
+                noseConeAlign(c.worldPoints.last(), state.yawDeg + c.spec.yawRate * cfg.horizonS,
+                    RoutePoint(goalN, goalE, goalD), FollowCam(cfg.hfovDeg, cfg.camPitchDeg))
+            else 0f
             val s = cfg.wProgress * progress(c.worldPoints, current, carrot) +
                 cfg.wClearance * clearance(grid, c.worldPoints, state.yawDeg, nowMs) +
                 cfg.wLookWhereYouFly * lookWhereYouFly(c.spec, grid, current, state.yawDeg, nowMs) +
                 cfg.wSmoothness * smoothness(c.spec, lastSpec, cfg) +
                 cfg.wInformation * information(grid, current, state.yawDeg, RoutePoint(goalN, goalE, goalD), nowMs) +
-                cfg.wVisibility * visScore
+                cfg.wVisibility * visScore +
+                cfg.wNoseBias * noseScore
             scored.add(c to s)
         }
 

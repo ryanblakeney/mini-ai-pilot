@@ -221,7 +221,17 @@ data class PlanConfig(
      * the drone can hold, so the plan chases a phantom. Trusting followSpeedScale of the measured
      * target velocity keeps the carrot inside the achievable standoff band (4..6 m). Default 0.6.
      */
-    val followSpeedScale: Float = 0.6f
+    val followSpeedScale: Float = 0.6f,
+    /**
+     * FOL-1b NOSE-ON-TARGET YAW BIAS: weight on noseConeAlign() (smooth 1->0 gradient from the
+     * camera optical axis to the cone edge, evaluated at the CANDIDATE endpoint + predicted end
+     * yaw, same call-site slot as wVisibility). Rewards candidates that CENTRE the goal in the
+     * frame instead of merely keeping it inside the hard visibility mask — keeps more usable FOV
+     * margin against target motion between plan ticks. Default 0 => the term is exactly skipped
+     * at the PilotPlanner call site (same skip pattern as wVisibility), so the frozen PLAN-3Da
+     * wall stays byte-identical; the FOL-1b follow runner sets 0.5.
+     */
+    val wNoseBias: Float = 0f
 )
 
 /** One planning cycle result (PlanOutput maps onto the frozen fpvlog `paths` record). */

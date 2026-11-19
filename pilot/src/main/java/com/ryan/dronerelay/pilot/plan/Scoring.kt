@@ -179,6 +179,40 @@ fun visibility(
 }
 
 /**
+ * FOL-1b NOSE-CONE ALIGN: a smooth gradient version of the [visibility] CONE (no grid, no LOS
+ * march) — 1f dead-on the goal down the camera optical axis, falling linearly to 0f at the cone
+ * edge: max(0, 1 - max(|az|/hHalf, |elev|/vHalf)), same camera frame (pose + forward*camOffM,
+ * yaw-then-pitch NED, pitch negative = down) and the same hfov/vhalf (16:9 from 448x252) as
+ * [visibility]; 0f when the goal sits behind the camera plane. Where visibility() is a hard
+ * in/out mask times an LOS fraction, this keeps a GRADIENT toward "nose on target" inside the
+ * cone, so the planner prefers candidates that CENTRE the person, not merely include it. Pure —
+ * pinned by ScoringNoseBiasTest; gated by PlanConfig.wNoseBias (default 0 = frozen wall intact).
+ */
+fun noseConeAlign(from: RoutePoint, yawDeg: Float, goal: RoutePoint, cam: FollowCam): Float {
+    val yaw = Math.toRadians(yawDeg.toDouble())
+    val pitch = Math.toRadians(cam.pitchDeg.toDouble())
+    val cy = cos(yaw).toFloat(); val sy = sin(yaw).toFloat()
+    val cp = cos(pitch).toFloat(); val sp = sin(pitch).toFloat()
+    val camN = from.north + cam.camOffM * cy
+    val camE = from.east + cam.camOffM * sy
+    val camD = from.down
+    val vn = goal.north - camN; val ve = goal.east - camE; val vd = goal.down - camD
+    val fN = cp * cy; val fE = cp * sy; val fD = -sp          // pitch < 0 (down) -> fD > 0
+    val rN = -sy;    val rE = cy
+    val uN = sp * cy; val uE = sp * sy; val uD = cp
+    val xF = vn * fN + ve * fE + vd * fD
+    if (xF <= 0f) return 0f                                   // behind the camera plane
+    val xR = vn * rN + ve * rE
+    val xD = vn * uN + ve * uE + vd * uD
+    val az = atan2(xR.toDouble(), xF.toDouble())
+    val elev = atan2(-xD.toDouble(), hypot(xF.toDouble(), xR.toDouble()))
+    val hHalf = Math.toRadians((cam.hfovDeg / 2f).toDouble())
+    val vHalf = atan(tan(hHalf) * (252.0 / 448.0))            // 16:9 vertical half-FOV
+    val off = max(abs(az) / hHalf, abs(elev) / vHalf)
+    return max(0f, (1f - off).toFloat())
+}
+
+/**
  * LEGACY PLAN-3Da stub signature (FROZEN wall: ScoringTest.kt stays byte-identical and still
  * asserts 0f here — its off-cone 45 deg goal falls out of the default cone). Delegates to the
  * FOL-1 cone/LOS function with the locked default camera; PilotPlanner calls the full overload.
