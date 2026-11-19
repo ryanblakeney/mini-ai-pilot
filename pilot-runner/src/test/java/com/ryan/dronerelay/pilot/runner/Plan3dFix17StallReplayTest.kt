@@ -110,7 +110,14 @@ class Plan3dFix17StallReplayTest {
         val goalE = spec.getJSONArray("goal_ned").getDouble(1).toFloat()
         val now = dump.tEndMs
         val grid = replayGrid(dump, n, e, d)
-        val base = plan3dPlanConfig(PLAN_CONTACT_M)           // the live eval wiring at 0.65
+        // p3dc: pin the FLAT smear rule (smearRamp = null). This test reproduces the FIX 17 thin-
+        // trap stall, which is a property of the FLAT 1.10 m smear envelope — the exact class
+        // plan3dPlanConfig now opts OUT of via the smear ramp (pose thin clearance 0.949/0.893 m
+        // > required(0.949)=0.80: under the eval ramp the pose is legally outside the thin arm and
+        // the escape machinery never engages, by design — PLAN-3Db finding 3). The replay keeps
+        // every frozen assertion byte-identically by pinning the legacy flat rule HERE (same
+        // copy-mechanism this file already uses for thinPoseEscape).
+        val base = plan3dPlanConfig(PLAN_CONTACT_M).copy(smearRamp = null)
         // eval ingest markers at the stall: own cell FREE (the robot provably flies inside it),
         // ground-plane band cleared (--ground-elevation-m default 0) — same markers as the probe.
         grid.updateCell(VoxelKeys.keyOf(grid.cfg, n, e, d), grid.cfg.lFree, now)

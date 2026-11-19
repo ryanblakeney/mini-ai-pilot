@@ -110,7 +110,14 @@ class RyanAstar(private val cfg: PlanConfig = PlanConfig()) : RoutePlanner {
         perFine = if (integralCoarse) ratio.toInt() else 0
         val tn = ArrayList<Float>(); val te = ArrayList<Float>(); val ti = ArrayList<Int>(); val tj = ArrayList<Int>()
         if (thinAware) {
-            val thinMargin = margin + ThinBlobClearance.SMEAR_MARGIN_M + f / 2f
+            // p3dc (cfg.smearRamp): the ring uses the RANGE-DEPENDENT margin when a ramp is set —
+            // offset at centre-distance d_c BLOCKS iff margin < d_c <= margin + smearMarginM(d_c) +
+            // f/2 (same centre + cell/2 conservative pad idiom as the flat rule). Offsets are
+            // precomputed here over the max span thinMarginMax := margin + ramp.fullM + f/2, so
+            // classify() stays a FIXED offset list: ramp-off is byte-identical (the original
+            // `d2 <= t2` comparison runs verbatim) and ramp-on costs ZERO extra per-cell work.
+            val ramp = cfg.smearRamp
+            val thinMargin = margin + (ramp?.fullM ?: ThinBlobClearance.SMEAR_MARGIN_M) + f / 2f
             val t2 = thinMargin * thinMargin
             val tlo = kotlin.math.ceil(0.5f - thinMargin / f).toInt()
             val thi = kotlin.math.floor(thinMargin / f + 0.5f).toInt()
@@ -118,7 +125,12 @@ class RyanAstar(private val cfg: PlanConfig = PlanConfig()) : RoutePlanner {
                 val dn = (di - 0.5f) * f
                 val de = (dj - 0.5f) * f
                 val d2 = dn * dn + de * de
-                if (d2 > m2 + 1e-6f && d2 <= t2 + 1e-6f) {
+                if (d2 <= m2 + 1e-6f) continue
+                val inRing = if (ramp == null) d2 <= t2 + 1e-6f else {
+                    val dc = sqrt(d2)
+                    dc <= margin + ThinBlobClearance.smearMarginM(dc, ramp) + f / 2f + 1e-6f
+                }
+                if (inRing) {
                     tn.add(dn); te.add(de)
                     // Fine-cell index containing (coarse centre + dn): centre = (ci*perFine +
                     // perFine/2)*f and dn = (di-0.5)*f  =>  fine index = ci*perFine + perFine/2 + di - 1.

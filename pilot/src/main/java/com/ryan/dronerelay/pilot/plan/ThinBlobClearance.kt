@@ -4,6 +4,7 @@ import com.ryan.dronerelay.pilot.map.CellState
 import com.ryan.dronerelay.pilot.map.GridView
 import kotlin.math.floor
 import kotlin.math.max
+import kotlin.math.sqrt
 
 /**
  * FIX 7b (t_bd5a3add, smoke19/20/21 seed 5000): thin-map-blob SMEAR-aware clearance — ONE rule
@@ -54,6 +55,21 @@ object ThinBlobClearance {
     /** The clearance a thin blob demands at this crashContactM. */
     fun requiredM(crashContactM: Float): Float = crashContactM + SMEAR_MARGIN_M
 
+    /**
+     * p3dc (PLAN-3Db finding 3 + FOL-1 attribution 2-3): the RANGE-DEPENDENT smear budget at probe
+     * distance d — [SmearRamp.nearM] for d <= nearD, [SmearRamp.fullM] for d >= fullD, linear in
+     * between (pure; clamped at both ends). The SmearRamp constructor enforces slope < 1, hence
+     * g(d) := d - smearMarginM(d) is STRICTLY INCREASING: the violation predicate
+     * V(d) := d <= crashContactM + smearMarginM(d, ramp) is an initial interval of d, so a probe
+     * that scans only the NEAREST thin cell volume stays EXACT (point dirty iff V(min_d); unit-proved
+     * in Plan3dSmearRampTest).
+     */
+    fun smearMarginM(d: Float, ramp: SmearRamp): Float =
+        ramp.nearM + (ramp.fullM - ramp.nearM) * ((d - ramp.nearD) / (ramp.fullD - ramp.nearD)).coerceIn(0f, 1f)
+
+    /** p3dc: the clearance a thin blob at probe distance d demands under this ramp (crashContactM + smearMarginM). */
+    fun requiredM(crashContactM: Float, d: Float, ramp: SmearRamp): Float = crashContactM + smearMarginM(d, ramp)
+
     private var epoch = Long.MIN_VALUE
     private var epochGrid: GridView? = null
     private val thinMemo = HashMap<Long, Boolean>()     // cell key -> thin flag (propagated per component)
@@ -83,9 +99,9 @@ object ThinBlobClearance {
      */
     fun invalidateMemo() { thinMemo.clear(); buckets.clear(); occMemo.clear(); epoch = Long.MIN_VALUE; epochGrid = null; FineFusion.invalidate() }
 
-    /** True when NO point of [pts] violates the thin-blob clearance. */
-    fun polylineClear(grid: GridView, pts: List<RoutePoint>, crashContactM: Float, nowMs: Long, cell: Float): Boolean {
-        for (p in pts) if (!pointClear(grid, p.north, p.east, p.down, crashContactM, nowMs, cell)) return false
+    /** True when NO point of [pts] violates the thin-blob clearance (p3dc: optional ramp, see pointClear). */
+    fun polylineClear(grid: GridView, pts: List<RoutePoint>, crashContactM: Float, nowMs: Long, cell: Float, ramp: SmearRamp? = null): Boolean {
+        for (p in pts) if (!pointClear(grid, p.north, p.east, p.down, crashContactM, nowMs, cell, ramp)) return false
         return true
     }
 
@@ -94,16 +110,34 @@ object ThinBlobClearance {
      * blobs are not this rule's business — CrashEnvelope/BlobEnvelope already cover them at the
      * normal margin). Degenerate configs (crashContactM <= 0 = envelope OFF) always return true,
      * keeping every frozen envelope-off suite byte-identical.
+     *
+     * p3dc [ramp]: null (DEFAULT — every frozen call site) executes EXACTLY the pre-ramp comparison
+     * `minThinDistanceSqToThin > r*r + EPS` (byte-identical verdicts). Non-null applies the
+     * range-dependent budget at the FIXED POINT of the predicate: the point is dirty iff
+     * minDist <= requiredM(crashContactM, minDist, ramp), evaluated on the raw squared distance
+     * returned by minThinDistanceSqToThin (window bound rMax = crashContactM + ramp.fullM). Because
+     * g(d) = d - smearMarginM(d) is strictly increasing (SmearRamp slope < 1), V(min_d) holds iff
+     * V(d') holds for ANY d', so examining only the nearest thin cell volume is EXACT — no rescan.
+     * The comparison stays in squared space (minSq vs requiredM(sqrt(minSq))^2, no distance-rounding
+     * round-trips beyond the single sqrt); EPS sits on the MOVE-FAVORABLE side (`minSq > reqSq - EPS`)
+     * because the ramp's whole purpose is re-admitting knife-edge legal corridors — and the crash
+     * class stays closed either way: the near floor crashContactM + ramp.nearM > crashContactM with a
+     * strict margin (0.80 vs 0.65 at the eval constants), far beyond any 1e-5 float tolerance.
      */
-    fun pointClear(grid: GridView, n: Float, e: Float, d: Float, crashContactM: Float, nowMs: Long, cell: Float): Boolean {
+    fun pointClear(grid: GridView, n: Float, e: Float, d: Float, crashContactM: Float, nowMs: Long, cell: Float, ramp: SmearRamp? = null): Boolean {
         if (crashContactM <= 0f) return true
-        val r = requiredM(crashContactM)
-        // FIX 17 refactor: the window scan moved into minThinDistanceSqToThin; pointClear is now
-        // exactly `a thin blob reaches the point`, i.e. min squared point->cell-VOLUME distance
-        // within requiredM — identical window, thin classification, presence trigger, EPS and
-        // per-cycle memoization as before, so every frozen ThinBlobClearance/pilot result is
-        // bit-for-bit the same verdict.
-        return minThinDistanceSqToThin(grid, n, e, d, crashContactM, nowMs, cell) > r * r + EPS
+        if (ramp == null) {
+            // FIX 17 refactor: the window scan moved into minThinDistanceSqToThin; pointClear is now
+            // exactly `a thin blob reaches the point`, i.e. min squared point->cell-VOLUME distance
+            // within requiredM — identical window, thin classification, presence trigger, EPS and
+            // per-cycle memoization as before, so every frozen ThinBlobClearance/pilot result is
+            // bit-for-bit the same verdict.
+            return minThinDistanceSqToThin(grid, n, e, d, crashContactM, nowMs, cell) > requiredM(crashContactM).let { it * it } + EPS
+        }
+        val minSq = minThinDistanceSqToThin(grid, n, e, d, crashContactM, nowMs, cell, ramp)
+        if (minSq == Float.MAX_VALUE) return true
+        val req = requiredM(crashContactM, sqrt(minSq), ramp)
+        return minSq > req * req - EPS
     }
 
     /**
@@ -115,13 +149,24 @@ object ThinBlobClearance {
      * thin classification and per-cycle memoization as pointClear (which is now `result > r*r`).
      * Consumed by the PilotPlanner thinPoseEscape policy ONLY (the ThinBlobClearance semantics
      * themselves — one rule shared with RyanAstar — are unchanged).
+     *
+     * p3dc [ramp]: null keeps the flat window bound r = requiredM(crashContactM) EXACTLY as before.
+     * Non-null widens the scan WINDOW / presence trigger / FineFusion probe reach to
+     * rMax := crashContactM + ramp.fullM (>= the flat 1.10 upper bound whenever ramp.fullM >= 0.45;
+     * at the eval constants rMax == 0.65 + 0.45 == 1.10 EXACTLY, so even the scan window is
+     * unchanged at eval defaults). The returned VALUE semantics are unchanged either way: raw
+     * squared point->thin-cell-VOLUME distance (or Float.MAX_VALUE when nothing thin reaches the
+     * window) — the FIX 17 non-approach consumer compares raw squared distances and must never see a
+     * ramp-altered value, only a (possibly) wider scan bound.
      */
-    fun minThinDistanceSqToThin(grid: GridView, n: Float, e: Float, d: Float, crashContactM: Float, nowMs: Long, cell: Float): Float {
+    fun minThinDistanceSqToThin(grid: GridView, n: Float, e: Float, d: Float, crashContactM: Float, nowMs: Long, cell: Float, ramp: SmearRamp? = null): Float {
         if (crashContactM <= 0f) return Float.MAX_VALUE
         if (epoch != nowMs || epochGrid !== grid) {
             thinMemo.clear(); buckets.clear(); occMemo.clear(); epoch = nowMs; epochGrid = grid
         }
-        val r = requiredM(crashContactM)
+        // p3dc: ramp==null -> frozen flat r; ramp!=null -> window bound rMax = crashContactM +
+        // ramp.fullM (the max the ramp can ever require, so a violating blob is always inside the scan).
+        val r = if (ramp == null) requiredM(crashContactM) else crashContactM + ramp.fullM
         // PLAN-3Db step2c: the thin arm consumes the fine grid ONLY when cfg.fineInThinArm (DEFAULT
         // FALSE — the 32-seed eval proved fine-as-thin fusion clogs corridors: stuck 9 -> 20 with
         // >1 m true clearance). Disabled -> the probe is SKIPPED (zero cost, not even a sentinel

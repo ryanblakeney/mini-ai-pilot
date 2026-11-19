@@ -236,6 +236,12 @@ fun main(args: Array<String>) {
     // 0.95 hover-lock cannot recur. The FIX 3 gate logic itself is UNCHANGED — this is the margin
     // default only.
     val planContactM = SimpleArgs.float(parsed, "plan-contact-m", 0.65f)
+    // p3dc (t_c7b5891c): range-dependent thin-blob smear ramp knobs (PlanConfig.smearRamp, see the
+    // SMEAR_RAMP_* constants' rationale in Plan3dSanity.kt). Absent = the documented eval constants.
+    val smearNearD = SimpleArgs.float(parsed, "smear-near-d", SMEAR_RAMP_NEAR_D_M)
+    val smearFullD = SimpleArgs.float(parsed, "smear-full-d", SMEAR_RAMP_FULL_D_M)
+    val smearNearM = SimpleArgs.float(parsed, "smear-near-m", SMEAR_RAMP_NEAR_M)
+    val smearFullM = SimpleArgs.float(parsed, "smear-full-m", SMEAR_RAMP_FULL_M)
     // FIX I (t_bd5a3add): ground-plane down-coordinate (runner NED frame, down POSITIVE). The
     // scene convention (plan3d_scenes.json) is start alt = metres ABOVE the floor, so the floor
     // sits at down 0 by default; --ground-elevation-m overrides for pits/ roofs. OCCUPIED cells
@@ -324,7 +330,7 @@ fun main(args: Array<String>) {
     for (seed in seeds) {
         val scene = scenes[seed]
         if (scene == null) { println("[seed $seed] SKIP no scene in $scenesPath"); continue }
-        val r = runSeed(seed, scene, send, sink, latestDepth, latestPose, sReplies, readerLost, outDir, maxMs, dry, planContactM, groundElevDownM, gridCfg, leadS)
+        val r = runSeed(seed, scene, send, sink, latestDepth, latestPose, sReplies, readerLost, outDir, maxMs, dry, planContactM, groundElevDownM, gridCfg, leadS, smearNearD, smearFullD, smearNearM, smearFullM)
         results.add(r)
         val v = r.getString("verdict")
         counts[v] = (counts[v] ?: 0) + 1
@@ -370,6 +376,7 @@ private fun runSeed(
     sReplies: ConcurrentLinkedQueue<JSONObject>, readerLost: AtomicBoolean,
     outDir: File, maxMs: Long, dry: Boolean, planContactM: Float, groundElevDownM: Float,
     gridCfg: GridConfig, leadS: Float,
+    smearNearD: Float, smearFullD: Float, smearNearM: Float, smearFullM: Float,
 ): JSONObject {
     val row = JSONObject().put("seed", seed)
     fun done(verdict: String, reason: String, extra: JSONObject.() -> Unit = {}): JSONObject {
@@ -546,7 +553,7 @@ private fun runSeed(
     // ingest via clearGroundPlane (--ground-elevation-m), so own-column ground cells cannot
     // veto every move at worldPoints[0].
     require(planContactM > 0f) { "plan envelope disabled: crashContactM must be > 0 to keep the collision+backup gates ON (got $planContactM)" }
-    val planCfg = plan3dPlanConfig(planContactM)
+    val planCfg = plan3dPlanConfig(planContactM, smearNearD, smearFullD, smearNearM, smearFullM)
     val planner = plan3dPilotPlanner(grid, planCfg) { System.currentTimeMillis() }
     // ---- DIAG gatestamp (t_bd5a3add): pin whether the crash-contact gates are REALLY ON in the
     // live path. cfg_crashContactM is read back from planCfg — the ACTUAL PlanConfig instance

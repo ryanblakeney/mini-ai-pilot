@@ -41,6 +41,14 @@ class PilotPlanner(
 
     private val lib = PrimitiveLibrary.shared(cfg)
 
+    /**
+     * p3dc (cfg.smearRamp): the range-dependent thin-blob smear ramp derived from the injected
+     * PlanConfig (null = frozen flat rule, every call site below keeps byte-identical semantics).
+     * Threaded into EVERY ThinBlobClearance consumption in this class so the single rule moves
+     * together with RyanAstar's ring (FIX 7b one-rule, two-consumers pattern).
+     */
+    private val smearRamp: SmearRamp? = cfg.smearRamp
+
     // ---- inter-cycle state (driven ONLY by the injected clock) ----
     internal var route: List<RoutePoint> = emptyList()   // internal for FIX 8 guard tests (read-only elsewhere)
     private var routeMs: Long = Long.MIN_VALUE
@@ -209,9 +217,9 @@ class PilotPlanner(
         // nearest thin cell VOLUME (the non-approach floor). Outside escape mode the thin arm
         // below is EXACTLY the pre-existing per-sample pointClear (byte-identical).
         val thinEscMode = cfg.thinPoseEscape && cfg.thinBlobClearance && cfg.crashContactM > 0f &&
-            !ThinBlobClearance.pointClear(grid, state.north, state.east, state.down, cfg.crashContactM, nowMs, cfg.cell)
+            !ThinBlobClearance.pointClear(grid, state.north, state.east, state.down, cfg.crashContactM, nowMs, cfg.cell, smearRamp)
         val poseThinSq = if (thinEscMode)
-            ThinBlobClearance.minThinDistanceSqToThin(grid, state.north, state.east, state.down, cfg.crashContactM, nowMs, cfg.cell)
+            ThinBlobClearance.minThinDistanceSqToThin(grid, state.north, state.east, state.down, cfg.crashContactM, nowMs, cfg.cell, smearRamp)
         else Float.MAX_VALUE
         thinEscPasses = 0
         // A cell-list OCC hit within pathMargin of the START CELL CENTRE cannot veto motion:
@@ -406,11 +414,11 @@ class PilotPlanner(
                             continue
                         }
                     } else {
-                        if (!ThinBlobClearance.polylineClear(grid, c.worldPoints, cfg.crashContactM, nowMs, cfg.cell)) {
+                        if (!ThinBlobClearance.polylineClear(grid, c.worldPoints, cfg.crashContactM, nowMs, cfg.cell, smearRamp)) {
                             rejContact++
                             continue
                         }
-                        if (!ThinBlobClearance.polylineClear(grid, backupLine(pc, vn, ve), cfg.crashContactM, nowMs, cfg.cell)) {
+                        if (!ThinBlobClearance.polylineClear(grid, backupLine(pc, vn, ve), cfg.crashContactM, nowMs, cfg.cell, smearRamp)) {
                             rejContact++
                             continue
                         }
@@ -735,8 +743,11 @@ class PilotPlanner(
      */
     private fun thinPolylineNonApproach(pts: List<RoutePoint>, poseThinSq: Float, nowMs: Long): Boolean {
         for (p in pts) {
-            if (ThinBlobClearance.pointClear(grid, p.north, p.east, p.down, cfg.crashContactM, nowMs, cfg.cell)) continue
-            if (ThinBlobClearance.minThinDistanceSqToThin(grid, p.north, p.east, p.down, cfg.crashContactM, nowMs, cfg.cell)
+            // p3dc: the DIRTY/CLEAN threshold (pointClear) honors the ramp; the non-approach clause
+            // below compares RAW squared distances, whose value semantics the ramp does not change
+            // (only the scan window bound) — same yardstick as poseThinSq, computed with the ramp too.
+            if (ThinBlobClearance.pointClear(grid, p.north, p.east, p.down, cfg.crashContactM, nowMs, cfg.cell, smearRamp)) continue
+            if (ThinBlobClearance.minThinDistanceSqToThin(grid, p.north, p.east, p.down, cfg.crashContactM, nowMs, cfg.cell, smearRamp)
                     >= poseThinSq - THIN_ESC_NON_APPROACH_EPS_SQ) {
                 thinEscPasses++
                 continue

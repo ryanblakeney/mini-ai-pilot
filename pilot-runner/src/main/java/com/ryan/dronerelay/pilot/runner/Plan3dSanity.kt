@@ -5,6 +5,7 @@ import com.ryan.dronerelay.pilot.map.RollingGrid
 import com.ryan.dronerelay.pilot.map.VoxelKeys
 import com.ryan.dronerelay.pilot.plan.PilotPlanner
 import com.ryan.dronerelay.pilot.plan.PlanConfig
+import com.ryan.dronerelay.pilot.plan.SmearRamp
 import com.ryan.dronerelay.pilot.plan.RyanAstar
 import com.ryan.dronerelay.pilot.plan.RyanSafeCheck
 import kotlin.math.sqrt
@@ -101,6 +102,24 @@ fun simStall(nowMs: Long, lastPoseChangeMs: Long, stallMs: Long = 10_000L): Bool
 // ============================ FIX I (t_bd5a3add): gate wiring + ground plane ============================
 
 /**
+ * p3dc (PLAN-3Db finding 3 + FOL-1 attribution 2-3, t_c7b5891c): the EVAL's smear-ramp constants,
+ * documented choice (PlanConfig.smearRamp):
+ *  - at d <= 1.5 m the requirement drops 1.10 -> 0.65 + 0.15 = 0.80, so a midline point of a 1.6 m
+ *    corridor 0.8 m off each smeared thin blob becomes legal (required(0.8) = 0.80, the ramp's
+ *    EPS convention passes the fixed point — see ThinBlobClearance.pointClear);
+ *  - the FULL 1.10 m budget is restored from d = 5.0 m (the fine grid's near range ends at ~6 m, so
+ *    the entire far-field coarse smear class keeps the complete 0.45 budget byte-identically);
+ *  - slope = (0.45-0.15)/(5.0-1.5) = 0.086 << 1 keeps g(d) = d - smear(d) strictly increasing, so
+ *    the min-distance probe predicate stays EXACT (SmearRamp invariant).
+ * Overridable per-run via the --smear-near-d / --smear-full-d / --smear-near-m / --smear-full-m
+ * Plan3dEval flags (absent = these constants).
+ */
+const val SMEAR_RAMP_NEAR_D_M = 1.5f
+const val SMEAR_RAMP_FULL_D_M = 5.0f
+const val SMEAR_RAMP_NEAR_M = 0.15f
+const val SMEAR_RAMP_FULL_M = 0.45f
+
+/**
  * FIX I BUG 1: the SINGLE source of truth for the eval planner config. The gate semantics in
  * PilotPlanner (frozen, read-only) are exactly: `if (cfg.crashContactM > 0f)` (PilotPlanner.kt
  * line 184) enables BOTH the crash-contact envelope on the committed primitive polyline and the
@@ -112,7 +131,13 @@ fun simStall(nowMs: Long, lastPoseChangeMs: Long, stallMs: Long = 10_000L): Bool
  * site, unit-tested) is what makes a later silent override to 0f impossible: the runner asserts
  * at startup that the value it hands PilotPlanner is the value it asked for.
  */
-fun plan3dPlanConfig(planContactM: Float = 0.35f): PlanConfig = PlanConfig(
+fun plan3dPlanConfig(
+    planContactM: Float = 0.35f,
+    smearNearD: Float = SMEAR_RAMP_NEAR_D_M,
+    smearFullD: Float = SMEAR_RAMP_FULL_D_M,
+    smearNearM: Float = SMEAR_RAMP_NEAR_M,
+    smearFullM: Float = SMEAR_RAMP_FULL_M,
+): PlanConfig = PlanConfig(
     lookTimeoutS = 4.0f, stuckTimeoutS = 16.0f, lookYawRateDps = 25.0f,
     crashContactM = planContactM,
     // FIX 11b (t_bd5a3add smoke23 D1): twin-actuation floor — Blocks deadzones sub-0.35 m/s
@@ -124,6 +149,12 @@ fun plan3dPlanConfig(planContactM: Float = 0.35f): PlanConfig = PlanConfig(
     // wall pins the plain PlanConfig() semantics (see PlanConfig.backupPerSampleGrace), so the
     // arm is opted in HERE rather than by default.
     backupPerSampleGrace = true,
+    // p3dc (same opt-in pattern as backupPerSampleGrace above): range-dependent thin-blob smear
+    // ramp. The frozen wall pins the flat rule via default-null PlanConfig() everywhere; the
+    // PLAN-3Db 18-stuck livelock class (flat 1.10 m thin envelope vs mapped thin OCC at 1.13-3.66 m
+    // with true clearance >= 1.1 m) happens under THIS eval config, so the ramp is opted in HERE
+    // (see PlanConfig.smearRamp + SMEAR_RAMP_* constants above for the evidence + constants).
+    smearRamp = SmearRamp(nearD = smearNearD, fullD = smearFullD, nearM = smearNearM, fullM = smearFullM),
 )
 
 /**

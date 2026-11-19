@@ -12,6 +12,46 @@ import com.ryan.dronerelay.pilot.core.VelCmd
 /** One world point on a planned route (metres, NED). */
 data class RoutePoint(val north: Float, val east: Float, val down: Float)
 
+/**
+ * p3dc (PLAN-3Db finding 3 + FOL-1 attribution 2-3, t_c7b5891c): the RANGE-DEPENDENT thin-blob
+ * smear budget consumed by ThinBlobClearance.smearMarginM. PLACEMENT RATIONALE: this is a
+ * config-shape value — it parameterises [PlanConfig.smearRamp] exactly like the other margins
+ * here — and PlanTypes.kt is the PLAN-3Da shared-types file, so the ramp lives next to the
+ * config that carries it (ThinBlobClearance/RyanAstar merely consume it through PlanConfig).
+ *
+ * The flat SMEAR_MARGIN_M = 0.45 budget is a FAR-FIELD coarse-grid class: the measured 0.34-0.70 m
+ * smear of a 12 cm pole (smoke21) comes from the 0.25 m grid + block-median depth at range, while
+ * near-field displacement is dominated by the 0.10 m fine grid's own quantization. Applying 0.45
+ * per near/fine cell clogs corridors: PLAN-3Db step2b/2c stuck epidemics (fine-as-thin stuck 9->20)
+ * and the retained 2d base at 11/32 arrive / 18 stuck, where every stuck candidate died on the
+ * flat 1.10 m thin requirement against mapped thin OCC at 1.13-3.66 m with TRUE clearance >= 1.1 m
+ * — the space IS legally crossable (evidence/plan3db_20261118/PLAN3DB_FINAL.md finding 3,
+ * evidence/fol1_20261119/VERDICT.md attributions 2-3). The budget therefore ramps linearly with
+ * the probe-to-blob distance d: [nearM] for d <= nearD, [fullM] for d >= fullD.
+ *
+ * INVARIANTS (enforced — the exactness of the min-distance probe depends on them): the slope
+ * (fullM-nearM)/(fullD-nearD) is strictly < 1, so g(d) := d - smearMarginM(d) is STRICTLY
+ * INCREASING; the violation predicate V(d) := d <= crashContactM + smearMarginM(d) is therefore an
+ * initial interval of d and V(min_d) holds iff V(d') holds for any d' — scanning only the NEAREST
+ * thin cell volume stays EXACT (unit-proved in Plan3dSmearRampTest). The default OFF (null) keeps
+ * every frozen suite byte-identical; the eval opts in at plan3dPlanConfig (Plan3dSanity.kt).
+ */
+data class SmearRamp(val nearD: Float, val fullD: Float, val nearM: Float, val fullM: Float) {
+    /** (fullM - nearM) / (fullD - nearD) — provably < 1, the monotone-predicate condition. */
+    val slope: Float
+
+    init {
+        require(nearD >= 0f) { "nearD must be >= 0 (got $nearD)" }
+        require(fullD > nearD) { "fullD ($fullD) must be > nearD ($nearD) for a defined ramp slope" }
+        require(nearM >= 0f) { "nearM must be >= 0 (got $nearM)" }
+        require(fullM > nearM) { "fullM ($fullM) must be > nearM ($nearM) — the budget ramps UP with range" }
+        slope = (fullM - nearM) / (fullD - nearD)
+        require(slope < 1f) {
+            "ramp slope $slope >= 1 breaks the monotone min-distance predicate (g(d) = d - smear(d) must strictly increase)"
+        }
+    }
+}
+
 /** Top-level behaviour state machine of the pilot (see PLAN-3Da decisions). */
 enum class Behavior { CRUISE, LOOK, STUCK, ARRIVE }
 
@@ -77,6 +117,29 @@ data class PlanConfig(
      * when the envelope itself is live, so frozen envelope-off suites stay byte-identical.
      */
     val thinBlobClearance: Boolean = true,
+    /**
+     * p3dc (PLAN-3Db finding 3 + FOL-1 attribution 2-3, t_c7b5891c): RANGE-DEPENDENT thin-blob
+     * smear margin. When null (DEFAULT — every frozen suite byte-identical) the thin arm demands the
+     * flat ThinBlobClearance.requiredM(crashContactM) = crashContactM + 0.45 from every THIN blob.
+     * When a [SmearRamp] is supplied the required clearance becomes
+     * crashContactM + smearMarginM(d, ramp), d = the probe point's distance to the nearest THIN
+     * OCC cell VOLUME: nearM budget up to nearD, fullM budget from fullD, linear in between.
+     * EVIDENCE: the flat 1.10 m smear requirement applied per near/fine cell CLOGS corridors —
+     * step2b/2c stuck epidemics (fine-as-thin stuck 9->20, evidence/plan3db_20261118/
+     * PLAN3DB_FINAL.md) and the retained 2d base at 11/32 arrive / 18 stuck, every stuck candidate
+     * dying on the smear envelope against mapped thin OCC at 1.13-3.66 m whose TRUE clearance was
+     * >= 1.1 m (FOL-1 attribution 2-3, evidence/fol1_20261119/VERDICT.md). The near-field
+     * displacement is dominated by the 0.10 m fine grid's own quantization while the measured
+     * 0.34-0.70 m smear is a FAR-field coarse-grid class, so the smear budget must ramp with the
+     * probe-to-blob distance. The far end keeps the FULL 0.45 budget (far-field smeared blobs
+     * unchanged) and the near floor crashContactM + nearM stays >= crashContactM, so the crash
+     * class (commits ending 0.24-0.65 m of TRUE boxes) stays closed. Because the ramp slope is < 1
+     * (SmearRamp invariant), the min-distance scan stays EXACT; both consumers (this commit gate
+     * and RyanAstar's thin inflation ring) move to the ramp together (FIX 7b one-rule pattern).
+     * Live only when the envelope itself is live (crashContactM > 0), like thinBlobClearance; the
+     * eval opts in at plan3dPlanConfig (runner Plan3dSanity.kt), frozen suites keep null.
+     */
+    val smearRamp: SmearRamp? = null,
     /**
      * FIX 17 (t_bd5a3add, eval_full5 seeds 5020/5030 permanent thin-arm stall): pose-inside-thin-
      * envelope NON-APPROACH escape. Evidence (Plan3dStallSubArmProbeTest @ 276a708): at the 5020/
