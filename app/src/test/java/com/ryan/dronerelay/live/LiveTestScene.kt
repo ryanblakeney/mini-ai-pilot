@@ -17,7 +17,7 @@ object LiveTestScene {
 
     /** Model output (disparity-like) for the aircraft at height [alt] pitched [gimbal] deg looking along [yaw]; wall at [wallX] metres north of home (NaN = none). */
     fun disparity(northM: Float, alt: Float, yawDeg: Float, gimbalDeg: Float, wallX: Float = Float.NaN, a: Float = A, b: Float = B): FloatArray {
-        val fx = (W / 2.0 / Math.tan(Math.toRadians(73.7 / 2))).toFloat(); val cx = W / 2f; val cy = H / 2f
+        val fx = (W / 2.0 / Math.tan(Math.toRadians(LiveConfig().hFovDeg / 2))).toFloat(); val cx = W / 2f; val cy = H / 2f   // same camera as the mapper
         val psi = Math.toRadians(yawDeg.toDouble()); val bt = Math.toRadians(gimbalDeg.toDouble())
         val fxv = cos(psi) * cos(bt); val fyv = sin(psi) * cos(bt); val fzv = -sin(bt)
         val rx = -sin(psi); val ry = cos(psi); val rz = 0.0

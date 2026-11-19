@@ -24,7 +24,15 @@ class PoseHistory(private val capacity: Int = 400, val videoLagMs: Long = 200L) 
     private val buf = ArrayDeque<NavSample>()
     private var homeLat = Double.NaN; private var homeLon = Double.NaN
 
+    /** Every telemetry sample, WITH OR WITHOUT a GPS fix (north/east/down NaN without one): attitude + height + velocity for the
+     *  ground-pair scale fit, which needs no position (PIVOT audit 2026-11-19: the 11-18 tape walk had no fix for 160 s and every
+     *  frame in that time was unscaled because the whole pose was dropped). */
+    private val att = ArrayDeque<NavSample>()
+
     @Synchronized fun add(t: Telemetry): NavSample? {
+        val a = NavSample(t.tMs, Float.NaN, Float.NaN, Float.NaN, t.velN.toFloat(), t.velE.toFloat(), t.velD.toFloat(), t.yaw.toFloat(), t.pitch.toFloat(), t.roll.toFloat(),
+            t.gimbalPitch.toFloat(), t.altM.toFloat(), t.ultrasonicM.toFloat(), t.ultrasonicUsed, t.flying, t.sats)
+        if (a.yawDeg.isFinite() && a.gimbalPitchDeg.isFinite() && (att.isEmpty() || a.tMs > att.last().tMs)) { att.addLast(a); while (att.size > capacity) att.removeFirst() }
         if (!t.lat.isFinite() || !t.lon.isFinite() || (t.lat == 0.0 && t.lon == 0.0)) return null
         if (homeLat.isNaN()) { if (t.homeSet && t.homeLat != 0.0) { homeLat = t.homeLat; homeLon = t.homeLon } else { homeLat = t.lat; homeLon = t.lon } }
         val (n, e) = Geo.northEast(homeLat, homeLon, t.lat, t.lon)
@@ -40,7 +48,12 @@ class PoseHistory(private val capacity: Int = 400, val videoLagMs: Long = 200L) 
     @Synchronized fun samples(fromMs: Long, toMs: Long): List<NavSample> = buf.filter { it.tMs in fromMs..toMs }
 
     /** Linear interpolation at [tMs] (clamped to the ends; null when empty or the nearest sample is older than [maxGapMs]). */
-    @Synchronized fun at(tMs: Long, maxGapMs: Long = 1500L): NavSample? {
+    @Synchronized fun at(tMs: Long, maxGapMs: Long = 1500L): NavSample? = interp(buf, tMs, maxGapMs)
+
+    /** Attitude/height/velocity at [tMs] whether or not GPS has a fix (position fields NaN when it has none). */
+    @Synchronized fun attitudeAt(tMs: Long, maxGapMs: Long = 1500L): NavSample? = interp(att, tMs, maxGapMs)
+
+    private fun interp(buf: ArrayDeque<NavSample>, tMs: Long, maxGapMs: Long): NavSample? {
         if (buf.isEmpty()) return null
         val first = buf.first(); val last = buf.last()
         if (tMs <= first.tMs) return if (first.tMs - tMs <= maxGapMs) first else null

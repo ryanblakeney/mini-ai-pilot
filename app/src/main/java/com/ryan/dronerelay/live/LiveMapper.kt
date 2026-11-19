@@ -14,6 +14,8 @@ import com.ryan.dronerelay.pilot.map.GridPose
 import com.ryan.dronerelay.pilot.map.RollingGrid
 import com.ryan.dronerelay.pilot.map.VoxelKeys
 import com.ryan.dronerelay.pilot.ports.RobotState
+import com.ryan.dronerelay.pilot.core.VelCmd
+import com.ryan.dronerelay.pilot.plan.Behavior
 import kotlin.math.hypot
 
 /** Source of metric parallax points (PARALLAX-2 estimator on the phone, a fake in tests). */
@@ -22,7 +24,7 @@ fun interface ParallaxProvider { fun points(frames: List<GrayFrame>, poses: List
 data class LiveConfig(
     val depthW: Int = 448, val depthH: Int = 252,
     val grayW: Int = 320, val grayH: Int = 180,
-    val hFovDeg: Double = 73.7,                // M5_DESIGN s4 parity numbers (not calibrated on the real Mini)
+    val hFovDeg: Double = 67.1,                // MEASURED on the real Mini's live feed (CAMERA_PARITY.md s7, 11-18: f 724.4 px @960); 73.7 was an unmeasured spec reading
     val groundMinSinDip: Float = 0.15f,        // ~8.6 deg below the horizon (GroundPlaneScaler uses 0.25; the lower threshold buys pairs for a level gimbal)
     val groundMaxRangeM: Float = 30f,
     val groundPairsPerFrame: Int = 150,
@@ -42,11 +44,13 @@ data class LiveUpdate(
     val tMs: Long, val stage: StageMs, val fit: AffineFit?, val unscaled: Boolean, val groundPairs: Int, val parallaxPairs: Int,
     val occupied: Int, val groundFiltered: Int, val pending: Int, val groundDown: Float, val groundSource: String,
     val pose: NavSample?, val poseLagMs: Long,
+    val scaleState: ScaleState = ScaleState.FRESH,  // PIVOT fix 3: FRESH / HELD (distances biased closer) / STALE (not mapped, shadow decision = hover)
+    val positionOk: Boolean = true,                // PIVOT fix 2: false = no GPS position; scale still fitted from attitude + ultrasonic, nothing mapped
 ) {
     fun stageJson(): String = """{"k":"st","t":$tMs,"scale":${stage.scale},"grid":${stage.grid},"plan":${stage.plan},"total":${stage.total},"depth":${stage.depth},"parallax":${stage.parallax},""" +
         """"occ":$occupied,"gf":$groundFiltered,"pend":$pending,"gp":$groundPairs,"pp":$parallaxPairs,"unscaled":$unscaled,"gsrc":"$groundSource","gdown":${fmt(groundDown)},""" +
-        """"pitch":${fmt(pose?.pitchDeg ?: Float.NaN)},"roll":${fmt(pose?.rollDeg ?: Float.NaN)},"gimbal":${fmt(pose?.gimbalPitchDeg ?: Float.NaN)},"yaw":${fmt(pose?.yawDeg ?: Float.NaN)},"lag":$poseLagMs}"""
-    fun scaleJson(): String = """{"k":"ps","t":$tMs,"a":${fmt(fit?.a ?: Float.NaN)},"b":${fmt(fit?.b ?: Float.NaN)},"n":${fit?.n ?: 0},"resid":${fmt(fit?.relResid ?: Float.NaN)},"gp":$groundPairs,"pp":$parallaxPairs,"unscaled":$unscaled,"gsrc":"$groundSource"}"""
+        """"pitch":${fmt(pose?.pitchDeg ?: Float.NaN)},"roll":${fmt(pose?.rollDeg ?: Float.NaN)},"gimbal":${fmt(pose?.gimbalPitchDeg ?: Float.NaN)},"yaw":${fmt(pose?.yawDeg ?: Float.NaN)},"lag":$poseLagMs,"ss":"$scaleState","pos":$positionOk}"""
+    fun scaleJson(): String = """{"k":"ps","t":$tMs,"a":${fmt(fit?.a ?: Float.NaN)},"b":${fmt(fit?.b ?: Float.NaN)},"n":${fit?.n ?: 0},"resid":${fmt(fit?.relResid ?: Float.NaN)},"gp":$groundPairs,"pp":$parallaxPairs,"unscaled":$unscaled,"gsrc":"$groundSource","ss":"$scaleState"}"""
 }
 
 private fun fmt(x: Float) = if (x.isFinite()) String.format(java.util.Locale.US, "%.3f", x) else "null"
@@ -73,6 +77,9 @@ class LiveMapper(
 ) {
     val grid = RollingGrid(cfg.gridCfg)
     val tracker = ScaleTracker()
+    val usGate = UltrasonicGate()
+    @Volatile var lastMeasureMs: Long? = null; private set   // newest ground/parallax scale measurement (drives ScaleState)
+    var framesAttitudeOnly = 0; private set
     val shadow = ShadowPlanner(grid)
     private val lock = Any()
 
@@ -112,34 +119,50 @@ class LiveMapper(
         framesIn++
         val pose = history.gridPoseForFrame(tMs)
         val nav = history.at(tMs - history.videoLagMs)
-        if (pose == null || nav == null) { framesNoPose++; return null }
-        // ---- ground height: ultrasonic when it is in use, else (flagged) take-off level
-        val us = nav.ultrasonicM
+        // PIVOT fix 2: without a GPS position the attitude path still scales (ground pairs need only attitude + height); it maps nothing.
+        val navA = nav ?: history.attitudeAt(tMs - history.videoLagMs)
+        if (navA == null) { framesNoPose++; return null }
+        val positionOk = pose != null && nav != null
+        // ---- ground height: ultrasonic when in use AND plausible (fix 3b), else (flagged) take-off level
+        val us = navA.ultrasonicM
         pairBuf.removeAll { tMs - it.tMs > cfg.pairWindowMs }
         val pp = pairBuf.filter { !it.ground }.sumOf { it.pairs.size }
-        val usOk = nav.ultrasonicUsed && us.isFinite() && us in US_MIN..US_MAX
+        val usInRange = navA.ultrasonicUsed && us.isFinite() && us in US_MIN..US_MAX
+        val usOk = usInRange && usGate.accept(tMs - history.videoLagMs, us, navA.velD)
         // height above ground for the ground pairs + the ground filter: ultrasonic when in use; otherwise (flagged, only when parallax has
-        // not given scale pairs) the height above take-off, i.e. "the ground is flat at take-off level"
-        val takeoffOk = !usOk && cfg.takeoffGroundFallback && nav.altM in 1f..12f
-        val hag = if (usOk) us else if (takeoffOk && pp < 10) nav.altM else Float.NaN
+        // not given scale pairs) the height above take-off, i.e. "the ground is flat at take-off level". A REJECTED ultrasonic jump (bush,
+        // grass) is NOT a reason to assume take-off-level ground: that frame simply gives no ground pairs.
+        val takeoffOk = !usInRange && cfg.takeoffGroundFallback && navA.altM in 1f..12f
+        val hag = if (usOk) us else if (takeoffOk && pp < 10) navA.altM else Float.NaN
         val groundDown: Float; val gsrc: String
-        if (usOk) { groundDown = pose.down + us; gsrc = "ultrasonic" }
+        if (usOk) { groundDown = if (positionOk) pose!!.down + us else Float.NaN; gsrc = "ultrasonic" }
+        else if (usInRange) { groundDown = Float.NaN; gsrc = "us_rejected" }
         else if (takeoffOk) { groundDown = 0f; gsrc = "takeoff" }
         else { groundDown = Float.NaN; gsrc = "none" }
         // ---- scale
         val ts0 = nanos()
         var gp = 0
-        if (hag.isFinite()) { val g = groundPairs(pose, hag, disp); gp = g.size; if (g.isNotEmpty()) pairBuf += TimedPairs(tMs, g, true) }
-        val fit = tracker.update(AffineDepth.fit(pairBuf.flatMap { it.pairs }, tMs), tMs)
-        val scaleMs = (nanos() - ts0) / 1_000_000
-        if (snaps.isEmpty() || tMs - snaps.last().tMs >= 150) { snaps += Snap(tMs, disp); while (snaps.size > 12) snaps.removeAt(0) }
-        if (fit == null) {
-            framesUnscaled++
-            val u = LiveUpdate(tMs, StageMs(scaleMs, 0, 0, (nanos() - t0) / 1_000_000, lastDepthMs, lastParallax?.ms ?: 0), null, true, gp, pp, grid.occupiedCount(tMs), 0, 0, groundDown, gsrc, nav, history.videoLagMs)
-            lastUpdate = u; return u to listOf(u.stageJson(), u.scaleJson())
+        if (hag.isFinite()) {
+            val gpose = pose ?: GridPose(tMs, 0f, 0f, 0f, navA.yawDeg, navA.gimbalPitchDeg)   // ground-pair rays depend on attitude only
+            val g = groundPairs(gpose, hag, disp); gp = g.size
+            if (g.isNotEmpty()) { pairBuf += TimedPairs(tMs, g, true); lastMeasureMs = tMs }
         }
+        val fit = tracker.update(AffineDepth.fit(pairBuf.flatMap { it.pairs }, tMs), tMs)
+        val state = ScaleState.of(fit != null, lastMeasureMs, tMs)
+        val scaleMs = (nanos() - ts0) / 1_000_000
+        if (positionOk && (snaps.isEmpty() || tMs - snaps.last().tMs >= 150)) { snaps += Snap(tMs, disp); while (snaps.size > 12) snaps.removeAt(0) }
+        if (fit == null || state == ScaleState.STALE || !positionOk) {
+            if (fit == null || state == ScaleState.STALE) framesUnscaled++
+            if (!positionOk) framesAttitudeOnly++
+            val lines = ArrayList<String>(3)
+            if (state == ScaleState.STALE && navA.flying) { val d = hoverDecision(tMs, navA); lastDecision = d; lines += d.toJson() }
+            val u = LiveUpdate(tMs, StageMs(scaleMs, 0, 0, (nanos() - t0) / 1_000_000, lastDepthMs, lastParallax?.ms ?: 0), fit, fit == null || state == ScaleState.STALE, gp, pp,
+                grid.occupiedCount(tMs), 0, 0, groundDown, gsrc, nav ?: navA, history.videoLagMs, state, positionOk)
+            lastUpdate = u; lines += u.stageJson(); lines += u.scaleJson(); return u to lines
+        }
+        pose!!; nav!!
         // ---- metric depth at ray resolution -> grid
-        val frame = metricRayFrame(tMs, disp, fit)
+        val frame = metricRayFrame(tMs, disp, fit, if (state == ScaleState.HELD) ScaleState.HELD_BIAS else 1f)
         val tg0 = nanos()
         grid.setGroundDown(groundDown)
         grid.update(pose, frame)
@@ -156,7 +179,7 @@ class LiveMapper(
             planMs = (nanos() - tp0) / 1_000_000
             if (d != null) { lastDecision = d; lines += d.toJson() }
         }
-        val u = LiveUpdate(tMs, StageMs(scaleMs, gridMs, planMs, (nanos() - t0) / 1_000_000, lastDepthMs, lastParallax?.ms ?: 0), fit, false, gp, pp, grid.occupiedCount(tMs), grid.lastGroundFiltered, grid.lastPending, groundDown, gsrc, nav, history.videoLagMs)
+        val u = LiveUpdate(tMs, StageMs(scaleMs, gridMs, planMs, (nanos() - t0) / 1_000_000, lastDepthMs, lastParallax?.ms ?: 0), fit, false, gp, pp, grid.occupiedCount(tMs), grid.lastGroundFiltered, grid.lastPending, groundDown, gsrc, nav, history.videoLagMs, state, true)
         lastUpdate = u
         lines += u.stageJson(); lines += u.scaleJson()
         if (tMs - lastSnapMs >= cfg.snapEveryMs) { lastSnapMs = tMs; lines += gridSnapshotJson(tMs, nav) }
@@ -164,14 +187,14 @@ class LiveMapper(
     }
 
     /** Sampled planar depth -> slant range at ray resolution; the grid wants range along the ray (MAP1_REAL_20261117). */
-    internal fun metricRayFrame(tMs: Long, disp: FloatArray, fit: AffineFit): DepthFrame {
+    internal fun metricRayFrame(tMs: Long, disp: FloatArray, fit: AffineFit, bias: Float = 1f): DepthFrame {
         val m = FloatArray(rx * ry)
         for (ri in 0 until ry) {
             val row = CameraRays.pixelOf(ri, ry, cfg.depthH); val v = (row + 0.5f - cy) / fy
             for (ci in 0 until rx) {
                 val col = CameraRays.pixelOf(ci, rx, cfg.depthW); val u = (col + 0.5f - cx) / fx
                 val z = fit.zOf(disp[row * cfg.depthW + col])
-                m[ri * rx + ci] = if (z.isFinite()) z * AffineDepth.slantFactor(u, v) else Float.POSITIVE_INFINITY
+                m[ri * rx + ci] = if (z.isFinite()) z * bias * AffineDepth.slantFactor(u, v) else Float.POSITIVE_INFINITY
             }
         }
         return DepthFrame(tMs, rx, ry, rayFrameGeom.fx, rayFrameGeom.fy, rayFrameGeom.cx, rayFrameGeom.cy, m)
@@ -244,8 +267,14 @@ class LiveMapper(
         }
         val ms = (nanos() - t0) / 1_000_000
         val run = ParallaxRun(nowMs, pts.size, pairs.size, ms)
-        synchronized(lock) { if (pairs.isNotEmpty()) pairBuf += TimedPairs(snap.tMs, pairs, false); lastParallax = run }
+        synchronized(lock) { if (pairs.isNotEmpty()) { pairBuf += TimedPairs(snap.tMs, pairs, false); lastMeasureMs = maxOf(lastMeasureMs ?: Long.MIN_VALUE, snap.tMs) }; lastParallax = run }
         return run
+    }
+
+    /** PIVOT fix 3: what the planner WOULD do with a stale scale: hold position (shadow mode, nothing is sent). */
+    private fun hoverDecision(tMs: Long, nav: NavSample): ShadowDecision {
+        val v = nav.groundSpeed; val stop = ShadowPlanner.stopDistance(v)
+        return ShadowDecision(tMs, Behavior.STUCK, VelCmd.ZERO, null, null, false, Float.POSITIVE_INFINITY, v, stop, v > 0.3f, "scale STALE: hover")
     }
 
     private fun medianNeighbourhood(d: FloatArray, row: Int, col: Int): Float {
