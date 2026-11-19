@@ -69,7 +69,8 @@ import kotlin.system.exitProcess
  *
  * Usage: PlanFollowEval [--seeds 5000] [--sim-host h[:p]] [--follow-scenes fol1_scenes.json]
  *                       [--out-dir plan_follow_eval] [--max-s 180] [--rays 448] [--standoff 5]
- *                       [--w-vis 0.8] [--lead 0.3] [--target-lead 1.0] [--walk-speed 1.0] [--dry]
+ *                       [--w-vis 0.8] [--lead 0.3] [--target-lead 1.0] [--walk-speed 1.0]
+ *                       [--speed-floor 0.4] [--dry]
  * Exit 0 even on seed failures (it is an eval); non-zero only for connect/infra failures.
  */
 
@@ -78,6 +79,12 @@ private const val F_CRASH_MARGIN_M = 0.65f   // twin DRONE_CONTACT_M contact sph
 private const val F_CRUISE_ALT_M = 4.7f      // locked cruise altitude AGL
 private const val F_SEND_INTERVAL_MS = 95L   // >= 10 Hz V cadence
 private const val PERSON_CENTER_ALT_M = 0.875f
+// FOL-1 FIX 2 (smoke seed5000: alt sank to 3.3 m because the default -0.25 climb sits under the
+// twin's sub-0.35 m/s dead zone and never actuates — FIX-11b lesson). The FOLLOW runner arms a
+// stronger climb and engages BEFORE the sink reaches 4.0 m; band release stays 4.55 (parameter
+// defaults keep the frozen Plan3dAltFloorTest semantics untouched).
+private const val F_FOLLOW_FLOOR_CLIMB_DOWN = -0.45f
+private const val F_FOLLOW_FLOOR_ENGAGE_AGL_M = 4.25f
 
 /** One follow scene: the person's walk polyline in ground (n,e) metres + person dimensions. */
 data class FollowSceneDef(
@@ -255,6 +262,11 @@ fun main(args: Array<String>) {
     val wVis = SimpleArgs.float(parsed, "w-vis", 0.8f)
     val targetLeadS = SimpleArgs.float(parsed, "target-lead", 1.0f)
     val walkSpeed = SimpleArgs.float(parsed, "walk-speed", 1.0f)
+    // FOL-1 FIX 3 (smoke seed5000: committed slices were 0.33-0.56 m/s vs a 1.0 m/s walker —
+    // the twin actuates 0.4-commands at ~0.33, FIX-11b). commitSpeedFloorMps raised in FOLLOW
+    // mode, and speedCap follows the floor (max(1.5, floor+0.3)) so a high floor is never
+    // rejected by the speed-rule cap. Pure config — no unit test; logged once per seed.
+    val speedFloor = SimpleArgs.float(parsed, "speed-floor", 0.4f)
     val dry = parsed["dry"] == "true"
     val seeds = try {
         if (parsed.containsKey("seeds")) parseSeedSpec(parsed["seeds"]!!) else null
@@ -341,7 +353,8 @@ fun main(args: Array<String>) {
         val scene = scenes[seed]
         if (scene == null) { println("[seed $seed] SKIP no follow scene in $scenesPath"); continue }
         val r = runFollowSeed(seed, scene, send, sink, latestDepth, latestPose, sReplies, gFrames, readerLost,
-            outDir, maxMs, planContactM, groundElevDownM, gridCfg, leadS, standoffM, wVis, targetLeadS, walkSpeed)
+            outDir, maxMs, planContactM, groundElevDownM, gridCfg, leadS, standoffM, wVis, targetLeadS, walkSpeed,
+            speedFloor)
         results.add(r)
         val v = r.getString("verdict")
         counts[v] = (counts[v] ?: 0) + 1
@@ -377,6 +390,7 @@ private fun runFollowSeed(
     outDir: File, maxMs: Long, planContactM: Float, groundElevDownM: Float,
     gridCfg: com.ryan.dronerelay.pilot.map.GridConfig, leadS: Float,
     standoffM: Float, wVis: Float, targetLeadS: Float, walkSpeed: Float,
+    speedFloor: Float,
 ): JSONObject {
     val row = JSONObject().put("seed", seed)
     fun done(verdict: String, reason: String, extra: JSONObject.() -> Unit = {}): JSONObject {
@@ -524,7 +538,10 @@ private fun runFollowSeed(
         wVisibility = wVis,
         camPitchDeg = camPitchDeg,
         followStandoffM = standoffBand(standoffM),
+        commitSpeedFloorMps = speedFloor,
+        speedCap = max(1.5f, speedFloor + 0.3f),
     )
+    println("[seed $seed] follow cfg commitSpeedFloor=" + speedFloor + " m/s speedCap=" + planCfg.speedCap + " m/s")
     val planner = plan3dPilotPlanner(grid, planCfg) { System.currentTimeMillis() }
     val safety = SafetyLayer(SafetyConfig())
     val endN = scene.path.last()[0].toFloat(); val endE = scene.path.last()[1].toFloat()
@@ -639,7 +656,8 @@ private fun runFollowSeed(
                 }
                 val res = safety.filter(outp.cmd, SafetyInput(now, now, p.tMs, p.alt, p.north, p.east, p.yawDeg, 100, null, true))
                 if (res.action != SafetyAction.NONE) println("[seed $seed] safety ${res.action}: ${res.reasons}")
-                val floored = applyAltFloor(res.cmd, p.alt, altFloorActive)
+                val floored = applyAltFloor(res.cmd, p.alt, altFloorActive,
+                    climbDown = F_FOLLOW_FLOOR_CLIMB_DOWN, engageAglM = F_FOLLOW_FLOOR_ENGAGE_AGL_M)
                 altFloorActive = floored.second
                 val ceiled = applyAltCeiling(floored.first, p.alt, altCeilActive)
                 altCeilActive = ceiled.second

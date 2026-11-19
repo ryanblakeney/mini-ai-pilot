@@ -134,19 +134,28 @@ private const val ALT_FLOOR_CLIMB_DOWN = -0.25f   // gentle climb (VelCmd.down: 
 
 /**
  * FIX 9: one step of the runner altitude floor. Returns the (possibly rewritten) command and the
- * new active flag. Engaged when measured AGL drops below ALT_FLOOR_AGL_M; while engaged any
- * descending or level down-command becomes a gentle climb (planner climbs stronger than -0.25 are
- * kept); released once the pose is back inside [ALT_FLOOR_BAND_LO_M, ALT_FLOOR_BAND_HI_M].
+ * new active flag. Engaged when measured AGL drops below [engageAglM]; while engaged any
+ * descending or level down-command becomes a climb of at least [climbDown] (planner climbs
+ * stronger than [climbDown] are kept); released once the pose is back inside
+ * [ALT_FLOOR_BAND_LO_M, ALT_FLOOR_BAND_HI_M].
+ * FOL-1 tuning: climbDown/engageAglM are parameters so the FOLLOW runner can arm a stronger,
+ * earlier floor (the twin's sub-0.35 m/s dead zone swallows the default -0.25 climb — FIX-11b
+ * lesson) WITHOUT touching the frozen Plan3dEval behaviour: the DEFAULTS are exactly the
+ * original constants, so the frozen Plan3dAltFloorTest stays byte-green.
  * Pure function — pinned by Plan3dAltFloorTest.
  */
-internal fun applyAltFloor(cmd: VelCmd, altAgl: Float, floorActive: Boolean): Pair<VelCmd, Boolean> {
+internal fun applyAltFloor(
+    cmd: VelCmd, altAgl: Float, floorActive: Boolean,
+    climbDown: Float = ALT_FLOOR_CLIMB_DOWN,
+    engageAglM: Float = ALT_FLOOR_AGL_M,
+): Pair<VelCmd, Boolean> {
     var active = floorActive
-    if (!active && altAgl < ALT_FLOOR_AGL_M) active = true
+    if (!active && altAgl < engageAglM) active = true
     // release at the band's LOWER edge: an overshoot above 4.85 must never keep forcing a climb
     if (active && altAgl >= ALT_FLOOR_BAND_LO_M) active = false
     if (!active) return cmd to false
     // clamp ALL descent to a gentle climb; preserve a stronger planner climb if one exists
-    val down = if (cmd.down > ALT_FLOOR_CLIMB_DOWN) ALT_FLOOR_CLIMB_DOWN else cmd.down
+    val down = if (cmd.down > climbDown) climbDown else cmd.down
     return VelCmd(cmd.fwd, cmd.right, down, cmd.yawRate) to true
 }
 
