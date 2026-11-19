@@ -81,7 +81,7 @@ object ThinBlobClearance {
      * the next cycle (same guard rationale as CrashEnvelope.invalidateMemo). NOTE: this also
      * hardens the pre-existing thinMemo/bucket epoch guard against that hazard.
      */
-    fun invalidateMemo() { thinMemo.clear(); buckets.clear(); occMemo.clear(); epoch = Long.MIN_VALUE; epochGrid = null }
+    fun invalidateMemo() { thinMemo.clear(); buckets.clear(); occMemo.clear(); epoch = Long.MIN_VALUE; epochGrid = null; FineFusion.invalidate() }
 
     /** True when NO point of [pts] violates the thin-blob clearance. */
     fun polylineClear(grid: GridView, pts: List<RoutePoint>, crashContactM: Float, nowMs: Long, cell: Float): Boolean {
@@ -122,15 +122,21 @@ object ThinBlobClearance {
             thinMemo.clear(); buckets.clear(); occMemo.clear(); epoch = nowMs; epochGrid = grid
         }
         val r = requiredM(crashContactM)
+        // PLAN-3Db step2b: FUSED fine occupancy — every OCCUPIED fine cell counts as a THIN
+        // obstacle at its own 0.10 m volume (a fine-scale structure is exactly the thin class this
+        // rule guards). O(1) sentinel Float.MAX_VALUE when multi-res is disabled -> byte-identical
+        // frozen verdict. Same r yardstick as the coarse scan below, so pointClear gets
+        // "min(coarse thin distance, fine distance) > requiredM".
+        val fineSq = FineFusion.minDistSq(grid, n, e, d, r, nowMs)
         // Presence trigger: a thin blob cell whose VOLUME reaches the point has its CENTRE within
         // r + cell of it per axis; sweep 1 m buckets over that bounding box (cheap, cached).
         val trig = r + cell
         val kLo = floor((d - r) / cell).toInt(); val kHi = floor((d + r) / cell).toInt()
-        if (!rawNear(grid, n, e, d, kLo, kHi, trig, nowMs, cell)) return Float.MAX_VALUE
+        if (!rawNear(grid, n, e, d, kLo, kHi, trig, nowMs, cell) && fineSq == Float.MAX_VALUE) return Float.MAX_VALUE
         val r2 = r * r + EPS
         val i0 = floor(n / cell).toInt(); val j0 = floor(e / cell).toInt()
         val rad = (r / cell).toInt() + 1
-        var minSq = Float.MAX_VALUE
+        var minSq = fineSq
         for (k in kLo..kHi) {
             val gd = max(max(k * cell - d, d - (k + 1) * cell), 0f)
             val gd2 = gd * gd

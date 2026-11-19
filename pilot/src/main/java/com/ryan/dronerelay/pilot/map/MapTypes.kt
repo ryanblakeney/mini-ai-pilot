@@ -67,7 +67,17 @@ data class GridConfig(
     val minRayM: Float = 0.4f,                 // near-plane junk: trust nothing below this
     val minConf: Float = 0.3f,                 // conf gate: a pixel below this inserts nothing at all
     val raysX: Int = 64,
-    val raysY: Int = 36
+    val raysY: Int = 36,
+    // PLAN-3Db step2b (t_2875e54f): MULTI-RES NEAR-FIELD MAP. A fine RollingGrid at multiResCellM
+    // metres rides inside every RollingGrid and is fed the same occupancy/free evidence, but only
+    // within multiResNearM of the CURRENT pose (rolling retention drops fine cells beyond
+    // multiResNearM + 1.5 m). The fine cells are fused into the thin-blob clearance / crash-contact
+    // safety checks as obstacles of their OWN cell volume (a 5-12 cm pole no longer hides inside a
+    // smeared 0.25 m cell the path can thread); the A* lattice stays coarse-only for speed.
+    // multiResNearM <= 0 OR multiResCellM <= 0 disables the fine grid entirely and behavior is
+    // byte-identical to the pre-step2b base.
+    val multiResNearM: Double = 6.0,
+    val multiResCellM: Double = 0.10
 )
 
 /**

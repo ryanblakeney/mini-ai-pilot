@@ -948,9 +948,22 @@ private fun writeOccDump(outDir: File, seed: Int, grid: RollingGrid, nowMs: Long
         if (abs(c[0]) > 60f || abs(c[1]) > 60f) continue
         cells.put(JSONArray().put(round3(c[0].toDouble())).put(round3(c[1].toDouble())).put(round3(c[2].toDouble())).put(1))
     }
-    JSONObject().put("seed", seed).put("cell", grid.cfg.cell.toDouble())
+    val dump = JSONObject().put("seed", seed).put("cell", grid.cfg.cell.toDouble())
         .put("t_end", nowMs).put("cells", cells)
-        .let { File(outDir, "seed$seed.occ.json").writeText(it.toString(1) + "\n") }
+    // PLAN-3Db step2b: the fine near-field grid rides along — SAME per-cell [n,e,d,1] format under
+    // the new "cells_fine" key with its own "fine_cell" size (0.10 when enabled). The legacy
+    // "cells"/"cell" keys are untouched, so every existing eval script parses the dump unchanged;
+    // when multi-res is disabled the new keys are simply absent.
+    grid.fine?.let { f ->
+        val fineCells = JSONArray()
+        for ((key, _) in f.occupancySnapshot(nowMs)) {
+            val c = VoxelKeys.centerOf(f.cfg, key)
+            if (abs(c[0]) > 60f || abs(c[1]) > 60f) continue
+            fineCells.put(JSONArray().put(round3(c[0].toDouble())).put(round3(c[1].toDouble())).put(round3(c[2].toDouble())).put(1))
+        }
+        dump.put("fine_cell", f.cfg.cell.toDouble()).put("cells_fine", fineCells)
+    }
+    dump.let { File(outDir, "seed$seed.occ.json").writeText(it.toString(1) + "\n") }
 }
 
 private fun fmtM(x: Double): String = if (x.isFinite()) "%.3f".format(x) else "inf"

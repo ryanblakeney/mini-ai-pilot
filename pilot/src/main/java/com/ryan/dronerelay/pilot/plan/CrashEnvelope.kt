@@ -73,7 +73,7 @@ object CrashEnvelope {
      * caller that MUTATES the grid without advancing the injected clock (Plan3dGateGroundTest's
      * clearGroundPlane idiom) can never be served stale state by the epoch guard alone.
      */
-    fun invalidateMemo() { stateMemo.clear(); memoEpoch = Long.MIN_VALUE; memoGrid = null }
+    fun invalidateMemo() { stateMemo.clear(); memoEpoch = Long.MIN_VALUE; memoGrid = null; FineFusion.invalidate() }
 
     /** True when NO point of [pts] has OCC space within [radius] metres. */
     fun polylineClear(grid: GridView, pts: List<RoutePoint>, radius: Float, nowMs: Long, cell: Float): Boolean {
@@ -84,6 +84,10 @@ object CrashEnvelope {
     /** True when the point keeps [radius] metres from every OCCUPIED cell VOLUME (exact test). */
     fun pointClear(grid: GridView, n: Float, e: Float, d: Float, radius: Float, nowMs: Long, cell: Float): Boolean {
         if (radius <= 0f) return true
+        // PLAN-3Db step2b: FUSED occupancy — OCCUPIED fine cells (the near-field 0.10 m grid,
+        // RollingGrid.fine) count as obstacles of their OWN cell volume at this same margin.
+        // Multi-res disabled => FineFusion is an O(1) no-op and the verdict is the frozen base.
+        if (FineFusion.blocked(grid, n, e, d, radius, nowMs)) return false
         val r2 = radius * radius + 1e-5f                     // inclusive, matching the step-(d) eps convention
         val qn = n / cell; val qe = e / cell; val qd = d / cell
         val in0 = floor(qn).toInt(); val ie0 = floor(qe).toInt(); val id0 = floor(qd).toInt()
