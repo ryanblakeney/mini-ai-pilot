@@ -205,7 +205,21 @@ data class PlanConfig(
     val wVisibility: Float = 0.0f,
     // --- logging / limits ---
     val maxCandidates: Int = 8,                  // fpvlog 'c' list cap
-    val maxPathPoints: Int = 32                  // fpvlog polyline cap
+    val maxPathPoints: Int = 32,                 // fpvlog polyline cap
+    // --- WEAVE-2R IG term (DESIGN D-1, t_17c7e9ca; APPENDED at the end so every existing
+    //     positional construction stays byte-identical; ALL DEFAULTS OFF) ---
+    /**
+     * WEAVE-2R D-1: weight of the weaveInformation() lateral-parallax information-gain term
+     * (Scoring.kt). DEFAULT 0f = term OFF: PilotPlanner does not even evaluate the function,
+     * so every frozen byte-identical suite is untouched. Soft additive term ONLY — never a veto.
+     */
+    val wWeaveIg: Float = 0f,
+    /** WEAVE-2R D-1: half-angle (deg) around the primitive heading considered "the view ahead"
+     *  (~2x the camera half-FOV 45; cells outside the cone contribute no IG). */
+    val igSeenBandDeg: Float = 70f,
+    /** WEAVE-2R D-1: a baseline >= this fraction of the LOS distance triangulates well
+     *  (RESEARCH_VETTING s3): gain = min(1, perp / (igBaselineFrac * dist)). */
+    val igBaselineFrac: Float = 0.10f
 )
 
 /** One planning cycle result (PlanOutput maps onto the frozen fpvlog `paths` record). */
@@ -216,4 +230,7 @@ data class PlanOutput(
     val backup: List<RoutePoint>?,           // backup stop path or null
     val candidates: List<List<RoutePoint>>,  // up to 8 top candidates for logging
     val tag: String?,
+    /** WEAVE-2R D-1 (additive, default null): the committed primitive's spec, null when
+     *  nothing committed. The eval runner reads spec.right for the weave-active metric. */
+    val chosenSpec: PrimitiveSpec? = null,
 )

@@ -116,6 +116,12 @@ class PilotPlanner(
     /** FIX 14: survivors rejected by the blind-band veto (UNKNOWN beyond ±0.75 m of the pose altitude) on the last cycle. */
     var rejBand = 0
     /**
+     * WEAVE-2R D-1 DIAG (eval instrumentation only, semantics untouched): the weaveInformation()
+     * value of the candidate COMMITTED on the last cycle (0f when the term is off or nothing
+     * committed). The runner counts ig>0 ticks from this.
+     */
+    var lastCommittedIg = 0f
+    /**
      * FIX 17 (cfg.thinPoseEscape): thin-arm samples that PASSED only via the pose-inside-thin-
      * envelope non-approach escape on the last cycle (0 outside escape mode). Reported as the
      * additive ` thin_esc=#` diag suffix on the planner tag; the existing rej= decode is unchanged.
@@ -186,7 +192,7 @@ class PilotPlanner(
 
         // (d) HARD rules + (e) score survivors.
         val startCentre = cellCentre(state.north, state.east, state.down)
-        rejCollide = 0; rejFree = 0
+        rejCollide = 0; rejFree = 0; lastCommittedIg = 0f
         // FIX 11a: hoisted grace constants (per-cycle, not per-candidate).
         val graceOn = cfg.firstSlicePoseGrace
         val graceSq = FIRST_SLICE_POSE_GRACE * FIRST_SLICE_POSE_GRACE
@@ -278,12 +284,16 @@ class PilotPlanner(
                 freeOk = false; break
             }
             if (!freeOk) { rejFree++; continue }
+            val igTerm = if (cfg.wWeaveIg != 0f)
+                weaveInformation(c.spec, c.worldPoints, grid, current, state.yawDeg, nowMs, cfg)
+            else 0f
             val s = cfg.wProgress * progress(c.worldPoints, current, carrot) +
                 cfg.wClearance * clearance(grid, c.worldPoints, state.yawDeg, nowMs) +
                 cfg.wLookWhereYouFly * lookWhereYouFly(c.spec, grid, current, state.yawDeg, nowMs) +
                 cfg.wSmoothness * smoothness(c.spec, lastSpec, cfg) +
                 cfg.wInformation * information(grid, current, state.yawDeg, RoutePoint(goalN, goalE, goalD), nowMs) +
-                cfg.wVisibility * visibility(grid, current, state.yawDeg, RoutePoint(goalN, goalE, goalD), nowMs)
+                cfg.wVisibility * visibility(grid, current, state.yawDeg, RoutePoint(goalN, goalE, goalD), nowMs) +
+                cfg.wWeaveIg * igTerm
             scored.add(c to s)
         }
 
@@ -549,12 +559,18 @@ class PilotPlanner(
                       else VelCmd(bf, br, bd, c.spec.yawRate)
             lastSpec = c.spec
             // committed candidates always exceed stallEps (filtered above): real motion.
+            // WEAVE-2R D-1 diag: the committed candidate's IG (0f whenever the term is OFF —
+            // re-evaluating the PURE function here is exactly what its score used).
+            lastCommittedIg = if (cfg.wWeaveIg != 0f)
+                weaveInformation(c.spec, c.worldPoints, grid, current, state.yawDeg, nowMs, cfg)
+            else 0f
             return PlanOutput(
                 cmd = cmd,
                 behavior = behavior,
                 chosen = cap(c.worldPoints),
                 backup = backupLine(pc, vn, ve),
                 candidates = loggedCandidates,
+                chosenSpec = c.spec,
                 tag = "cruise: primitive#" + c.index +
                     " v=" + "%.2f".format(hypot(vn.toDouble(), ve.toDouble())) + " m/s" +
                     (if (progressed) "" else " (no-progress: stall clock aging)") +
