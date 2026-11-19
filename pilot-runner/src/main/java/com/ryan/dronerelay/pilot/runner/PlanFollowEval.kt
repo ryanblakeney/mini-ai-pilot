@@ -622,12 +622,19 @@ private fun runFollowSeed(
                 planTicks++
                 if (planTicks % 10 == 1) {
                     val spd = hypot(hypot(p.velN.toDouble(), p.velE.toDouble()), p.velD.toDouble())
-                    println("[seed $seed] diag t=%.1f dist=%.2f inview=%d pose=(%.1f,%.1f,%.1f) tgt=(%.1f,%.1f,%.1f) " +
-                        "carrot=(%.1f,%.1f) speed=%.2f b=%s rej=%d/%d/%d/%d/%d/%d done=%d".format(
-                        (now - flightStart) / 1000.0, lastDist, (if (lastInView) 1 else 0),
-                        p.north, p.east, p.alt, g.n, g.e, g.alt, carrot.north, carrot.east, spd, outp.behavior,
-                        planner.rejCollide, planner.rejFree, planner.rejBackup, planner.rejSpeed,
-                        planner.rejContact, planner.rejFog, (if (g.done) 1 else 0)))
+                    // single-arg format calls (FOL-1 smoke class: one giant 20-arg format threw
+                    // IllegalFormatConversionException at runtime; per-value formatting is robust)
+                    val iv = if (lastInView) "1" else "0"
+                    val doneS = if (g.done) "1" else "0"
+                    println("[seed $seed] diag t=" + "%.1f".format((now - flightStart) / 1000.0) +
+                        " dist=" + "%.2f".format(lastDist) + " inview=" + iv +
+                        " pose=(" + "%.1f".format(p.north) + "," + "%.1f".format(p.east) + "," + "%.1f".format(p.alt) + ")" +
+                        " tgt=(" + "%.1f".format(g.n) + "," + "%.1f".format(g.e) + "," + "%.1f".format(g.alt) + ")" +
+                        " carrot=(" + "%.1f".format(carrot.north) + "," + "%.1f".format(carrot.east) + ")" +
+                        " speed=" + "%.2f".format(spd) + " b=" + outp.behavior +
+                        " rej=" + planner.rejCollide + "/" + planner.rejFree + "/" + planner.rejBackup +
+                        "/" + planner.rejSpeed + "/" + planner.rejContact + "/" + planner.rejFog +
+                        " done=" + doneS)
                     System.out.flush()
                 }
                 val res = safety.filter(outp.cmd, SafetyInput(now, now, p.tMs, p.alt, p.north, p.east, p.yawDeg, 100, null, true))
