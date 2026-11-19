@@ -26,7 +26,7 @@ import kotlin.math.min
  * update. The coarse store's own state is byte-identical to the pre-step2b base either way —
  * the fine cells only enter the planner through the fused clearance checks (plan/FineFusion).
  */
-class RollingGrid(override val cfg: GridConfig = GridConfig()) : MemoryGrid {
+class RollingGrid(override val cfg: GridConfig = GridConfig(), private val fineStore: Boolean = false) : MemoryGrid {
     private var cap = 1 shl 15
     private var keys = LongArray(cap) { EMPTY }
     private var lo = FloatArray(cap)
@@ -37,7 +37,7 @@ class RollingGrid(override val cfg: GridConfig = GridConfig()) : MemoryGrid {
 
     /** The fine near-field grid, or null when multi-res is disabled (byte-identical base behavior). */
     val fine: RollingGrid? =
-        if (cfg.multiResNearM > 0.0 && cfg.multiResCellM > 0.0) RollingGrid(fineConfigOf(cfg)) else null
+        if (cfg.multiResNearM > 0.0 && cfg.multiResCellM > 0.0) RollingGrid(fineConfigOf(cfg), fineStore = true) else null
 
     private fun slotOf(key: Long): Int {
         var h = key * -0x61c8864680b583ebL
@@ -182,7 +182,10 @@ class RollingGrid(override val cfg: GridConfig = GridConfig()) : MemoryGrid {
         }
     }
 
-    /** Amanatides-Woo 3-D DDA from the pose to `len` metres along (dx,dy,dz): FREE before the end cell; the end cell gets the hit when `hit`, else FREE. */
+    /** Amanatides-Woo 3-D DDA from the pose to `len` metres along (dx,dy,dz): FREE before the end cell; the end cell gets the hit when `hit`.
+     *  PLAN-3Db step2d: on a range-cap termination (hit == false) the fine store marks NOTHING at the end cell — the cell the ray
+     *  ran out of range inside stays UNKNOWN. Marking it FREE (or anything) painted a phantom boundary around the drone at exactly
+     *  the fine ray cap (multiResNearM) in the occ dumps. The coarse store keeps its base behavior byte-for-byte (fineStore=false). */
     private fun walk(p: GridPose, dx: Double, dy: Double, dz: Double, len: Double, hit: Boolean, t: Long) {
         val c = cfg.cell.toDouble()
         var cn = floor(p.north / c).toInt(); var ce = floor(p.east / c).toInt(); var cd = floor(p.down / c).toInt()
@@ -197,7 +200,11 @@ class RollingGrid(override val cfg: GridConfig = GridConfig()) : MemoryGrid {
         while (guard-- > 0) {
             val atEnd = cn == endN && ce == endE && cd == endD
             val key = VoxelKeys.packIdx(cn, ce, cd)
-            if (atEnd) { updateCell(key, if (hit) cfg.lHit else cfg.lFree, t); return }
+            if (atEnd) {
+                if (hit) updateCell(key, cfg.lHit, t)
+                else if (!fineStore) updateCell(key, cfg.lFree, t)  // step2d: fine cap-end stays UNKNOWN (no phantom boundary)
+                return
+            }
             updateCell(key, cfg.lFree, t)
             if (tmN <= tmE && tmN <= tmD) { if (tmN > len) { return }; cn += sn; tmN += tdN }
             else if (tmE <= tmD) { if (tmE > len) { return }; ce += se; tmE += tdE }
