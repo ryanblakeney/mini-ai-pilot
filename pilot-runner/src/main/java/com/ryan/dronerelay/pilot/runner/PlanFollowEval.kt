@@ -10,6 +10,9 @@ import com.ryan.dronerelay.pilot.plan.Behavior
 import com.ryan.dronerelay.pilot.plan.FollowTarget
 import com.ryan.dronerelay.pilot.plan.RoutePoint
 import com.ryan.dronerelay.pilot.plan.followCarrot
+import com.ryan.dronerelay.pilot.plan.followCarrotHysteresis
+import com.ryan.dronerelay.pilot.plan.followStallMs
+import com.ryan.dronerelay.pilot.plan.hoverLookCmd
 import com.ryan.dronerelay.pilot.plan.standoffBand
 import com.ryan.dronerelay.pilot.plan3d.Box
 import com.ryan.dronerelay.pilot.plan3d.FollowMonitor
@@ -68,9 +71,10 @@ import kotlin.system.exitProcess
  * distance stats, plus the PLAN-3Da plan_ms / gt_min / gt_viol columns.
  *
  * Usage: PlanFollowEval [--seeds 5000] [--sim-host h[:p]] [--follow-scenes fol1_scenes.json]
- *                       [--out-dir plan_follow_eval] [--max-s 180] [--rays 448] [--standoff 5]
+ *                       [--out-dir plan_follow_eval] [--max-s 180] [--rays 448] [--standoff 4]
  *                       [--w-vis 0.8] [--lead 0.3] [--target-lead 1.0] [--walk-speed 0.7]
- *                       [--speed-floor 0.9] [--dry]
+ *                       [--speed-floor 0.6] [--nose-bias 0.5] [--stuck-hover-s 5]
+ *                       [--hyst-release 1.5] [--hyst-stall 0.15] [--dry]
  * Exit 0 even on seed failures (it is an eval); non-zero only for connect/infra failures.
  */
 
@@ -245,6 +249,15 @@ private class FollowResultsFile(val path: File) {
 }
 
 fun main(args: Array<String>) {
+    // ---- FOL-1b changes to the FOLLOW runner defaults (this card) --------------------------
+    // standoff 5 -> 4 (nose-bias keeps the person centred at the tighter band edge),
+    // speed-floor 0.9 -> 0.6 (P3Dc: the margin rescale did NOT close the 0.24-0.48 m smear
+    // leaks; 3/16 crashes measured at floor 0.9, floor 0.4 never moved the twin — the honest
+    // envelope is 0.6), NEW nose-bias 0.5 (wNoseBias -> noseConeAlign centres the person),
+    // NEW stuck-hover-s 5 (north-star rule 7: after 5 s with no CRUISE/ARRIVE commit, hold
+    // position + proportional nose-on-target yaw; altitude stays with the planner), NEW
+    // carrot hysteresis --hyst-release 1.5 / --hyst-stall 0.15 (seed-5014 oscillation kill).
+    // speedCap = max(1.5, floor+0.3) is unchanged.
     val parsed = try { SimpleArgs.parse(args) } catch (e: IllegalArgumentException) {
         System.err.println("[follow] ${e.message}"); exitProcess(64)
     }
@@ -258,7 +271,7 @@ fun main(args: Array<String>) {
         System.err.println("[follow] --rays: ${e.message}"); exitProcess(64)
     }
     val leadS = SimpleArgs.float(parsed, "lead", 0.3f)
-    val standoffM = SimpleArgs.float(parsed, "standoff", 5f)
+    val standoffM = SimpleArgs.float(parsed, "standoff", 4f)   // FOL-1b: 5 -> 4 (nose-bias keeps the target centred at the tighter standoff)
     val wVis = SimpleArgs.float(parsed, "w-vis", 0.8f)
     val targetLeadS = SimpleArgs.float(parsed, "target-lead", 1.0f)
     val walkSpeed = SimpleArgs.float(parsed, "walk-speed", 0.7f)
@@ -266,9 +279,20 @@ fun main(args: Array<String>) {
     // the twin actuates 0.4-commands at ~0.33, FIX-11b). commitSpeedFloorMps raised in FOLLOW
     // mode, and speedCap follows the floor (max(1.5, floor+0.3)) so a high floor is never
     // rejected by the speed-rule cap. Pure config — no unit test; logged once per seed.
-    // Defaults are the 2026-11-19 A2 winner (2-seed arm sweep: A2 walk=0.7 floor=0.9 was the
-    // only arm with 0 crashes AND min AGL >= 4.0; see evidence/fol1_20261119/TUNE_RESULTS.md).
-    val speedFloor = SimpleArgs.float(parsed, "speed-floor", 0.9f)
+    // FOL-1b: 0.9 -> 0.6. P3Dc evidence: the margin rescale did NOT close the 0.24-0.48 m
+    // smear leaks — 3/16 crashes measured at floor 0.9 while floor 0.4 never moved the twin;
+    // the honest envelope is 0.6 (was: the 2026-11-19 A2 winner arm walk=0.7 floor=0.9).
+    val speedFloor = SimpleArgs.float(parsed, "speed-floor", 0.6f)
+    // FOL-1b NOSE-ON-TARGET YAW BIAS: weight on noseConeAlign in the planner score (0 disables).
+    val noseBias = SimpleArgs.float(parsed, "nose-bias", 0.5f)
+    // FOL-1b HOVER-AND-LOOK (north-star rule 7): seconds without a real motion commit (CRUISE or
+    // ARRIVE) before the hover+look override arms; 0 disables.
+    val stuckHoverS = SimpleArgs.float(parsed, "stuck-hover-s", 5f)
+    // FOL-1b CARROT HYSTERESIS (seed-5014 oscillation class): re-anchor when the raw carrot has
+    // drifted >= release metres AND the measured target speed is >= stall metres/second.
+    val hystReleaseM = SimpleArgs.float(parsed, "hyst-release", 1.5f)
+    val hystStallMps = SimpleArgs.float(parsed, "hyst-stall", 0.15f)
+    val stuckHoverMs = (stuckHoverS * 1000L).toLong()
     val dry = parsed["dry"] == "true"
     val seeds = try {
         if (parsed.containsKey("seeds")) parseSeedSpec(parsed["seeds"]!!) else null
@@ -280,7 +304,8 @@ fun main(args: Array<String>) {
 
     if (dry) {
         println("[follow] DRY scenes=${scenes.size} seeds=${seedList.size} standoff=${standoffBand(standoffM)} " +
-            "w_vis=$wVis target_lead=$targetLeadS walk=$walkSpeed rays=${gridCfg.raysX}x${gridCfg.raysY} lead=$leadS")
+            "w_vis=$wVis target_lead=$targetLeadS walk=$walkSpeed rays=${gridCfg.raysX}x${gridCfg.raysY} lead=$leadS " +
+            "speed_floor=$speedFloor nose_bias=$noseBias stuck_hover_s=$stuckHoverS hyst=${hystReleaseM}m/${hystStallMps}mps")
         for (seed in seedList) {
             val sc = scenes[seed] ?: continue
             val len = sc.path.zipWithNext { a, b -> hypot(b[0] - a[0], b[1] - a[1]) }.sum()
@@ -356,7 +381,7 @@ fun main(args: Array<String>) {
         if (scene == null) { println("[seed $seed] SKIP no follow scene in $scenesPath"); continue }
         val r = runFollowSeed(seed, scene, send, sink, latestDepth, latestPose, sReplies, gFrames, readerLost,
             outDir, maxMs, planContactM, groundElevDownM, gridCfg, leadS, standoffM, wVis, targetLeadS, walkSpeed,
-            speedFloor)
+            speedFloor, noseBias, stuckHoverMs, hystReleaseM, hystStallMps)
         results.add(r)
         val v = r.getString("verdict")
         counts[v] = (counts[v] ?: 0) + 1
@@ -392,7 +417,8 @@ private fun runFollowSeed(
     outDir: File, maxMs: Long, planContactM: Float, groundElevDownM: Float,
     gridCfg: com.ryan.dronerelay.pilot.map.GridConfig, leadS: Float,
     standoffM: Float, wVis: Float, targetLeadS: Float, walkSpeed: Float,
-    speedFloor: Float,
+    speedFloor: Float, noseBias: Float, stuckHoverMs: Long,
+    hystReleaseM: Float, hystStallMps: Float,
 ): JSONObject {
     val row = JSONObject().put("seed", seed)
     fun done(verdict: String, reason: String, extra: JSONObject.() -> Unit = {}): JSONObject {
@@ -542,8 +568,11 @@ private fun runFollowSeed(
         followStandoffM = standoffBand(standoffM),
         commitSpeedFloorMps = speedFloor,
         speedCap = max(1.5f, speedFloor + 0.3f),
+        wNoseBias = noseBias,   // FOL-1b: nose-on-target yaw bias (0 disables the term)
     )
-    println("[seed $seed] follow cfg commitSpeedFloor=" + speedFloor + " m/s speedCap=" + planCfg.speedCap + " m/s")
+    println("[seed $seed] follow cfg commitSpeedFloor=" + speedFloor + " m/s speedCap=" + planCfg.speedCap +
+        " m/s standoff=" + standoffBand(standoffM) + " w_vis=" + wVis + " nose_bias=" + noseBias +
+        " stuck_hover_s=" + (stuckHoverMs / 1000f) + " hyst=" + hystReleaseM + "m/" + hystStallMps + "mps")
     val planner = plan3dPilotPlanner(grid, planCfg) { System.currentTimeMillis() }
     val safety = SafetyLayer(SafetyConfig())
     val endN = scene.path.last()[0].toFloat(); val endE = scene.path.last()[1].toFloat()
@@ -570,6 +599,13 @@ private fun runFollowSeed(
     var gState: FollowG? = null
     val gHist = ArrayDeque<Triple<Long, Float, Float>>()   // (tMs, n, e) inside the 1 s velocity window
     var firstGMs = -1L
+    // FOL-1b follow state: carrot hysteresis anchor (re-anchored in the plan tick), hover-and-look
+    // stall tracking — lastCommitMs marks the last REAL motion commit (CRUISE/ARRIVE) and starts
+    // counting from flightStart; hoverActive is the rule-7 override latch, hoverTicks its counter.
+    var frozenCarrot: RoutePoint? = null
+    var lastCommitMs = flightStart
+    var hoverActive = false
+    var hoverTicks = 0
 
     // metrics
     var metricTicks = 0
@@ -618,12 +654,33 @@ private fun runFollowSeed(
                 lastPlanMs = now
                 val (vN, vE) = followTargetVel(gHist.toList(), g.speed, g.yawDeg)
                 val target = FollowTarget(g.n, g.e, -g.alt, vN, vE)
-                val carrot = followCarrot(target, RoutePoint(p.north, p.east, p.down),
+                val rawCarrot = followCarrot(target, RoutePoint(p.north, p.east, p.down),
                     standoffM, cruiseDown, leadS = targetLeadS, speedScale = planCfg.followSpeedScale)
+                // FOL-1b CARROT HYSTERESIS (seed-5014 class): the issued goal re-anchors only when the
+                // MEASURED target speed (hypot of the finite-difference velocity, not the scene walk
+                // speed) is >= stall AND the raw carrot drifted >= release; until then the frozen anchor
+                // is issued, so a slowing near target cannot flip the carrot side every tick.
+                val (carrot, newFrozen) =
+                    followCarrotHysteresis(frozenCarrot, rawCarrot, hypot(vN, vE), hystReleaseM, hystStallMps)
+                frozenCarrot = newFrozen
                 val t0 = System.nanoTime()
                 val outp = planner.planDetailed(pred, carrot.north, carrot.east, carrot.down, now)
                 planSamples.add((System.nanoTime() - t0) / 1_000_000)
                 lastBehavior = outp.behavior; lastTag = outp.tag
+                // FOL-1b HOVER-AND-LOOK (north-star rule 7): CRUISE/ARRIVE is a real motion commit and
+                // re-arms the stall timer; no commit for --stuck-hover-s seconds overrides the planner
+                // command with a position hold that yaws the camera nose proportionally onto the
+                // ground-truth target and passes the planner's own down-command through (altitude
+                // stays with planner + floor). The override is still vetted by safety + alt floor.
+                if (outp.behavior == Behavior.CRUISE || outp.behavior == Behavior.ARRIVE) {
+                    lastCommitMs = now; hoverActive = false
+                } else if (stuckHoverMs > 0 && wVis > 0f && followStallMs(now, lastCommitMs) >= stuckHoverMs) {
+                    hoverActive = true
+                }
+                if (hoverActive) hoverTicks++
+                val cmdIn = if (hoverActive)
+                    hoverLookCmd(p.north, p.east, p.yawDeg, g.n, g.e, outp.cmd.down)
+                else outp.cmd
                 // person-aware true-box set for GT + committed checks
                 val personBox = personBoxOf(g, scene.personW, scene.personH)
                 val boxesNow = boxes + personBox
@@ -651,12 +708,13 @@ private fun runFollowSeed(
                         " tgt=(" + "%.1f".format(g.n) + "," + "%.1f".format(g.e) + "," + "%.1f".format(g.alt) + ")" +
                         " carrot=(" + "%.1f".format(carrot.north) + "," + "%.1f".format(carrot.east) + ")" +
                         " speed=" + "%.2f".format(spd) + " b=" + outp.behavior +
+                        " hover=" + (if (hoverActive) "1" else "0") +
                         " rej=" + planner.rejCollide + "/" + planner.rejFree + "/" + planner.rejBackup +
                         "/" + planner.rejSpeed + "/" + planner.rejContact + "/" + planner.rejFog +
                         " done=" + doneS)
                     System.out.flush()
                 }
-                val res = safety.filter(outp.cmd, SafetyInput(now, now, p.tMs, p.alt, p.north, p.east, p.yawDeg, 100, null, true))
+                val res = safety.filter(cmdIn, SafetyInput(now, now, p.tMs, p.alt, p.north, p.east, p.yawDeg, 100, null, true))
                 if (res.action != SafetyAction.NONE) println("[seed $seed] safety ${res.action}: ${res.reasons}")
                 val floored = applyAltFloor(res.cmd, p.alt, altFloorActive,
                     climbDown = F_FOLLOW_FLOOR_CLIMB_DOWN, engageAglM = F_FOLLOW_FLOOR_ENGAGE_AGL_M)
@@ -752,12 +810,14 @@ private fun runFollowSeed(
     val inViewFrac = if (metricTicks > 0) inviewTicks.toDouble() / metricTicks else Double.NaN
     val occlFrac = if (metricTicks > 0) occlTicks.toDouble() / metricTicks else Double.NaN
     val distMean = if (metricTicks > 0 && gState != null) distSum / metricTicks else Double.NaN
-    println("[seed $seed] verdict=$verdict reason=$reason t=%.1fs in_view_frac=%s occl_frac=%s dist=%.2f/%.2f/%.2f over12=%.3f gt_min=%s gt_viol=%d".format(
+    // FOL-1b: fraction of PLAN-loop ticks spent under the hover-and-look override (rule 7).
+    val hoverFrac = if (planTicks > 0) hoverTicks.toDouble() / planTicks else Double.NaN
+    println(("[seed $seed] verdict=$verdict reason=$reason t=%.1fs in_view_frac=%s occl_frac=%s dist=%.2f/%.2f/%.2f over12=%.3f gt_min=%s gt_viol=%d".format(
         tS, fv(inViewFrac), fv(occlFrac), distMean,
         if (distMin == Double.MAX_VALUE) Double.NaN else distMin,
         if (distMax == -Double.MAX_VALUE) Double.NaN else distMax,
         if (metricTicks > 0) over12.toDouble() / metricTicks else Double.NaN,
-        fmtF(gtMin), gtViol))
+        fmtF(gtMin), gtViol)) + " hover_frac=" + fv(hoverFrac))
     System.out.flush()
 
     val mean = if (planSamples.isEmpty()) 0.0 else planSamples.sum().toDouble() / planSamples.size
@@ -770,6 +830,7 @@ private fun runFollowSeed(
         .put("dist_min_m", roundF(if (distMin == Double.MAX_VALUE) Double.NaN else distMin))
         .put("dist_max_m", roundF(if (distMax == -Double.MAX_VALUE) Double.NaN else distMax))
         .put("dist_over12_frac", roundF(if (metricTicks > 0) over12.toDouble() / metricTicks else Double.NaN))
+        .put("hover_frac", roundF(hoverFrac))
         .put("plan_ms_mean", roundF(mean)).put("plan_ms_max", roundF(mx))
         .put("gt_min_clearance_m", round3F(if (gtMin.isInfinite()) Double.NaN else gtMin))
         .put("gt_viol_ticks", gtViol)
