@@ -13,7 +13,9 @@ import com.ryan.dronerelay.pilot.map.GridPose
 import com.ryan.dronerelay.pilot.map.RollingGrid
 import com.ryan.dronerelay.pilot.map.VoxelKeys
 import com.ryan.dronerelay.pilot.ports.RobotState
+import kotlin.math.cos
 import kotlin.math.hypot
+import kotlin.math.sin
 
 /** Source of metric parallax points (PARALLAX-2 estimator on the phone, a fake in tests). */
 fun interface ParallaxProvider { fun points(frames: List<GrayFrame>, poses: List<PoseSample>, intr: Intrinsics): List<ParallaxPoint> }
@@ -35,14 +37,14 @@ data class LiveConfig(
     val gridCfg: GridConfig = GridConfig.live(),
 )
 
-data class StageMs(val scale: Long = 0, val grid: Long = 0, val plan: Long = 0, val total: Long = 0, val depth: Long = 0, val parallax: Long = 0)
+data class StageMs(val scale: Long = 0, val grid: Long = 0, val plan: Long = 0, val total: Long = 0, val depth: Long = 0, val parallax: Long = 0, val student: Long = 0)
 
 data class LiveUpdate(
     val tMs: Long, val stage: StageMs, val fit: AffineFit?, val unscaled: Boolean, val groundPairs: Int, val parallaxPairs: Int,
     val occupied: Int, val groundFiltered: Int, val pending: Int, val groundDown: Float, val groundSource: String,
     val pose: NavSample?, val poseLagMs: Long,
 ) {
-    fun stageJson(): String = """{"k":"st","t":$tMs,"scale":${stage.scale},"grid":${stage.grid},"plan":${stage.plan},"total":${stage.total},"depth":${stage.depth},"parallax":${stage.parallax},""" +
+    fun stageJson(): String = """{"k":"st","t":$tMs,"scale":${stage.scale},"grid":${stage.grid},"plan":${stage.plan},"total":${stage.total},"depth":${stage.depth},"parallax":${stage.parallax},"student":${stage.student},""" +
         """"occ":$occupied,"gf":$groundFiltered,"pend":$pending,"gp":$groundPairs,"pp":$parallaxPairs,"unscaled":$unscaled,"gsrc":"$groundSource","gdown":${fmt(groundDown)},""" +
         """"pitch":${fmt(pose?.pitchDeg ?: Float.NaN)},"roll":${fmt(pose?.rollDeg ?: Float.NaN)},"gimbal":${fmt(pose?.gimbalPitchDeg ?: Float.NaN)},"yaw":${fmt(pose?.yawDeg ?: Float.NaN)},"lag":$poseLagMs}"""
     fun scaleJson(): String = """{"k":"ps","t":$tMs,"a":${fmt(fit?.a ?: Float.NaN)},"b":${fmt(fit?.b ?: Float.NaN)},"n":${fit?.n ?: 0},"resid":${fmt(fit?.relResid ?: Float.NaN)},"gp":$groundPairs,"pp":$parallaxPairs,"unscaled":$unscaled,"gsrc":"$groundSource"}"""
@@ -69,10 +71,19 @@ class LiveMapper(
     val history: PoseHistory = PoseHistory(),
     private val parallax: ParallaxProvider = ParallaxProvider { f, p, i -> Parallax.estimator().estimate(f, p, i) },
     private val nanos: () -> Long = System::nanoTime,
+    val studentInfer: StudentInfer? = null,
 ) {
     val grid = RollingGrid(cfg.gridCfg)
     val tracker = ScaleTracker()
     val shadow = ShadowPlanner(grid)
+    /** IMIT-2b student shadow pilot: default OFF, set by the app layer (settings toggle). Shadow-only: infer output goes to the gate + log. */
+    @Volatile var studentEnabled = false
+    private val studentGate = StudentGate()
+    private val studentLog = StudentShadowLog()
+    private var studentView: StudentViewObs? = null
+    private var studentCycles = 0
+    private var studentYawPrevRad = Double.NaN
+    private val studentLastAct = FloatArray(2)
     private val lock = Any()
 
     // depth intrinsics at full depth size and at ray resolution
@@ -145,6 +156,7 @@ class LiveMapper(
         framesMapped++
         // ---- shadow planner (<= every planEveryMs)
         var planMs = 0L
+        var studentMs = 0L
         val lines = ArrayList<String>(4)
         if (tMs - lastPlanMs >= cfg.planEveryMs) {
             lastPlanMs = tMs
@@ -153,8 +165,35 @@ class LiveMapper(
             val d = runCatching { shadow.step(rs, tMs) }.getOrNull()
             planMs = (nanos() - tp0) / 1_000_000
             if (d != null) { lastDecision = d; lines += d.toJson() }
+            // ---- IMIT-2b student shadow pilot (default OFF): obs -> infer -> supervisor gate -> log. No command channel exists.
+            if (studentEnabled) {
+                val ts1 = nanos()
+                if (studentInfer == null) {
+                    lines += studentLog.unavailable(tMs)
+                    studentEnabled = false                                                       // quiet disable after one honest line
+                } else if (d != null) {
+                    val yawRad = Math.toRadians(rs.yawDeg.toDouble())
+                    val vo = studentView ?: StudentViewObs().also { studentView = it; studentYawPrevRad = yawRad }
+                    val keys = StudentScan.occKeys(grid, tMs)
+                    // publish a student scan every 2 plan cycles (1.0 s == twin publish period), first on cycle 2 like the twin fly loop
+                    if (studentCycles >= 2 && studentCycles % 2 == 0)
+                        vo.publish(StudentScan.scan(grid, keys, rs.north, rs.east, rs.down, yawRad), yawRad, rs.north, rs.east)
+                    vo.age += 1
+                    // shadow default goal: 25 m straight ahead at the current height (identical to ShadowPlanner.step)
+                    val obs = vo.build(rs, rs.north + 25f * cos(yawRad).toFloat(), rs.east + 25f * sin(yawRad).toFloat(), studentYawPrevRad, studentLastAct)
+                    val a = studentInfer.infer(obs)
+                    val cmd = studentActionToCmd(a)
+                    val gate = studentGate.decide(cmd, rs, grid, tMs, d.backupSafe, false, d.wouldCmd)   // stopActive=false: shadow has no stop channel
+                    lines += studentLog.record(tMs, a.getOrElse(0) { 0f }, a.getOrElse(1) { 0f }, cmd, gate, d.wouldCmd, (nanos() - ts1) / 1e6)
+                    vo.tick(0.5)
+                    studentYawPrevRad = yawRad
+                    studentLastAct[0] = a.getOrElse(0) { 0f }; studentLastAct[1] = a.getOrElse(1) { 0f }  // the student's previous PROPOSAL, gated or not
+                    studentCycles++
+                }
+                studentMs = (nanos() - ts1) / 1_000_000
+            }
         }
-        val u = LiveUpdate(tMs, StageMs(scaleMs, gridMs, planMs, (nanos() - t0) / 1_000_000, lastDepthMs, lastParallax?.ms ?: 0), fit, false, gp, pp, grid.occupiedCount(tMs), grid.lastGroundFiltered, grid.lastPending, groundDown, gsrc, nav, history.videoLagMs)
+        val u = LiveUpdate(tMs, StageMs(scaleMs, gridMs, planMs, (nanos() - t0) / 1_000_000, lastDepthMs, lastParallax?.ms ?: 0, studentMs), fit, false, gp, pp, grid.occupiedCount(tMs), grid.lastGroundFiltered, grid.lastPending, groundDown, gsrc, nav, history.videoLagMs)
         lastUpdate = u
         lines += u.stageJson(); lines += u.scaleJson()
         if (tMs - lastSnapMs >= cfg.snapEveryMs) { lastSnapMs = tMs; lines += gridSnapshotJson(tMs, nav) }

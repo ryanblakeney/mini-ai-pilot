@@ -122,4 +122,53 @@ class LiveMapperTest {
             (cls.declaredFields.map { it.type.simpleName } + cls.declaredMethods.flatMap { m -> m.parameterTypes.map { it.simpleName } + m.returnType.simpleName }).forEach { n ->
                 assertFalse("$cls exposes $n", n in banned) }
     }
+
+    // ---- IMIT-2b student shadow pilot ----
+
+    /** Hover scene like run() but collects ALL log lines; student flag wires a fake infer (no Android deps — pure fun interface). */
+    private fun runStudent(n: Int, infer: StudentInfer?, enabled: Boolean): Pair<LiveMapper, List<String>> {
+        val m = LiveMapper(parallax = none, studentInfer = infer)
+        m.studentEnabled = enabled
+        val lines = ArrayList<String>(); var t = 0L
+        for (i in 0 until n) {
+            repeat(5) { k -> m.onTelemetry(LiveTestScene.tele(t + k * 50L, gimbal = -10.0, us = 3.0)) }
+            t += 250L
+            m.onDisparity(LiveTestScene.disparity(0f, 3f, 0f, -10f, 25f), t)?.second?.forEach { lines += it }
+        }
+        return m to lines
+    }
+
+    @Test fun studentDisabledByDefault_changesNothing() {
+        val (m, lines) = runStudent(8, infer = StudentInfer { floatArrayOf(0f, 0f) }, enabled = false)
+        assertFalse(m.studentEnabled)
+        assertTrue("no su lines when off", lines.none { it.contains("\"k\":\"su\"") })
+        assertTrue(lines.any { it.contains("\"k\":\"sp\"") })                       // planner path untouched
+        assertEquals(0L, m.lastUpdate!!.stage.student)
+    }
+
+    @Test fun studentShadowPathEmitsSuAndSxLines_andStageStudentMs() {
+        // 44 frames = 22 plan cycles (500 ms) -> at least one sx (every 20 gated cycles)
+        val calls = ArrayList<Int>()
+        val (m, lines) = runStudent(44, infer = StudentInfer { obs -> calls += obs.size; floatArrayOf(0.4f, -0.2f) }, enabled = true)
+        val su = lines.filter { it.contains("\"k\":\"su\"") }.map { JSONObject(it) }
+        assertTrue("su lines: ${su.size}", su.size >= 20)
+        assertEquals("obs dim", 465, calls.first())                                 // fake saw the full 465-float vector
+        assertTrue(su.all { it.has("a0") && it.has("a1") && it.has("fwd") && it.has("yaw") && it.has("ok") && it.has("why") &&
+            it.has("pl_fwd") && it.has("pl_yaw") && it.has("agree") && it.has("ms") })
+        assertTrue(su.all { setOf("ok", "stop-active", "planner-no-safe-backup", "student-stop-line", "clearance").contains(it.getString("why")) })
+        val sx = lines.filter { it.contains("\"k\":\"sx\"") }
+        assertTrue("sx line missing", sx.isNotEmpty())
+        JSONObject(sx.first()); assertEquals(20, JSONObject(sx.first()).getInt("n"))  // first summary exactly at 20 gated cycles
+        val st = JSONObject(lines.last { it.contains("\"k\":\"st\"") })
+        assertTrue("stage student ms: ${st.getInt("student")}", st.getInt("student") >= 0)
+        assertTrue(m.lastUpdate!!.stage.student >= 0)
+    }
+
+    @Test fun studentEnabledWithoutModel_logsUnavailableOnce_andDisablesQuietly() {
+        val (m, lines) = runStudent(10, infer = null, enabled = true)
+        assertFalse("quietly disabled", m.studentEnabled)
+        val su = lines.filter { it.contains("\"k\":\"su\"") }
+        assertEquals("exactly one line", 1, su.size)
+        assertEquals("model-unavailable", JSONObject(su.first()).getString("why"))
+    }
 }
