@@ -225,3 +225,6 @@ Settings arm removed), `app/build.gradle` (0.13.18-field).
    review, not unit tests.
 4. Stick takeover depends on the remote's stick callback (bench- and field-verified 11-16/11-17). Remote flight-mode switch and RTH are the backstops.
 5. The gate trusts DJI telemetry (altitude, sats, battery): stale data is caught, wrong data is not.
+
+## IMIT-2b (branch `imit2b-shadow`): student shadow pilot
+IMIT-2b needs `student.onnx` (imit2 run_seed2, 726 KB) in `app/src/main/assets/models/` — that dir is **gitignored**; run `tools/fetch_models.sh` (it copies from `~/.hermes/plans/fpv-vision/rl/twin/imit2/run_seed2/`) before building. Settings > "3-D map" gains "Student pilot (shadow)" (DEFAULT OFF): builds the twin observation from the live map every plan cycle, runs the student ONNX, asks the supervisor gate whether its command WOULD pass safety, and logs `su`/`sx` lines + `student` ms in `st`. Logs only — no command channel, the same shadow guarantee as the rest of INT-1. Build APKs from the main checkout only (the gitignored asset lives there). Feature map + honest deviations: `docs/IMIT2B_OBS_MAPPING.md`.

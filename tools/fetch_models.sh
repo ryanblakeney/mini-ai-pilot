@@ -14,3 +14,6 @@ curl -L -o depth_anything_v2_small_q.onnx https://huggingface.co/onnx-community/
   echo "53cb9f42394254105fcb1cc786f6c1b2fb1b06ef0c4cc1ea7112feaea2888515  dl/osnet_ms_d_c.pth.tar" | sha256sum -c - || { echo "CHECKSUM FAILED dl/osnet_ms_d_c.pth.tar — upstream changed or file tampered; delete the dl/ copy and update the pin" >&2; exit 1; }
   "${REID_PY:-$HOME/.venvs/pilot/bin/python}" export_any.py osnet osnet_x1_0 dl/osnet_ms_d_c.pth.tar osnet_x1_0_msdc.onnx
   cp osnet_x1_0_msdc.onnx ../../app/src/main/assets/models/ )
+
+# IMIT-2b student (imit2/run_seed2/student.onnx, local training artifact — not a download). cp -n mirrors the other entries; the models/ dir is gitignored.
+cp -n "$HOME/.hermes/plans/fpv-vision/rl/twin/imit2/run_seed2/student.onnx" student.onnx || echo "WARN: local imit2 run_seed2/student.onnx not found - run the IMIT-2 training/export first (student pilot stays off until the asset exists)" >&2
