@@ -69,8 +69,8 @@ import kotlin.system.exitProcess
  *
  * Usage: PlanFollowEval [--seeds 5000] [--sim-host h[:p]] [--follow-scenes fol1_scenes.json]
  *                       [--out-dir plan_follow_eval] [--max-s 180] [--rays 448] [--standoff 5]
- *                       [--w-vis 0.8] [--lead 0.3] [--target-lead 1.0] [--walk-speed 1.0]
- *                       [--speed-floor 0.4] [--dry]
+ *                       [--w-vis 0.8] [--lead 0.3] [--target-lead 1.0] [--walk-speed 0.7]
+ *                       [--speed-floor 0.9] [--dry]
  * Exit 0 even on seed failures (it is an eval); non-zero only for connect/infra failures.
  */
 
@@ -261,12 +261,14 @@ fun main(args: Array<String>) {
     val standoffM = SimpleArgs.float(parsed, "standoff", 5f)
     val wVis = SimpleArgs.float(parsed, "w-vis", 0.8f)
     val targetLeadS = SimpleArgs.float(parsed, "target-lead", 1.0f)
-    val walkSpeed = SimpleArgs.float(parsed, "walk-speed", 1.0f)
+    val walkSpeed = SimpleArgs.float(parsed, "walk-speed", 0.7f)
     // FOL-1 FIX 3 (smoke seed5000: committed slices were 0.33-0.56 m/s vs a 1.0 m/s walker —
     // the twin actuates 0.4-commands at ~0.33, FIX-11b). commitSpeedFloorMps raised in FOLLOW
     // mode, and speedCap follows the floor (max(1.5, floor+0.3)) so a high floor is never
     // rejected by the speed-rule cap. Pure config — no unit test; logged once per seed.
-    val speedFloor = SimpleArgs.float(parsed, "speed-floor", 0.4f)
+    // Defaults are the 2026-11-19 A2 winner (2-seed arm sweep: A2 walk=0.7 floor=0.9 was the
+    // only arm with 0 crashes AND min AGL >= 4.0; see evidence/fol1_20261119/TUNE_RESULTS.md).
+    val speedFloor = SimpleArgs.float(parsed, "speed-floor", 0.9f)
     val dry = parsed["dry"] == "true"
     val seeds = try {
         if (parsed.containsKey("seeds")) parseSeedSpec(parsed["seeds"]!!) else null
