@@ -2,7 +2,6 @@ package com.ryan.dronerelay.pilot.plan
 
 import com.ryan.dronerelay.pilot.map.CellState
 import com.ryan.dronerelay.pilot.map.GridConfig
-import com.ryan.dronerelay.pilot.map.GridPose
 import com.ryan.dronerelay.pilot.map.RollingGrid
 import com.ryan.dronerelay.pilot.map.VoxelKeys
 import org.junit.Assert.assertEquals
@@ -11,13 +10,13 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * PLAN-3Db step2b (t_2875e54f): the FUSED read path. ThinBlobClearance (thin-blob smear
- * envelope) and CrashEnvelope (crash-contact envelope) treat the occupancy as
- * coarse-OCCUPIED OR fine-OCCUPIED (the fine cell's OWN 0.10 m cube) — so a straight segment
- * threaded through a fine-only pole image is vetoed even when the coarse occupancy ALONE would
- * let it pass (the measured leak: smeared 0.25 m blobs let trajectories slip through adjacent
- * cell centres at a claimed ~0.6 m clearance while true clearance was < 0). The A* lattice stays
- * coarse-only (RyanAstar untouched).
+ * PLAN-3Db step2c (t_2875e54f): the FUSED read path is SPLIT per arm. The fine (0.10 m) cells
+ * participate in the CrashEnvelope crash-arm veto ONLY (cfg.fineInCrashArm, DEFAULT TRUE — the
+ * eval-proved pole-crash preventer); the ThinBlobClearance thin arm is COARSE-ONLY by default
+ * (cfg.fineInThinArm, DEFAULT FALSE — the 32-seed sim eval proved the thin-arm fusion clogs
+ * corridors: stuck 9 -> 20 with >1 m true clearance everywhere). Each test asserts the veto comes
+ * from the arm whose flag is ON, and that the disabled arm's verdict equals the coarse-only base.
+ * The A* lattice stays coarse-only (RyanAstar untouched).
  *
  * Scene: the coarse store holds NOTHING near the pole (its free walks alone leave the coarse cell
  * at 3.07 m non-occupied), while the fine near-field grid holds the 0.10 m pole image there
@@ -37,9 +36,9 @@ class Plan3dMultiResClearanceTest {
             f.updateCell(VoxelKeys.keyOf(f.cfg, 3.07f, 0f, -4.7f + 0.1f * j), f.cfg.lHit, t)
     }
 
-    @Test fun fineOnlyCubeAt3mVetoesSegmentThatCoarseAlonePasses() {
+    @Test fun fineOnlyCubeVetoesSegmentViaCrashArmAlone() {
         val base = RollingGrid(GridConfig(raysX = 8, raysY = 8, multiResNearM = 0.0, multiResCellM = 0.0))
-        val fused = RollingGrid(GridConfig(raysX = 8, raysY = 8))                 // multi-res ON
+        val fused = RollingGrid(GridConfig(raysX = 8, raysY = 8))                 // multi-res ON: crash arm on, thin arm OFF (step2c defaults)
         val tBase = 100_000L; val tFused = 100_500L                                 // distinct clocks per grid cache
 
         // coarse occupancy alone: empty coarse store => every coarse check passes (UNKNOWN is not
@@ -55,27 +54,68 @@ class Plan3dMultiResClearanceTest {
             CellState.OCCUPIED, f.queryCell(VoxelKeys.keyOf(f.cfg, 3.07f, 0f, -4.7f), tFused))
         assertEquals("the coarse cell itself stays NOT occupied (fine-only scene)",
             CellState.UNKNOWN, fused.query(3.07f, 0f, -4.7f, tFused))
-        assertFalse("crash envelope must reject the segment through the fine-only cube",
+        assertFalse("crash envelope (fineInCrashArm default ON) must reject the segment through the fine-only cube",
             CrashEnvelope.polylineClear(fused, seg(), contactM, tFused, cell))
-        assertFalse("thin-blob envelope must reject the segment through the fine-only cube",
+        assertTrue("thin-blob envelope (fineInThinArm default OFF) must PASS: the step2b thin-arm fusion is gone — the veto above is the CRASH ARM alone",
             ThinBlobClearance.polylineClear(fused, seg(), contactM, tFused, cell))
     }
 
-    @Test fun fineFusedDistanceUsesOwnCellVolumeAndRespectsTheMargin() {
-        val g = RollingGrid(GridConfig(raysX = 8, raysY = 8))
+    @Test fun fineInThinArmOffLeavesThinArmCoarseOnlyEvenWithFineGridPresent() {
+        // A segment the coarse-only baseline passes still passes with the fine grid holding the pole
+        // image: fineInThinArm=false means a fine-only cube raises NO thin-arm requirement at all.
+        val base = RollingGrid(GridConfig(raysX = 8, raysY = 8, multiResNearM = 0.0, multiResCellM = 0.0))
+        val fine = RollingGrid(GridConfig(raysX = 8, raysY = 8))                    // fine grid present, thin arm OFF (default)
+        val tBase = 103_000L; val tFine = 103_500L
+        markFinePole(fine.fine!!, tFine)
+
+        assertTrue("coarse-only baseline passes the segment", ThinBlobClearance.polylineClear(base, seg(), contactM, tBase, cell))
+        assertTrue("same segment passes with the fine grid present but thin arm disabled (parity)",
+            ThinBlobClearance.polylineClear(fine, seg(), contactM, tFine, cell))
+        // ...and the SAME grid with the flag explicitly OFF behaves identically to the default OFF above.
+        val explicit = RollingGrid(GridConfig(raysX = 8, raysY = 8, fineInThinArm = false))
+        markFinePole(explicit.fine!!, 103_800L)
+        assertTrue(ThinBlobClearance.polylineClear(explicit, seg(), contactM, 103_800L, cell))
+    }
+
+    @Test fun fineInThinArmOnRestoresTheThinArmFusion() {
+        // Opt-in parity with step2b: with fineInThinArm=true the fine-only cube again counts as a
+        // THIN obstacle carrying the full requiredM = 0.65 + 0.45 smear requirement.
+        val g = RollingGrid(GridConfig(raysX = 8, raysY = 8, fineInThinArm = true))
+        val t = 104_000L
+        markFinePole(g.fine!!, t)
+        assertFalse("thin arm fused: segment through the fine-only cube violates requiredM(0.65) = 1.10",
+            ThinBlobClearance.polylineClear(g, seg(), contactM, t, cell))
+    }
+
+    @Test fun fineFusedDistanceUsesOwnCellVolumeAndRespectsTheCrashMargin() {
+        val g = RollingGrid(GridConfig(raysX = 8, raysY = 8))                        // crash arm on, thin arm off (defaults)
         val t = 101_000L
         markFinePole(g.fine!!, t)
-        // a point 0.65 + a clear slice away from the fine cube volume: crash arm passes but the
-        // point sits right at the boundary, while the thin arm (0.65 + 0.45 smear margin) still
-        // vetoes — the fine cube is measured as its OWN 0.10 m volume, not the coarse 0.25 one.
+        // a point 0.65 + a clear slice away from the fine cube volume: the crash arm passes but the
+        // point sits right at the boundary — the fine cube is measured as its OWN 0.10 m volume,
+        // not the coarse 0.25 one. The thin arm (requiredM = 1.10) does NOT veto anymore: its flag
+        // is off, so the fine cube raises no thin requirement even inside 1.10 m of it.
         val n = 3.07f + 0.05f + 0.70f                    // 0.70 m from the fine cube face
         assertTrue("crash arm: outside the 0.65 envelope of the fine cube",
             CrashEnvelope.pointClear(g, n, 0f, -4.7f, contactM, t, cell))
-        assertFalse("thin arm: still inside requiredM(0.65) = 1.10 of a THIN fine obstacle",
+        assertTrue("thin arm disabled: inside the old 1.10 margin of a fine cube but the coarse grid knows nothing — passes",
             ThinBlobClearance.pointClear(g, n, 0f, -4.7f, contactM, t, cell))
         // well clear of the fine cells both arms pass (frozen behaviour when nothing is near)
         assertTrue(CrashEnvelope.pointClear(g, 6.5f, 0f, -4.7f, contactM, t, cell))
         assertTrue(ThinBlobClearance.pointClear(g, 6.5f, 0f, -4.7f, contactM, t, cell))
+    }
+
+    @Test fun bothFlagsOffParityWithMultiResDisabled() {
+        // Disabled-flags parity: multi-res ON but BOTH arm flags off must answer exactly like a
+        // multi-res-OFF grid on the same scene (zero fine consumption, zero disabled cost).
+        val off = RollingGrid(GridConfig(raysX = 8, raysY = 8, multiResNearM = 0.0, multiResCellM = 0.0))
+        val flagsOff = RollingGrid(GridConfig(raysX = 8, raysY = 8, fineInThinArm = false, fineInCrashArm = false))
+        val tOff = 105_000L; val tFlags = 105_500L
+        markFinePole(flagsOff.fine!!, tFlags)                                           // same fine scene the other tests veto on
+        assertTrue(CrashEnvelope.polylineClear(off, seg(), contactM, tOff, cell))
+        assertTrue(ThinBlobClearance.polylineClear(off, seg(), contactM, tOff, cell))
+        assertTrue("flags-off crash envelope == coarse-only verdict", CrashEnvelope.polylineClear(flagsOff, seg(), contactM, tFlags, cell))
+        assertTrue("flags-off thin envelope == coarse-only verdict", ThinBlobClearance.polylineClear(flagsOff, seg(), contactM, tFlags, cell))
     }
 
     @Test fun envelopeOffKeepsTheFineGridOutOfTheVerdict() {

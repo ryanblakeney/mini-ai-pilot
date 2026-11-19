@@ -84,10 +84,11 @@ object CrashEnvelope {
     /** True when the point keeps [radius] metres from every OCCUPIED cell VOLUME (exact test). */
     fun pointClear(grid: GridView, n: Float, e: Float, d: Float, radius: Float, nowMs: Long, cell: Float): Boolean {
         if (radius <= 0f) return true
-        // PLAN-3Db step2b: FUSED occupancy — OCCUPIED fine cells (the near-field 0.10 m grid,
-        // RollingGrid.fine) count as obstacles of their OWN cell volume at this same margin.
-        // Multi-res disabled => FineFusion is an O(1) no-op and the verdict is the frozen base.
-        if (FineFusion.blocked(grid, n, e, d, radius, nowMs)) return false
+        // PLAN-3Db step2c: the crash arm KEEPS the fused fine-cell veto (cfg.fineInCrashArm, DEFAULT
+        // TRUE) — this is the arm the eval proved prevents pole crashes: OCCUPIED fine cells (the
+        // near-field 0.10 m grid, RollingGrid.fine) count as obstacles of their OWN cell volume at
+        // this same margin. Flag off or multi-res disabled => O(1) skip, the verdict is the frozen base.
+        if (FineFusion.crashArmEnabled(grid) && FineFusion.blocked(grid, n, e, d, radius, nowMs)) return false
         val r2 = radius * radius + 1e-5f                     // inclusive, matching the step-(d) eps convention
         val qn = n / cell; val qe = e / cell; val qd = d / cell
         val in0 = floor(qn).toInt(); val ie0 = floor(qe).toInt(); val id0 = floor(qd).toInt()

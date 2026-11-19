@@ -77,7 +77,16 @@ data class GridConfig(
     // multiResNearM <= 0 OR multiResCellM <= 0 disables the fine grid entirely and behavior is
     // byte-identical to the pre-step2b base.
     val multiResNearM: Double = 6.0,
-    val multiResCellM: Double = 0.10
+    val multiResCellM: Double = 0.10,
+    // PLAN-3Db step2c (t_2875e54f): WHICH arm consumes the fine cells. The 32-seed sim eval PROVED
+    // the thin-arm fusion (fine cells counted as THIN obstacles carrying the full ~1.10 m smear
+    // requirement) CLOGS corridors — stuck 9 -> 20 with >1 m true clearance everywhere — while the
+    // crash-arm veto (fine cell volume within crashContactM vetoes CrashEnvelope.pointClear) is
+    // what prevents pole crashes. So the arms are separate switches: fineInCrashArm DEFAULT ON
+    // (keeps the crash protection), fineInThinArm DEFAULT OFF (thin arm is coarse-only again,
+    // byte-identical to the pre-step2b thin verdict and its cheap presence trigger runs alone).
+    val fineInThinArm: Boolean = false,
+    val fineInCrashArm: Boolean = true
 )
 
 /**

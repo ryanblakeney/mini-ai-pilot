@@ -122,12 +122,11 @@ object ThinBlobClearance {
             thinMemo.clear(); buckets.clear(); occMemo.clear(); epoch = nowMs; epochGrid = grid
         }
         val r = requiredM(crashContactM)
-        // PLAN-3Db step2b: FUSED fine occupancy — every OCCUPIED fine cell counts as a THIN
-        // obstacle at its own 0.10 m volume (a fine-scale structure is exactly the thin class this
-        // rule guards). O(1) sentinel Float.MAX_VALUE when multi-res is disabled -> byte-identical
-        // frozen verdict. Same r yardstick as the coarse scan below, so pointClear gets
-        // "min(coarse thin distance, fine distance) > requiredM".
-        val fineSq = FineFusion.minDistSq(grid, n, e, d, r, nowMs)
+        // PLAN-3Db step2c: the thin arm consumes the fine grid ONLY when cfg.fineInThinArm (DEFAULT
+        // FALSE — the 32-seed eval proved fine-as-thin fusion clogs corridors: stuck 9 -> 20 with
+        // >1 m true clearance). Disabled -> the probe is SKIPPED (zero cost, not even a sentinel
+        // read) and the verdict + presence trigger below are byte-identical to the pre-2b coarse rule.
+        val fineSq = if (FineFusion.thinArmEnabled(grid)) FineFusion.minDistSq(grid, n, e, d, r, nowMs) else Float.MAX_VALUE
         // Presence trigger: a thin blob cell whose VOLUME reaches the point has its CENTRE within
         // r + cell of it per axis; sweep 1 m buckets over that bounding box (cheap, cached).
         val trig = r + cell

@@ -241,7 +241,9 @@ class RollingGrid(override val cfg: GridConfig = GridConfig()) : MemoryGrid {
 
         /** The fine grid's own config: fine cell, ray cap = near-field radius (so its DDA writes
          *  ONLY points within multiResNearM of the pose), a ring half-window wide enough that the
-         *  near-field stays queryable, and the multi-res flags ZEROED (no nesting). */
+         *  near-field stays queryable, and the multi-res flags ZEROED (no nesting). The step2c arm
+         *  flags (fineInThinArm / fineInCrashArm) RIDE the copy — FineFusion reads them off this
+         *  fine cfg to gate each envelope's consumption. */
         fun fineConfigOf(cfg: GridConfig): GridConfig {
             val fc = cfg.multiResCellM.toFloat()
             val ringNeeded = max(8, (ceil(cfg.multiResNearM / cfg.multiResCellM) * 2.0).toInt())

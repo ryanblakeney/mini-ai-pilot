@@ -7,9 +7,15 @@ import kotlin.math.floor
 import kotlin.math.max
 
 /**
- * PLAN-3Db step2b (t_2875e54f): the FUSED fine-cell occupancy consumed by the planner's
- * trajectory-safety checks — ThinBlobClearance (the thin-blob smear envelope) and CrashEnvelope
- * (the crash-contact envelope). The occupancy those checks certify against is now
+ * PLAN-3Db step2b/2c (t_2875e54f): the FUSED fine-cell occupancy consumed by the planner's
+ * trajectory-safety checks. STEP2C: which check may consume it is an EXPLICIT per-arm switch on
+ * GridConfig — [com.ryan.dronerelay.pilot.map.GridConfig.fineInThinArm] (ThinBlobClearance, the
+ * thin-blob smear envelope, DEFAULT FALSE: the 32-seed eval proved thin-arm fusion clogs corridors)
+ * and [com.ryan.dronerelay.pilot.map.GridConfig.fineInCrashArm] (CrashEnvelope, the crash-contact
+ * envelope, DEFAULT TRUE: this veto is what prevents pole crashes). When an arm's flag is off, the
+ * caller skips the probe entirely — the thin arm even keeps its bare pre-2b presence trigger — and
+ * when BOTH flags are off no fine-cell snapshot is built at all (zero disabled cost). Where a probe
+ * does run, the occupancy a check certifies against is
  *   coarse OCCUPIED (0.25 m cube, as today)  OR  fine OCCUPIED (the cell's OWN 0.10 m cube),
  * so a candidate path point / trajectory that passes within the check's clearance margin of a
  * fine-only cell — a 5-12 cm pole the coarse grid smeared into a neighbouring cell the path
@@ -41,10 +47,18 @@ object FineFusion {
     /** Drop the per-cycle cache (called from CrashEnvelope.invalidateMemo / ThinBlobClearance.invalidateMemo). */
     fun invalidate() { epoch = Long.MIN_VALUE; epochGrid = null; present = false; blocks.clear() }
 
+    /** STEP2C gate for the ThinBlobClearance call site: O(1) cfg read, no snapshot, no cache touch. */
+    fun thinArmEnabled(grid: GridView): Boolean = (grid as? RollingGrid)?.fine?.cfg?.fineInThinArm == true
+
+    /** STEP2C gate for the CrashEnvelope call site: O(1) cfg read, no snapshot, no cache touch. */
+    fun crashArmEnabled(grid: GridView): Boolean = (grid as? RollingGrid)?.fine?.cfg?.fineInCrashArm == true
+
     private fun ensure(grid: GridView, nowMs: Long) {
         if (epoch == nowMs && epochGrid === grid) return
         epoch = nowMs; epochGrid = grid; blocks.clear(); present = false
         val f = (grid as? RollingGrid)?.fine ?: return            // multi-res off / wrapped view: nothing to fuse
+        // STEP2C: neither arm consumes the fine grid -> skip the snapshot entirely (zero disabled cost).
+        if (!f.cfg.fineInThinArm && !f.cfg.fineInCrashArm) return
         present = true
         half = f.cfg.cell / 2f
         for ((key, _) in f.occupancySnapshot(nowMs)) {
