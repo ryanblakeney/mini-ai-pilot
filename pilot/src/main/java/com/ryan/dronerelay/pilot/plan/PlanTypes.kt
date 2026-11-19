@@ -1,8 +1,6 @@
 package com.ryan.dronerelay.pilot.plan
 
 import com.ryan.dronerelay.pilot.core.VelCmd
-import kotlin.math.max
-import kotlin.math.sqrt
 
 /**
  * PLAN-3Da shared types (PLAN3DA_DECISIONS_20261116 — these shapes are CONTRACTUAL:
@@ -54,27 +52,6 @@ data class PlanConfig(
     // --- crash-contact envelope (round 6; ADDITIVE, default 0 = gate OFF so frozen tests
     //     keep byte-identical behaviour; the PLAN-3D eval runner sets 0.65 = twin DRONE_CONTACT_M) ---
     val crashContactM: Float = 0f,             // committed primitive polylines AND their backup braking lines must keep this much clearance from OCCUPIED cell volumes (CrashEnvelope)
-    /**
-     * PLAN-3Db step3 (t_2875e54f): range-growing C-space inflation (DROAN-style C-space expansion)
-     * over the COARSE occupied cells only (the fine 0.10 m grid is untouched — its crash-arm veto
-     * already covers the near-field exact volume; the thin-obstacle arm ThinBlobClearance is
-     * untouched — that is the thin arm, a different smear rule). The 0.25 m grid quantizes box
-     * corners/edges optimistically: the residual eval crashes are box_contact grazes at a claimed
-     * ~0.6 m clearance, and sensing uncertainty GROWS WITH RANGE, so the inflation radius grows
-     * with the horizontal distance d from the drone (the query origin) to the occupied cell
-     * CENTRE:  r(d) = min(cap, droneRadius + marginBase + slope*d). Applied at query/expansion
-     * time only (per-cell inside the CrashEnvelope window and the A* classification — never a
-     * full-map dilation pass). It never SHRINKS an existing fixed margin: a cell's blocking radius
-     * is max(callerBase, r(d)) — crashContactM and FIX-1's routeMargin stay floors, so inflation
-     * only ever adds. See [CSpaceExpander]. Default ON; live only where the caller activates it
-     * (PilotPlanner passes an expander only while the crash envelope is live, crashContactM > 0),
-     * so every frozen envelope-off suite keeps the exact old fixed-margin code path.
-     */
-    val cSpaceInflate: Boolean = true,
-    val cSpaceDroneRadiusM: Float = 0.15f,     // C-space drone radius (the inflated body ball)
-    val cSpaceMarginBaseM: Float = 0.10f,      // planning slack at zero range
-    val cSpaceMarginSlope: Float = 0.05f,      // extra slack per metre of horizontal range
-    val cSpaceMarginCapM: Float = 0.50f,       // inflation cap — bounded, never a wall of fog
     /**
      * FIX 6 (t_bd5a3add, smoke19 seed 5000): map-blob support for the crash envelope. When true
      * AND crashContactM > 0, a committed polyline (and its braking line) additionally keeps
@@ -230,45 +207,6 @@ data class PlanConfig(
     val maxCandidates: Int = 8,                  // fpvlog 'c' list cap
     val maxPathPoints: Int = 32                  // fpvlog polyline cap
 )
-
-/**
- * PLAN-3Db step3 (t_2875e54f): the range-growing C-space expander (DROAN-style expansion of the
- * COARSE occupied cells), constructed per plan cycle at the QUERY ORIGIN (the drone's current
- * pose) from the PlanConfig knobs. r(d) = min(cap, droneRadius + marginBase + slope*d) where d is
- * the HORIZONTAL distance from the origin to the occupied cell CENTRE; the blocking radius of a
- * cell against a caller with fixed base margin is max(base, r(d)) — an expansion floor under the
- * caller's own rule, never a shrink. Null expander (flag off / envelope off) = the exact old
- * fixed-margin code paths, byte-identical.
- */
-class CSpaceExpander(
-    val originN: Float,
-    val originE: Float,
-    private val droneRadiusM: Float,
-    private val marginBaseM: Float,
-    private val marginSlope: Float,
-    val capM: Float,
-) {
-    /** Supremum of r(d) over all d — window-size bound for the scan (sized, then tested per cell). */
-    val maxRadius: Float = max(droneRadiusM + marginBaseM, capM)
-
-    /** r(d) for the cell whose centre is (cellN, cellE). One sqrt, O(1). */
-    fun radiusAt(cellN: Float, cellE: Float): Float {
-        val dn = cellN - originN; val de = cellE - originE
-        val r = droneRadiusM + marginBaseM + marginSlope * sqrt(dn * dn + de * de)
-        return if (r < capM) r else capM
-    }
-
-    /** max(base, r(cellCentre)) squared + the inclusive-boundary eps convention (CrashEnvelope). */
-    fun effectiveSq(base: Float, cellN: Float, cellE: Float): Float {
-        val r = max(base, radiusAt(cellN, cellE))
-        return if (r <= 0f) 0f else r * r + 1e-5f
-    }
-}
-
-/** Null when cSpaceInflate is off — callers then take the byte-identical fixed-margin path. */
-fun PlanConfig.cSpaceExpander(originN: Float, originE: Float): CSpaceExpander? =
-    if (!cSpaceInflate) null
-    else CSpaceExpander(originN, originE, cSpaceDroneRadiusM, cSpaceMarginBaseM, cSpaceMarginSlope, cSpaceMarginCapM)
 
 /** One planning cycle result (PlanOutput maps onto the frozen fpvlog `paths` record). */
 data class PlanOutput(

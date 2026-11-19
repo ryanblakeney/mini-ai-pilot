@@ -40,13 +40,6 @@ import kotlin.math.sqrt
  * the five RyanAstarStep* tests are byte-identical; the eval config's non-zero crashContactM
  * automatically inflates the search to the distance the gate will actually accept.
  *
- * PLAN-3Db step3 (cfg.cSpaceInflate, default ON): with the flag ON the blocked radius above is
- * floor-raised per OCCUPIED fine cell to max(routeMargin, r(d)) — r(d) the range-growing C-space
- * inflation measured from the drone pose (the search origin) to that cell's CENTRE (see
- * [CSpaceExpander]; window and per-cell gating in classify()). Whenever routeMargin >= the cap
- * (frozen defaults: 0.5 = cap; eval: 0.65 > cap) nothing changes; flag OFF reproduces the exact
- * pre-step3 search byte-identically, including every grid.query sequence.
- *
  * RyanAstar is reused across replans: all search state is per-instance primitive scratch
  * arrays sized to the largest box seen, revalidated by a generation stamp instead of being
  * re-zeroed, plus a custom binary heap over primitive arrays (step 4: 50 replans on the
@@ -75,17 +68,6 @@ class RyanAstar(private val cfg: PlanConfig = PlanConfig()) : RoutePlanner {
     private val qN: FloatArray
     private val qE: FloatArray
     private val qOwn: BooleanArray
-    // PLAN-3Db step3: when cSpaceOn the q-array span is grown to max(routeMargin, cSpaceMarginCapM)
-    // and each offset's squared distance qD2 to the coarse centre is precomputed; classify() then
-    // admits ONLY offsets within the RANGE-GROWN radius max(routeMargin, r(d)) of the OCCUPIED fine
-    // cell whose centre the offset points at (d measured from the drone pose = the query origin set
-    // per search in route()). Flag OFF leaves the span at the old fixed margin => the q-arrays and
-    // every grid.query sequence are EXACTLY the pre-step3 ones (byte-identical).
-    private val cSpaceOn: Boolean = cfg.cSpaceInflate
-    private val routeMargin: Float
-    private val margin2: Float
-    private val qD2: FloatArray
-    private var cs: CSpaceExpander? = null
 
     // FIX 7b: THIN-blob smear ring (see ThinBlobClearance for the shared rule). Offsets strictly
     // BEYOND the FIX-1 margin whose Euclidean distance is <= thinMargin = margin + SMEAR + cell/2
@@ -105,16 +87,9 @@ class RyanAstar(private val cfg: PlanConfig = PlanConfig()) : RoutePlanner {
     init {
         val f = cfg.cell
         val margin = max(cfg.pathMargin, cfg.crashContactM)
-        routeMargin = margin
-        margin2 = margin * margin + 1e-6f
-        // PLAN-3Db step3: with the C-space flag ON the query span grows to the inflation cap
-        // (max(routeMargin, cSpaceMarginCapM)) and each offset is admitted in classify() only if
-        // the OCCUPIED fine cell it points at lies within the RANGE-GROWN radius of this coarse
-        // cell. Flag OFF keeps the exact old span => byte-identical arrays and query sequences.
-        val spanM = if (cSpaceOn) max(margin, cfg.cSpaceMarginCapM) else margin
-        val m2 = spanM * spanM
-        val lo = kotlin.math.ceil(0.5f - spanM / f).toInt()
-        val hi = kotlin.math.floor(spanM / f + 0.5f).toInt()
+        val m2 = margin * margin
+        val lo = kotlin.math.ceil(0.5f - margin / f).toInt()
+        val hi = kotlin.math.floor(margin / f + 0.5f).toInt()
         val ns = ArrayList<Float>()
         val es = ArrayList<Float>()
         val own = ArrayList<Boolean>()
@@ -128,7 +103,6 @@ class RyanAstar(private val cfg: PlanConfig = PlanConfig()) : RoutePlanner {
         qN = FloatArray(ns.size) { ns[it] }
         qE = FloatArray(es.size) { es[it] }
         qOwn = BooleanArray(own.size) { own[it] }
-        qD2 = FloatArray(ns.size) { ns[it] * ns[it] + es[it] * es[it] }
 
         val ratio = cfg.coarseCell / f
         val integralCoarse = ratio >= 1f && abs(ratio - ratio.toInt()) < 1e-6f
@@ -144,9 +118,7 @@ class RyanAstar(private val cfg: PlanConfig = PlanConfig()) : RoutePlanner {
                 val dn = (di - 0.5f) * f
                 val de = (dj - 0.5f) * f
                 val d2 = dn * dn + de * de
-                // FIX 7b boundary stays the FIXED routeMargin² (thin arm untouched by step3;
-                // `margin2` is margin² + the same 1e-6 eps the pre-step3 line used).
-                if (d2 > margin2 && d2 <= t2 + 1e-6f) {
+                if (d2 > m2 + 1e-6f && d2 <= t2 + 1e-6f) {
                     tn.add(dn); te.add(de)
                     // Fine-cell index containing (coarse centre + dn): centre = (ci*perFine +
                     // perFine/2)*f and dn = (di-0.5)*f  =>  fine index = ci*perFine + perFine/2 + di - 1.
@@ -196,9 +168,6 @@ class RyanAstar(private val cfg: PlanConfig = PlanConfig()) : RoutePlanner {
         nowMs: Long,
     ): List<RoutePoint> {
         val down = from.down
-        // PLAN-3Db step3: the C-space query origin is the drone pose for THIS search (classify()
-        // measures d from here to each OCCUPIED fine-cell centre). OFF => null, old path.
-        cs = if (cSpaceOn) cfg.cSpaceExpander(from.north, from.east) else null
         val sN = floor(from.north / coarse).toInt()
         val sE = floor(from.east / coarse).toInt()
         val gN = floor(goalNorth / coarse).toInt()
@@ -322,17 +291,7 @@ class RyanAstar(private val cfg: PlanConfig = PlanConfig()) : RoutePlanner {
         val cc = (ci + 0.5f) * coarse
         val ce = (cj + 0.5f) * coarse
         var allFree = true
-        val csNow = cs
         for (q in qN.indices) {
-            if (csNow != null && qD2[q] > margin2) {
-                // PLAN-3Db step3 superset probe (flag ON, low-margin configs only — the default
-                // span already equals the old one whenever routeMargin >= cap): this fine-cell
-                // centre is BEYOND the old fixed routeMargin, so it may block the coarse cell only
-                // if the RANGE-GROWN radius max(routeMargin, r(d)) reaches it. d = horizontal
-                // distance from the drone (search origin) to the OCCUPIED fine-cell centre.
-                val fn = cc + qN[q]; val fe = ce + qE[q]
-                if (qD2[q] > csNow.effectiveSq(routeMargin, fn, fe)) continue
-            }
             val st = grid.query(cc + qN[q], ce + qE[q], down, nowMs)
             if (st == CellState.OCCUPIED) {
                 cellClass[cellId] = blocked

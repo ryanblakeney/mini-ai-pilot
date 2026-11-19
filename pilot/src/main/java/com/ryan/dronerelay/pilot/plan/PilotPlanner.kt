@@ -136,11 +136,6 @@ class PilotPlanner(
         CrashEnvelope.invalidateMemo()
         ThinBlobClearance.invalidateMemo()
         val current = RoutePoint(state.north, state.east, state.down)
-        // PLAN-3Db step3: range-growing C-space inflation for COARSE occupied occupancy (see
-        // PlanConfig.cSpaceInflate). Constructed once per cycle at the pose (the query origin).
-        // Live only while the crash envelope is live (the cfg.thinBlobClearance idiom): every
-        // frozen envelope-off suite keeps the exact old fixed-margin code path byte-identically.
-        val cSpace = if (cfg.crashContactM > 0f) cfg.cSpaceExpander(state.north, state.east) else null
 
         // (a) ARRIVE gate first.
         if (hypot((goalN - state.north).toDouble(), (goalE - state.east).toDouble()) <= cfg.arriveGateM) {
@@ -256,7 +251,7 @@ class PilotPlanner(
                 // thin-wall punch-through rejection of 91f0a12 is strictly preserved.
                 for (i in commitIdx + 1 until c.worldPoints.size) {
                     val p = c.worldPoints[i]
-                    if (!CrashEnvelope.pointClear(grid, p.north, p.east, p.down, BUBBLE_MIN_CLEAR_M, nowMs, cfg.cell, cSpace)) {
+                    if (!CrashEnvelope.pointClear(grid, p.north, p.east, p.down, BUBBLE_MIN_CLEAR_M, nowMs, cfg.cell)) {
                         rejCollide++
                         hit = true
                         break
@@ -353,7 +348,7 @@ class PilotPlanner(
             if (cfg.crashContactM > 0f) {
                 if (envelopeChecks >= CONTACT_GATE_TOP_K) continue
                 envelopeChecks++
-                if (!CrashEnvelope.polylineClear(grid, c.worldPoints, cfg.crashContactM, nowMs, cfg.cell, cSpace)) {
+                if (!CrashEnvelope.polylineClear(grid, c.worldPoints, cfg.crashContactM, nowMs, cfg.cell)) {
                     rejContact++
                     continue
                 }
@@ -363,7 +358,7 @@ class PilotPlanner(
                 // pole at 0.60 m — RyanSafeCheck only demands a 0.3 m known-FREE centre corridor,
                 // so the envelope leaked through the backup leg. Same CrashEnvelope semantics
                 // (OCC cell VOLUMES), same sampling convention (polyline points), same counter.
-                if (!CrashEnvelope.polylineClear(grid, backupLine(pc, vn, ve), cfg.crashContactM, nowMs, cfg.cell, cSpace)) {
+                if (!CrashEnvelope.polylineClear(grid, backupLine(pc, vn, ve), cfg.crashContactM, nowMs, cfg.cell)) {
                     rejContact++
                     continue
                 }
