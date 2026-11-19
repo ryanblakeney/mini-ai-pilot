@@ -42,4 +42,28 @@ object SimCodec {
         input.readFully(buf)                        // throws EOFException if the peer dies mid-payload
         return Pair(type, buf)
     }
+
+    // ---- WEAVE-2R D-2: 'C' capture verb (opt-in; the DEFAULT path never touches these) ----
+    /** 'C' command-frame payload asking the bridge to serve its cached SCENE jpeg.
+     *  The request rides the EXISTING 'C' command channel — the frame type itself is not new;
+     *  only the "capture" verb is. With no request sent, wire traffic is byte-identical. */
+    fun captureRequestFrame(): ByteArray = frame('C', captureRequestJson)
+
+    /** The exact request JSON (exposed so tests pin the verb without a socket). */
+    val captureRequestJson: ByteArray
+        get() = "{\"cmd\":\"capture\"}".toByteArray()
+
+    /**
+     * Parse a bridge 'C' capture REPLY payload {t_ms, jpeg_b64} (design D-2). Returns
+     * (bridge t_ms, decoded jpeg bytes) or null for an error/unknown reply (never throws:
+     * a capture reply arriving on a non-capture run must not kill the reader thread).
+     */
+    fun parseCaptureReply(payload: ByteArray): Pair<Long, ByteArray>? = try {
+        val j = org.json.JSONObject(String(payload))
+        val b64 = j.optString("jpeg_b64", "")
+        if (b64.isEmpty()) null
+        else Pair(j.optLong("t_ms", -1L), java.util.Base64.getDecoder().decode(b64))
+    } catch (e: Exception) {
+        null
+    }
 }

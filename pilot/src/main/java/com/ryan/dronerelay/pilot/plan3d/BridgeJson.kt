@@ -9,9 +9,13 @@ import org.json.JSONObject
  * the caller's LOCAL receive time (PILOT-CORE clock rule — the bridge clock is never used).
  */
 
-/** A sampled pose from the P frame's `"true"` block (the perfect-eyes ground truth). */
+/** A sampled pose from the P frame's `"true"` block (the perfect-eyes ground truth).
+ *  `quat` = WEAVE-2R D-2 ADDITIVE ground-truth quaternion w,x,y,z from the bridge
+ *  (get_ground_truth_kinematics); null when the bridge predates the field — every
+ *  pre-WEAVE-2R fixture parses exactly as before (parsePoseTrue only ADDs this read). */
 data class PoseTrue(val tMs: Long, val north: Float, val east: Float, val alt: Float,
-                   val velN: Float, val velE: Float, val velD: Float, val yawDeg: Float) {
+                   val velN: Float, val velE: Float, val velD: Float, val yawDeg: Float,
+                   val quat: DoubleArray? = null) {
     /** NED down (positive down) = -alt. */
     val down: Float get() = -alt
 }
@@ -19,11 +23,15 @@ data class PoseTrue(val tMs: Long, val north: Float, val east: Float, val alt: F
 /** Parse a bridge `P` payload; uses ONLY the `"true"` sub-object. recvMs = local receive time. */
 fun parsePoseTrue(js: String, recvMs: Long): PoseTrue {
     val t = JSONObject(js).getJSONObject("true")
+    val quat = if (t.has("w") && t.has("x") && t.has("y") && t.has("z"))
+        doubleArrayOf(t.getDouble("w"), t.getDouble("x"), t.getDouble("y"), t.getDouble("z"))
+    else null
     return PoseTrue(
         recvMs,
         t.getDouble("n").toFloat(), t.getDouble("e").toFloat(), t.getDouble("alt").toFloat(),
         t.getDouble("vn").toFloat(), t.getDouble("ve").toFloat(), t.getDouble("vd").toFloat(),
         t.getDouble("yaw_deg").toFloat(),
+        quat,
     )
 }
 

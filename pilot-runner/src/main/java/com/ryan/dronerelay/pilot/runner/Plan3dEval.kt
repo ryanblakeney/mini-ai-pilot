@@ -62,7 +62,12 @@ import kotlin.system.exitProcess
  * Usage: Plan3dEval [--seeds 5000-5031,6000-6002] [--sim-host h[:p]] [--scenes <json>]
  *                   [--out-dir plan3d_eval] [--max-s 180] [--plan-contact-m 0.65]
  *                   [--ground-elevation-m 0] [--rays 192] [--lead 0.3] [--dry]
+ *                   [--ig-weight W] [--capture <dir>]
  * Exit 0 even on seed failures (it is an eval); non-zero only for connect/infra failures.
+ * WEAVE-2R: --ig-weight W turns on the soft weaveInformation term (results row gains
+ * ig_weight / weave_active_s / weave_active_pct / ig_ticks); --capture writes the WEAVE-1/CAM-O
+ * bundle per seed under <dir>/plan3d_seed<S>/ (Plan3dCapture). Both are OPT-IN: with neither
+ * flag the runner's wire traffic, stdout and results.json row shape are byte-identical to base.
  */
 
 /** One eval scene (from plan3d_scenes.json). obstacles here are the fallback; the scene_load
@@ -252,6 +257,15 @@ fun main(args: Array<String>) {
         System.err.println("[plan3d] --rays: ${e.message}"); exitProcess(64)
     }
     val leadS = SimpleArgs.float(parsed, "lead", 0.3f)
+    // WEAVE-2R D-1: --ig-weight W (default unset = 0 = base behavior) -> plan3dPlanConfig.
+    val igWeight = try { SimpleArgs.float(parsed, "ig-weight", 0f) } catch (e: IllegalArgumentException) {
+        System.err.println("[plan3d] --ig-weight: ${e.message}"); exitProcess(64)
+    }
+    // WEAVE-2R D-2: --capture <dir> -> WEAVE-1/CAM-O bundle per seed under <dir>/plan3d_seed<S>/
+    val captureRoot = parsed["capture"]?.let { d ->
+        if (d == "true") { System.err.println("[plan3d] --capture requires a directory"); exitProcess(64) }
+        File(d).apply { mkdirs() }
+    }
     val dry = parsed["dry"] == "true"
     val seeds = try {
         if (parsed.containsKey("seeds")) parseSeedSpec(parsed["seeds"]!!) else (5000..5031).toList()
@@ -281,6 +295,9 @@ fun main(args: Array<String>) {
     // ---- reader thread: LOCAL stamps everywhere (PILOT-CORE clock rule) ----
     val latestDepth = AtomicReference<Pair<com.ryan.dronerelay.pilot.map.DepthFrame, Long>?>(null)
     val latestPose = AtomicReference<PoseTrue?>(null)
+    // WEAVE-2R D-2: latest 'C' capture reply (only ever populated when --capture sent one;
+    // the DEFAULT path never requests and the reader's 'C' branch never fires).
+    val latestCapture = AtomicReference<Plan3dCapture.Reply?>(null)
     val flyingSeen = AtomicBoolean(false)
     val sReplies = ConcurrentLinkedQueue<JSONObject>()
     val readerLost = AtomicBoolean(false)
@@ -295,6 +312,9 @@ fun main(args: Array<String>) {
                         'P' -> latestPose.set(parsePoseTrue(String(payload), now))
                         'S' -> sReplies.add(JSONObject(String(payload)))
                         'T' -> if (JSONObject(String(payload)).optBoolean("flying", false)) flyingSeen.set(true)
+                        'C' -> SimCodec.parseCaptureReply(payload)?.let {
+                            latestCapture.set(Plan3dCapture.Reply(it.first, it.second, now))
+                        }
                         else -> Unit   // 'T' telemetry ignored for eval (P.true is richer)
                     }
                 } catch (e: Exception) { System.err.println("[plan3d] bad ${type} frame: ${e.message}") }
@@ -304,7 +324,9 @@ fun main(args: Array<String>) {
     }.apply { isDaemon = true; name = "plan3d-read" }.start()
 
     send('C', """{"cmd":"enable"}""")
-    println("[plan3d] connected ${sim.host}:${sim.port} seeds=${seeds.size} out=${outDir} dry=$dry rays=${gridCfg.raysX}x${gridCfg.raysY} lead_s=$leadS")
+    println("[plan3d] connected ${sim.host}:${sim.port} seeds=${seeds.size} out=${outDir} dry=$dry rays=${gridCfg.raysX}x${gridCfg.raysY} lead_s=$leadS" +
+        (if (igWeight != 0f) " ig_weight=$igWeight" else "") +
+        (if (captureRoot != null) " capture=$captureRoot" else ""))
 
     // wait for a first P so infra problems surface once, not per seed
     val tConn = System.currentTimeMillis()
@@ -324,7 +346,7 @@ fun main(args: Array<String>) {
     for (seed in seeds) {
         val scene = scenes[seed]
         if (scene == null) { println("[seed $seed] SKIP no scene in $scenesPath"); continue }
-        val r = runSeed(seed, scene, send, sink, latestDepth, latestPose, sReplies, readerLost, outDir, maxMs, dry, planContactM, groundElevDownM, gridCfg, leadS)
+        val r = runSeed(seed, scene, send, sink, latestDepth, latestPose, sReplies, readerLost, outDir, maxMs, dry, planContactM, groundElevDownM, gridCfg, leadS, igWeight, captureRoot, latestCapture)
         results.add(r)
         val v = r.getString("verdict")
         counts[v] = (counts[v] ?: 0) + 1
@@ -370,8 +392,13 @@ private fun runSeed(
     sReplies: ConcurrentLinkedQueue<JSONObject>, readerLost: AtomicBoolean,
     outDir: File, maxMs: Long, dry: Boolean, planContactM: Float, groundElevDownM: Float,
     gridCfg: GridConfig, leadS: Float,
+    igWeight: Float, captureRoot: File?,
+    latestCapture: AtomicReference<Plan3dCapture.Reply?>,
 ): JSONObject {
     val row = JSONObject().put("seed", seed)
+    // WEAVE-2R D-1: the per-seed row carries its weight (only when non-default, so the
+    // no-flag results.json row shape stays byte-identical to base).
+    if (igWeight != 0f) row.put("ig_weight", igWeight.toDouble())
     fun done(verdict: String, reason: String, extra: JSONObject.() -> Unit = {}): JSONObject {
         row.put("verdict", verdict).put("reason", reason); extra(row); return row
     }
@@ -524,6 +551,17 @@ private fun runSeed(
     val goalN = p0.north + scene.dGoalM; val goalE = p0.east; val goalD = -CRUISE_ALT_M
     println("[seed $seed] settled P0=(%.2f,%.2f,%.2f) goal=(%.2f,%.2f,%.2f)".format(p0.north, p0.east, p0.alt, goalN, goalE, CRUISE_ALT_M))
 
+    // ---- WEAVE-2R D-2: capture bundle init (opt-in; null unless --capture) ----
+    var capDir: File? = null
+    var capIdx = 0
+    var lastCapReqMs = 0L
+    var lastCapFrame: Plan3dCapture.Reply? = null
+    if (captureRoot != null) {
+        capDir = File(captureRoot, "plan3d_seed$seed").apply { mkdirs() }
+        File(capDir, "frames").mkdirs(); File(capDir, "depths").mkdirs()
+        File(capDir, "poses.tsv").writeText(Plan3dCapture.poseTsvLine(-1L, System.currentTimeMillis() / 1000.0, p0))
+    }
+
     // ---- closed loop ----
     val flightStart = System.currentTimeMillis()
     val writer = FpvlogWriter(File(outDir, "seed$seed.fpvlog.jsonl").path, "plan3d seed $seed", flightStart / 1000.0)
@@ -546,7 +584,7 @@ private fun runSeed(
     // ingest via clearGroundPlane (--ground-elevation-m), so own-column ground cells cannot
     // veto every move at worldPoints[0].
     require(planContactM > 0f) { "plan envelope disabled: crashContactM must be > 0 to keep the collision+backup gates ON (got $planContactM)" }
-    val planCfg = plan3dPlanConfig(planContactM)
+    val planCfg = plan3dPlanConfig(planContactM, igWeight)
     val planner = plan3dPilotPlanner(grid, planCfg) { System.currentTimeMillis() }
     // ---- DIAG gatestamp (t_bd5a3add): pin whether the crash-contact gates are REALLY ON in the
     // live path. cfg_crashContactM is read back from planCfg — the ACTUAL PlanConfig instance
@@ -580,6 +618,11 @@ private fun runSeed(
     // factory for both), so the astar=NN diag columns reflect the REAL inflated search. ----
     val diagAstar = RyanAstar(planCfg)
     var planTicks = 0
+    // WEAVE-2R D-1 per-seed counters (only counted while the term is live):
+    //   weaveTicks = plan ticks whose COMMITTED primitive had |spec.right| > 0.05 m/s
+    //   igTicks    = plan ticks whose committed IG was > 0
+    var weaveTicks = 0
+    var igTicks = 0
     var lastAstarMs = -10_000L
     val safety = SafetyLayer(SafetyConfig())
     // Eval knob: widen the no-progress window 25 s -> 40 s. The LOOK sweep completes ~18.4 s
@@ -657,6 +700,13 @@ private fun runSeed(
                 val t0 = System.nanoTime()
                 val outp = planner.planDetailed(pred, goalN, goalE, goalD, now)
                 planSamples.add((System.nanoTime() - t0) / 1_000_000)
+                // WEAVE-2R D-1 per-tick weave/ig accounting (zero cost when the term is off).
+                var weaveTick = false
+                if (planCfg.wWeaveIg != 0f) {
+                    weaveTick = (outp.chosenSpec?.right ?: 0f).let { it > 0.05f || it < -0.05f }
+                    if (weaveTick) weaveTicks++
+                    if (planner.lastCommittedIg > 0f) igTicks++
+                }
                 lastBehavior = outp.behavior; lastTag = outp.tag
                 // ---- E: GT violation detector — TRUE clearances of the COMMITTED polylines
                 // (chosen + backup, FULL extent, not just the commit slice) vs the TRUE boxes.
@@ -772,7 +822,10 @@ private fun runSeed(
                         lastTag + " b=" + lastBehavior +
                         " cmd=(%.2f,%.2f,%.2f)".format(lastCmd.fwd, lastCmd.right, lastCmd.down) +
                         (if (altFloorActive) " alt_floor" else "") +
-                        (if (altCeilActive) " alt_ceil" else ""),
+                        (if (altCeilActive) " alt_ceil" else "") +
+                        // WEAVE-2R D-1: fpvlog weave/ig columns only while the term is live.
+                        (if (planCfg.wWeaveIg != 0f) " weave=" + (if (weaveTick) 1 else 0) +
+                            " ig=%.3f".format(planner.lastCommittedIg) else ""),
                         outp.chosen?.let { fitPts(it) }, outp.backup?.let { fitPts(it) },
                         outp.candidates.take(8).map { fitPts(it) },
                     )
@@ -782,6 +835,26 @@ private fun runSeed(
                             doubleArrayOf(p.north.toDouble(), p.east.toDouble(), p.down.toDouble()), q, null,
                             "log_degraded: ${e.message}")
                     } catch (_: Exception) { }
+                }
+            }
+        }
+        // ---- WEAVE-2R D-2 --capture: request the bridge-cached SCENE jpeg at <= 5 Hz and
+        // persist each NEW reply as one bundle tick (jpg + the matching latest 'D' depth +
+        // freshest pose). Requests ride the EXISTING 'C' command channel; no capture reply
+        // ever arrives unless we ask. ----
+        if (capDir != null) {
+            if (now - lastCapReqMs >= 200) {
+                lastCapReqMs = now
+                send('C', SimCodec.captureRequestJson.decodeToString())
+            }
+            val cap = latestCapture.get()
+            if (cap != null && cap !== lastCapFrame) {
+                lastCapFrame = cap
+                val dep = latestDepth.get()
+                val posNow = latestPose.get() ?: p
+                if (dep != null && posNow != null) {
+                    Plan3dCapture.writeFrame(capDir, capIdx, cap, dep.first, posNow)
+                    capIdx++
                 }
             }
         }
@@ -860,6 +933,20 @@ private fun runSeed(
         .put("final_e", num(fin?.east?.toDouble() ?: Double.NaN))
         .put("final_alt", num(fin?.alt?.toDouble() ?: Double.NaN))
         .put("plan_ms_samples", JSONArray(planSamples))
+    // ---- WEAVE-2R result row extras (gated so the no-flag row shape is byte-identical) ----
+    if (igWeight != 0f) {
+        val weavePct = if (planTicks > 0) weaveTicks * 100.0 / planTicks else 0.0
+        row.put("weave_active_s", round2(weavePct * tS / 100.0))
+            .put("weave_active_pct", round2(weavePct))
+            .put("ig_ticks", igTicks)
+    }
+    if (capDir != null) {
+        // leg_end_frame = last captured frame when the route leg ended in arrival (design D-2);
+        // -1 when the verdict is not arrived (band leg not defined).
+        val legEnd = if (verdict == "arrived") capIdx - 1 else -1
+        Plan3dCapture.writeMeta(capDir, seed, igWeight, capIdx, legEnd, verdict, scene.obstacles)
+        row.put("capture_frames", capIdx)
+    }
     return row
 }
 

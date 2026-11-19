@@ -112,7 +112,7 @@ fun simStall(nowMs: Long, lastPoseChangeMs: Long, stallMs: Long = 10_000L): Bool
  * site, unit-tested) is what makes a later silent override to 0f impossible: the runner asserts
  * at startup that the value it hands PilotPlanner is the value it asked for.
  */
-fun plan3dPlanConfig(planContactM: Float = 0.35f): PlanConfig = PlanConfig(
+fun plan3dPlanConfig(planContactM: Float = 0.35f, wWeaveIg: Float = 0f): PlanConfig = PlanConfig(
     lookTimeoutS = 4.0f, stuckTimeoutS = 16.0f, lookYawRateDps = 25.0f,
     crashContactM = planContactM,
     // FIX 11b (t_bd5a3add smoke23 D1): twin-actuation floor — Blocks deadzones sub-0.35 m/s
@@ -124,6 +124,8 @@ fun plan3dPlanConfig(planContactM: Float = 0.35f): PlanConfig = PlanConfig(
     // wall pins the plain PlanConfig() semantics (see PlanConfig.backupPerSampleGrace), so the
     // arm is opted in HERE rather than by default.
     backupPerSampleGrace = true,
+    // WEAVE-2R D-1: --ig-weight W lands here. DEFAULT 0f = term OFF = base behavior.
+    wWeaveIg = wWeaveIg,
 )
 
 /**
