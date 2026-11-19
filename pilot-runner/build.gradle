@@ -25,6 +25,15 @@ tasks.register('plan3dEval', JavaExec) {
     args = (project.findProperty('plan3dArgs') ?: '').toString().split(/\s+/).findAll { it }
 }
 
+// FOL-1 follow eval: gradle :pilot-runner:planFollowEval -PplanFollowArgs="--seeds 5000 --out-dir /tmp/x"
+tasks.register('planFollowEval', JavaExec) {
+    group = 'application'
+    description = 'FOL-1 follow-with-avoidance closed-loop eval (bridge target -> carrot -> pilot -> sim)'
+    mainClass = 'com.ryan.dronerelay.pilot.runner.PlanFollowEvalKt'
+    classpath = sourceSets.main.runtimeClasspath
+    args = (project.findProperty('planFollowArgs') ?: '').toString().split(/\s+/).findAll { it }
+}
+
 // ship the runner at the repo-root build/ so tools/run_headless_step0.sh has one stable path
 tasks.named('installDist') {
     destinationDir = new File(rootProject.buildDir, 'install/pilot-runner')

@@ -205,7 +205,23 @@ data class PlanConfig(
     val wVisibility: Float = 0.0f,
     // --- logging / limits ---
     val maxCandidates: Int = 8,                  // fpvlog 'c' list cap
-    val maxPathPoints: Int = 32                  // fpvlog polyline cap
+    val maxPathPoints: Int = 32,                 // fpvlog polyline cap
+    // --- FOL-1 follow / camera visibility (FOL1: every default preserves current behaviour —
+    //     the visibility term is gated by wVisibility == 0f at the PilotPlanner call site, and
+    //     nothing else reads these fields unless the weight is raised or the FOL-1 runner wires
+    //     them, so the frozen PLAN-3Da wall sees none of this) ---
+    val hfovDeg: Float = 67f,                    // camera horizontal FOV (deg) — visibility() cone; 448x252 bridge rig
+    val camPitchDeg: Float = -15f,               // gimbal pitch (deg, negative = DOWN); the FOL-1 runner overrides it with the live D-frame cam_pitch_deg
+    val followLosRangeM: Float = 6.5f,           // max camera->goal ray length for the visibility LOS fraction
+    val followStandoffM: Float = 5f,             // carrot standoff BEHIND the follow target (runner followCarrot)
+    /**
+     * Carrot lead-trust scale: the runner predicts  pred = target + vel * targetLeadS * followSpeedScale
+     * before subtracting the standoff. The walking target is ~1 m/s while the drone speed cap is
+     * 1.5 m/s; trusting the FULL target velocity in the lead makes the carrot sprint ahead of what
+     * the drone can hold, so the plan chases a phantom. Trusting followSpeedScale of the measured
+     * target velocity keeps the carrot inside the achievable standoff band (4..6 m). Default 0.6.
+     */
+    val followSpeedScale: Float = 0.6f
 )
 
 /** One planning cycle result (PlanOutput maps onto the frozen fpvlog `paths` record). */

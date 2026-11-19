@@ -278,12 +278,23 @@ class PilotPlanner(
                 freeOk = false; break
             }
             if (!freeOk) { rejFree++; continue }
+            // FOL-1: camera visibility of the GOAL from the CANDIDATE endpoint, evaluated at the
+            // candidate's predicted END yaw (spec.yawRate over the primitive horizon, added to the
+            // state yaw). wVisibility default 0f keeps the frozen PLAN-3Da wall byte-identical:
+            // the term is exactly `0f * 0f` there (the stub contract) and the cone+LOS march is
+            // skipped entirely when the weight is zero, so route-mode scoring and hot path are
+            // untouched at defaults.
+            val visScore = if (cfg.wVisibility != 0f)
+                visibility(grid, c.worldPoints.last(), state.yawDeg + c.spec.yawRate * cfg.horizonS,
+                    RoutePoint(goalN, goalE, goalD), FollowCam(cfg.hfovDeg, cfg.camPitchDeg),
+                    cfg.followLosRangeM, nowMs)
+            else 0f
             val s = cfg.wProgress * progress(c.worldPoints, current, carrot) +
                 cfg.wClearance * clearance(grid, c.worldPoints, state.yawDeg, nowMs) +
                 cfg.wLookWhereYouFly * lookWhereYouFly(c.spec, grid, current, state.yawDeg, nowMs) +
                 cfg.wSmoothness * smoothness(c.spec, lastSpec, cfg) +
                 cfg.wInformation * information(grid, current, state.yawDeg, RoutePoint(goalN, goalE, goalD), nowMs) +
-                cfg.wVisibility * visibility(grid, current, state.yawDeg, RoutePoint(goalN, goalE, goalD), nowMs)
+                cfg.wVisibility * visScore
             scored.add(c to s)
         }
 
