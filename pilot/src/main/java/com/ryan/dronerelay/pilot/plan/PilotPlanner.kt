@@ -583,6 +583,19 @@ class PilotPlanner(
         // FIX 17: additive diag suffix — escape-mode cycles report their escape-pass count even on
         // a stall (which samples got rescued by the non-approach rule before other gates killed them).
         val escDiag = if (thinEscMode) " thin_esc=$thinEscPasses" else ""
+        // PLAN-3Db step 5 (t_2875e54f): the STUCK-SLIDE ESCAPE (see PlanConfig.stuck5SlideEscape).
+        // Flag-gated: OFF (default) falls through to the frozen brake-to-hover branch untouched.
+        // ON and the behaviour is LOOK or STUCK (the stall already aged past the look window —
+        // LOOK-first, PLAN-3Da discipline): attempt one short, slow, goal-monotone slide that the
+        // backup checker signs. The step-2d forensics: 18/18 stuck seeds froze with the nearest
+        // mapped OCC cell 1.13-3.66 m away (gt_min ≥ 1.1 m) because every long primitive's cell
+        // list / crash envelope / thin-smear arm hit obstacles no primitive ever reached the gap
+        // of; the slide certifies only what those 1.1-3.7 m of clean space prove: nothing known is
+        // within 0.3 m of the slide or its braking line, and backup signs the stop corridor.
+        if (cfg.stuck5SlideEscape && (behavior == Behavior.LOOK || behavior == Behavior.STUCK)) {
+            stuck5Slide(current, RoutePoint(goalN, goalE, goalD), distGoalNow, distAnchorNow,
+                nowMs, poseRingFog, perSampleGraceOn, state.yawDeg, loggedCandidates)?.let { return it }
+        }
         return when (behavior) {
             Behavior.LOOK -> PlanOutput(VelCmd(0f, 0f, 0f, cfg.lookYawRateDps), Behavior.LOOK, null, null,
                 loggedCandidates, "look: yaw-scan +${cfg.lookYawRateDps} deg/s, $noSafe$escDiag")
@@ -701,6 +714,85 @@ class PilotPlanner(
         if (horizDist(endpoint, goal) >= lastEscapeEndGoalM - 1e-3f) return false
         val s = lastEscapeStart
         if (s != null && horizDist(endpoint, s) < ESCAPE_RETRACE_M) return false
+        return true
+    }
+
+    /**
+     * PLAN-3Db step 5 (t_2875e54f): one attempt at the STUCK-SLIDE escape (contract documented at
+     * PlanConfig.stuck5SlideEscape). Returns the committed PlanOutput when a slide passes every
+     * gate, null otherwise (caller keeps the frozen brake-to-hover branch). Directions: goal
+     * bearing first, then +-30/60/90 deg; lengths 1.0 m then 0.6 m. Every accepted slide endpoint
+     * improves the horizontal goal distance by >= ESC5_MIN_PROGRESS_M, which makes consecutive
+     * escapes goal-monotone — the FIX 8 oscillation class is impossible by construction, so the
+     * escape deliberately does NOT consult lastEscapeBrg/lastEscapeMs anti-osc state.
+     */
+    private fun stuck5Slide(current: RoutePoint, goal: RoutePoint, distGoalNow: Float,
+                            distAnchorNow: Float, nowMs: Long, poseRingFog: Boolean,
+                            perSampleGraceOn: Boolean, yawDeg: Float,
+                            logged: List<List<RoutePoint>>): PlanOutput? {
+        val gN = goal.north - current.north; val gE = goal.east - current.east
+        if (hypot(gN.toDouble(), gE.toDouble()) < 1e-3) return null
+        val brg0 = atan2(gE.toDouble(), gN.toDouble())
+        for (len in ESC5_LENGTHS_M) for (offDeg in ESC5_OFFSET_DEG) {
+            val b = brg0 + Math.toRadians(offDeg.toDouble())
+            val ux = cos(b).toFloat(); val ue = sin(b).toFloat()
+            val end = RoutePoint(current.north + len * ux, current.east + len * ue, current.down)
+            if (distGoalNow - horizDist(end, goal) < ESC5_MIN_PROGRESS_M) continue
+            val vn = ESC5_SPEED_MPS * ux; val ve = ESC5_SPEED_MPS * ue
+            val slide = slidePolyline(current, end, len)
+            val brake = backupLine(end, vn, ve)
+            if (!esc5CorridorClear(slide, brake, nowMs)) continue
+            // the frozen backup contract (same trio of arms the normal commit loop uses):
+            val backupOk = backup.backupSafe(grid, end.north, end.east, end.down, vn, ve, 0f, nowMs) ||
+                (poseRingFog && backupSafePoseGraced(end, vn, ve, current.north, current.east, current.down, nowMs)) ||
+                (perSampleGraceOn && backupSafePerSampleGraced(end, vn, ve, current.north, current.east, current.down, nowMs))
+            if (!backupOk) continue
+            // commit — bookkeeping identical to the progressed commit arm: this commit IS progress.
+            hasStallRefs = true
+            stallRefGoalM = distGoalNow
+            stallRefAnchorM = if (distAnchorNow <= CARROT_REACH_M) {
+                carrotAnchor = nextAnchor(route, current)
+                if (carrotAnchor != null) horizDist(current, carrotAnchor!!) else Float.MAX_VALUE
+            } else stallRefAnchorM
+            behavior = Behavior.CRUISE
+            stallSinceMs = null; lookSinceMs = null
+            val (bf, br, bd) = Geo.nedToBody(vn, ve, 0f, yawDeg)
+            return PlanOutput(
+                cmd = VelCmd(bf, br, bd, 0f),
+                behavior = Behavior.CRUISE,
+                chosen = cap(slide),
+                backup = cap(brake),
+                candidates = logged,
+                tag = "stuck5-escape: certified slide %.2f m v=%.2f off_goal=%+d end_d_goal=%.2f"
+                    .format(len, ESC5_SPEED_MPS, offDeg, horizDist(end, goal)),
+            )
+        }
+        return null
+    }
+
+    /** Slide polyline: pose -> endpoint sampled every ESC5_SAMPLE_M (endpoint included). */
+    private fun slidePolyline(from: RoutePoint, to: RoutePoint, len: Float): List<RoutePoint> {
+        val steps = (len / ESC5_SAMPLE_M).toInt().coerceAtLeast(1)
+        val out = ArrayList<RoutePoint>(steps + 1)
+        for (i in 0..steps) {
+            val t = len * i / steps
+            out.add(RoutePoint(from.north + (to.north - from.north) / len * t,
+                from.east + (to.east - from.east) / len * t, from.down))
+        }
+        return out
+    }
+
+    /**
+     * Escape corridor: every slide + braking-line sample keeps ESC5_CLEAR_M from OCC cell VOLUMES
+     * (CrashEnvelope.pointClear — the exact test) and the pair passes the hostile-fog veto at that
+     * radius (fog touching known obstacles stays impassable — the FIX 3 crash class is NOT
+     * waived, only the wide envelope/thin-smear margins are).
+     */
+    private fun esc5CorridorClear(slide: List<RoutePoint>, brake: List<RoutePoint>, nowMs: Long): Boolean {
+        for (p in slide) if (!CrashEnvelope.pointClear(grid, p.north, p.east, p.down, ESC5_CLEAR_M, nowMs, cfg.cell)) return false
+        for (p in brake) if (!CrashEnvelope.pointClear(grid, p.north, p.east, p.down, ESC5_CLEAR_M, nowMs, cfg.cell)) return false
+        if (!CrashEnvelope.polylineHostileFogClear(grid, slide, ESC5_CLEAR_M, nowMs, cfg.cell, ESC5_CLEAR_M)) return false
+        if (!CrashEnvelope.polylineHostileFogClear(grid, brake, ESC5_CLEAR_M, nowMs, cfg.cell, ESC5_CLEAR_M)) return false
         return true
     }
 
@@ -941,6 +1033,19 @@ class PilotPlanner(
         const val SAMPLE_CLEAN = 0
         const val SAMPLE_GRACED = 1
         const val SAMPLE_FATAL = 2
+        /**
+         * PLAN-3Db step 5 (t_2875e54f): STUCK-SLIDE escape constants (contract at
+         * PlanConfig.stuck5SlideEscape). Speed = the twin-actuation floor (commitSpeedFloorMps
+         * pin from FIX 11b: sub-0.35 m/s commands physically never actuate on the Blocks twin).
+         */
+        const val ESC5_SPEED_MPS = 0.4f
+        val ESC5_LENGTHS_M = floatArrayOf(1.0f, 0.6f)
+        val ESC5_OFFSET_DEG = intArrayOf(0, -30, 30, -60, 60, -90, 90)
+        /** Every escape commit must cut this from the goal distance (= STALL_PROGRESS_M). */
+        const val ESC5_MIN_PROGRESS_M = 0.3f
+        /** Known-obstacle clearance on slide + braking line (= brakingCheckRadius). */
+        const val ESC5_CLEAR_M = 0.30f
+        const val ESC5_SAMPLE_M = 0.25f
         /**
          * Round-6 envelope gate: every motion survivor is envelope-checked until one commits
          * (survivors <= 135 primitives, so this cap is never binding — measured worst case

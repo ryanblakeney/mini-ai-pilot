@@ -43,6 +43,34 @@ data class PlanConfig(
      * un-minned d_see_m / v_sense_mps values into results.json.
      */
     val senseSpeedCapMps: Float? = null,
+    /**
+     * PLAN-3Db step 5 (t_2875e54f): STUCK-SLIDE ESCAPE. The step-2d eval forensics (18/18 stuck
+     * seeds of the 5000-5031 subset) show the freeze class: at the stall pose the FINE MAP has no
+     * OCCUPIED cell within 1.13-3.66 m of the pose (gt_min ≥ 1.1 m — no real contact either), yet
+     * every one of the 135 primitives dies on the long-reach margins — the 0.5 m inflated cell
+     * list (pathMargin), the 0.65 m crash envelope, and the 1.10 m thin-blob smear measured out
+     * along the ~1-3 m primitive polylines — plus the speed-cap collapse around fog. The drone
+     * hovers in LOOK/STUCK until the verdict closes it. When true and the behaviour is LOOK or
+     * STUCK, the planner commits ONE short goal-improving slide: 0.4 m/s (the twin-actuation
+     * floor), length 1.0 m else 0.6 m, bearings goal-relative 0/±30/±60/±90, gated on:
+     *  - the slide polyline AND its braking line keep ESC5_CLEAR_M (0.30 m — the same radius the
+     *    frozen backup contract itself uses, brakingCheckRadius) from OCCUPIED cell VOLUMES and
+     *    pass the hostile-fog veto at that radius (NO thin-blob smear / envelope margins — the whole
+     *    point: those are what freeze the drone in provably-obstacle-free space);
+     *  - the actual backup checker signs the braking corridor (raw backupSafe or the same
+     *    pose-ring / per-sample grace arms the frozen commit gate applies — UNKNOWN is never
+     *    graced beyond them);
+     *  - the endpoint strictly improves the horizontal goal distance by ESC5_MIN_PROGRESS_M (0.3),
+     *    so consecutive escapes are goal-monotone and cannot oscillate (FIX 8 class impossible
+     *    by construction); the commit bookkeeping is the progressed arm (stall clock resets,
+     *    behaviour CRUISE) — re-acquiring goal progress is the deliverable.
+     * Honest residual risk: the slide replaces the 0.65/1.10 m certified envelope with the 0.30 m
+     * known-obstacle check over ≤1.2 m of travel at 0.4 m/s, so an UNMAPPED thin hazard directly
+     * toward the goal is only covered by fresh camera evidence; it fires exclusively where the
+     * alternative is a guaranteed stuck verdict. OFF (default) = byte-identical frozen behaviour;
+     * the eval runner arms it with --stuck5 true.
+     */
+    val stuck5SlideEscape: Boolean = false,
     // --- planning horizons ---
     val carrotM: Float = 5.0f,                   // carrot distance along the route
     val commitSliceS: Float = 0.5f,              // known-free hard rule window

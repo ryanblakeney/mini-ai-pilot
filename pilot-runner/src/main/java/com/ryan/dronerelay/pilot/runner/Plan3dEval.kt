@@ -62,7 +62,8 @@ import kotlin.system.exitProcess
  *
  * Usage: Plan3dEval [--seeds 5000-5031,6000-6002] [--sim-host h[:p]] [--scenes <json>]
  *                   [--out-dir plan3d_eval] [--max-s 180] [--plan-contact-m 0.65]
- *                   [--ground-elevation-m 0] [--rays 192] [--lead 0.3] [--dry]
+ *                   [--ground-elevation-m 0] [--rays 192] [--lead 0.3] [--sense-speed true]
+ *                   [--stuck5 true] [--dry]
  * Exit 0 even on seed failures (it is an eval); non-zero only for connect/infra failures.
  */
 
@@ -266,6 +267,13 @@ fun main(args: Array<String>) {
     }
     val senseDSeeM = senseFxPx * 0.05f / 3.0f
     val senseCapMps = if (senseSpeedOn) senseSpeedCapMps(senseFxPx, latencyS = 0.8f, brakeAccel = 2.0f) else null
+    // PLAN-3Db step 5 (t_2875e54f): the stuck-slide escape. --stuck5 true (default OFF: the
+    // planner behaves exactly as before step 5) arms PlanConfig.stuck5SlideEscape — when the
+    // behaviour is LOOK/STUCK, commit one short slow goal-improving slide certified by the backup
+    // checker with nothing known OCCUPIED within 0.3 m of the slide or its braking line (see
+    // PlanConfig.stuck5SlideEscape for the step-2d forensic rationale and the honest risk note).
+    // Logged as stuck5=true into every seed's results.json row whenever the flag is ON.
+    val stuck5On = parsed["stuck5"] == "true"
     val dry = parsed["dry"] == "true"
     val seeds = try {
         if (parsed.containsKey("seeds")) parseSeedSpec(parsed["seeds"]!!) else (5000..5031).toList()
@@ -319,7 +327,8 @@ fun main(args: Array<String>) {
 
     send('C', """{"cmd":"enable"}""")
     println("[plan3d] connected ${sim.host}:${sim.port} seeds=${seeds.size} out=${outDir} dry=$dry rays=${gridCfg.raysX}x${gridCfg.raysY} lead_s=$leadS" +
-        (if (senseCapMps != null) " sense_speed d_see_m=%.4f v_sense_mps=%.4f fx=%.2f".format(senseDSeeM, senseCapMps, senseFxPx) else ""))
+        (if (senseCapMps != null) " sense_speed d_see_m=%.4f v_sense_mps=%.4f fx=%.2f".format(senseDSeeM, senseCapMps, senseFxPx) else "") +
+        (if (stuck5On) " stuck5=ON" else ""))
 
     // wait for a first P so infra problems surface once, not per seed
     val tConn = System.currentTimeMillis()
@@ -339,12 +348,14 @@ fun main(args: Array<String>) {
     for (seed in seeds) {
         val scene = scenes[seed]
         if (scene == null) { println("[seed $seed] SKIP no scene in $scenesPath"); continue }
-        val r = runSeed(seed, scene, send, sink, latestDepth, latestPose, sReplies, readerLost, outDir, maxMs, dry, planContactM, groundElevDownM, gridCfg, leadS, senseCapMps)
+        val r = runSeed(seed, scene, send, sink, latestDepth, latestPose, sReplies, readerLost, outDir, maxMs, dry, planContactM, groundElevDownM, gridCfg, leadS, senseCapMps, stuck5On)
         // PLAN-3Db step 4: log the UN-MINNED sense-cap values for every seed when the flag is ON
         // (absent entirely when OFF — flag-off results.json stays byte-identical).
         if (senseCapMps != null) {
             r.put("d_see_m", senseDSeeM.toDouble()).put("v_sense_mps", senseCapMps.toDouble())
         }
+        // PLAN-3Db step 5: pin the stuck-slide escape flag into every row when ON (absent OFF).
+        if (stuck5On) r.put("stuck5", true)
         results.add(r)
         val v = r.getString("verdict")
         counts[v] = (counts[v] ?: 0) + 1
@@ -391,6 +402,7 @@ private fun runSeed(
     outDir: File, maxMs: Long, dry: Boolean, planContactM: Float, groundElevDownM: Float,
     gridCfg: GridConfig, leadS: Float,
     senseSpeedCapMps: Float? = null,
+    stuck5SlideEscape: Boolean = false,
 ): JSONObject {
     val row = JSONObject().put("seed", seed)
     fun done(verdict: String, reason: String, extra: JSONObject.() -> Unit = {}): JSONObject {
@@ -567,7 +579,8 @@ private fun runSeed(
     // ingest via clearGroundPlane (--ground-elevation-m), so own-column ground cells cannot
     // veto every move at worldPoints[0].
     require(planContactM > 0f) { "plan envelope disabled: crashContactM must be > 0 to keep the collision+backup gates ON (got $planContactM)" }
-    val planCfg = plan3dPlanConfig(planContactM).copy(senseSpeedCapMps = senseSpeedCapMps)
+    val planCfg = plan3dPlanConfig(planContactM).copy(
+        senseSpeedCapMps = senseSpeedCapMps, stuck5SlideEscape = stuck5SlideEscape)
     val planner = plan3dPilotPlanner(grid, planCfg) { System.currentTimeMillis() }
     // ---- DIAG gatestamp (t_bd5a3add): pin whether the crash-contact gates are REALLY ON in the
     // live path. cfg_crashContactM is read back from planCfg — the ACTUAL PlanConfig instance
