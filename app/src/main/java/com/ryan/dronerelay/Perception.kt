@@ -153,10 +153,16 @@ class DepthEstimator(ctx: Context) {
     @Volatile var keepRaw = false
     private val W = 448; private val H = 252   // multiples of 14, 16:9
     val backend: String
+    /** True when the bundled model is the fine-tuned metric one (output metres); logged by the engine. */
+    val metric: Boolean
     private val data = FloatArray(3 * W * H); private val flat = FloatArray(W * H)   // reused every run
     private val mean = floatArrayOf(0.485f, 0.456f, 0.406f); private val std = floatArrayOf(0.229f, 0.224f, 0.225f)
     init {
-        val bytes = ctx.assets.open("models/depth_anything_v2_small_q.onnx").readBytes()
+        // 0.16.1 (D2-7 prep): an OPTIONAL fine-tuned METRIC model (outputs planar depth in metres, max 20) wins when bundled; absent = the
+        // shipped relative model, exactly as before. Metric output is converted to disparity (1/z) so every consumer is unchanged.
+        val metricBytes = runCatching { ctx.assets.open(DepthOutput.METRIC_ASSET).readBytes() }.getOrNull()
+        metric = metricBytes != null
+        val bytes = metricBytes ?: ctx.assets.open("models/depth_anything_v2_small_q.onnx").readBytes()
         // Plain CPU on purpose: this model is 8-bit quantised, the least-proven path for the XNNPACK trial in OrtPick (a native
         // crash there could not be caught). The two float models (detector, re-id) do run the trial.
         session = env.createSession(bytes, OrtSession.SessionOptions().apply { setIntraOpNumThreads(4) }); backend = "cpu"
@@ -177,6 +183,7 @@ class DepthEstimator(ctx: Context) {
             session.run(mapOf("pixel_values" to t)).use { r ->
                 val d = (r[0].value as Array<Array<FloatArray>>)[0]
                 for (y in 0 until H) System.arraycopy(d[y], 0, flat, y * W, W)
+                if (metric) DepthOutput.metresToDisparity(flat)   // 0.16.1: larger = closer, like the relative model
                 if (keepRaw) lastDisparity = flat.copyOf()
                 val (info, grid) = ObstacleGrid.reduce(flat, W, H, norm, System.currentTimeMillis())
                 lastGrid = grid; lastMs = (System.nanoTime() - t0) / 1_000_000
@@ -248,7 +255,7 @@ class PerceptionEngine(private val ctx: Context, private val onLog: (String) -> 
         Thread({
             var myDet: Detector? = null; var myDepth: DepthEstimator? = null; var myReid: ReIdNet? = null
             try { myDet = Detector(ctx); detector = myDet; onLog("detector loaded") } catch (e: Throwable) { detector = null; onLog("detector FAILED: ${e.message}") }
-            try { myDepth = DepthEstimator(ctx); depth = myDepth; onLog("depth model loaded") } catch (e: Throwable) { depth = null; onLog("depth model unavailable: ${e.message}") }
+            try { myDepth = DepthEstimator(ctx); depth = myDepth; onLog(if (myDepth.metric) "depth model loaded (METRIC fine-tune, metres->1/z)" else "depth model loaded") } catch (e: Throwable) { depth = null; onLog("depth model unavailable: ${e.message}") }
             try { myReid = ReIdNet(ctx); reid = myReid; onLog("re-id model loaded (OSNet x1.0)") } catch (e: Throwable) { reid = null; onLog("re-id model unavailable, colour fallback: ${e.message}") }
             Diag.d("perf", "backends: detector ${detector?.backend ?: "-"} | depth ${depth?.backend ?: "-"} | re-id ${reid?.backend ?: "-"}")
             myDepth?.let { startDepthThread(it) }
@@ -347,4 +354,14 @@ class PerceptionEngine(private val ctx: Context, private val onLog: (String) -> 
 object DepthPacing {
     fun periodMs(thermal: Int): Long = when {
         thermal <= 0 -> 250L; thermal == 1 -> 500L; thermal == 2 -> 1000L; thermal == 3 -> 2500L; else -> Long.MAX_VALUE / 4 }
+}
+
+
+/** 0.16.1 (D2-7 prep): the fine-tuned depth model outputs PLANAR METRIC DEPTH (metres, <= 20); the app's consumers (ObstacleGrid, LiveMapper's
+ *  AffineDepth fit) expect disparity-like output (larger = closer). 1/z makes the affine fit come out a~1, b~0 and its residual a live accuracy check. */
+object DepthOutput {
+    const val METRIC_ASSET = "models/depth_metric.onnx"
+    const val MIN_Z = 0.05f
+    /** In place: metres -> 1/metres (non-finite or <= MIN_Z clamps to 1/MIN_Z). */
+    fun metresToDisparity(a: FloatArray) { for (i in a.indices) { val z = a[i]; a[i] = 1f / (if (z.isFinite() && z > MIN_Z) z else MIN_Z) } }
 }
