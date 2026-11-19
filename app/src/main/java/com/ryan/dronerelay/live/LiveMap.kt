@@ -17,6 +17,9 @@ object LiveMap {
     @Volatile var enabled = true
     /** Settings "World view": drawing only (default OFF). */
     @Volatile var worldView = false
+    /** Settings "Student pilot (shadow)": IMIT-2b student shadow pilot (DEFAULT OFF). Shadow-only — infer output only ever reaches the gate + log. */
+    @Volatile var studentEnabled = false
+        set(v) { field = v; mapper.studentEnabled = v }
     @Volatile var recorder: Recorder? = null
     @Volatile var thermal = 0
     @Volatile var linked = false
@@ -32,7 +35,16 @@ object LiveMap {
     /** The depth thread should run for the live map whenever it can contribute (real aircraft, airborne, not overheating). */
     fun wantsDepth(): Boolean = enabled && linked && flying && thermal < 3
 
-    fun reset() { mapper = LiveMapper(); dispSlot = null; Diag.d("live", "map reset (new link)") }
+    fun reset() { mapper = LiveMapper(studentInfer = mapper.studentInfer).also { it.studentEnabled = studentEnabled }; dispSlot = null; Diag.d("live", "map reset (new link)") }
+
+    /** Toggle from Settings: loads the gitignored student.onnx asset on first enable (tools/fetch_models.sh copies it). Missing model -> mapper logs "model-unavailable" once and disables itself quietly. */
+    fun setStudent(ctx: Context, on: Boolean) {
+        if (on && mapper.studentInfer == null) {
+            val net = StudentNet.tryCreate(ctx)
+            mapper = LiveMapper(studentInfer = net).also { it.studentEnabled = true }
+            Diag.d("live", "student pilot (shadow): " + if (net != null) "model loaded" else "model-unavailable (assets/models/student.onnx — run tools/fetch_models.sh)")
+        } else studentEnabled = on
+    }
 
     fun onTelemetry(t: Telemetry) { linked = true; flying = t.flying; mapper.onTelemetry(t) }
 

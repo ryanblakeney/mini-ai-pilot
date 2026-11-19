@@ -42,6 +42,7 @@ class HudActions(
     val battery: () -> Unit = {},
     val worldView: () -> Unit = {},    // INT-1: World view overlay on/off (default off)
     val liveMap: () -> Unit = {},      // INT-1: live 3-D map pipeline on/off (default on)      // 0.13.20-field: open the battery-optimisation page // 0.13.19-field: "Upload frames on mobile data" toggle (Settings > Display)   // 0.13.18-field: ONE big AUTOPILOT button (real aircraft, airborne) -> chooser -> arm + engage + mode
+    val studentPilot: () -> Unit = {}, // IMIT-2b: student shadow pilot on/off (default off; logs only, never commands)
 )
 
 /** Line icons drawn in code (no drawable resources in this project). All drawn in a 24-unit box. */
@@ -256,6 +257,7 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
     val panelBatteryBtn: Button
     val panelWorldBtn: Button
     val panelLiveBtn: Button
+    val panelStudentBtn: Button
     // --- bottom dock ---
     val dock: LinearLayout
     val leftCol: LinearLayout            // flight group (kept under the old name for the tests)
@@ -479,6 +481,8 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
         panelLiveBtn = flat("Live 3-D map: ON") { actions.liveMap() }
         panelWorldBtn = flat("World view: off") { actions.worldView() }
         col.addView(panelRow(panelLiveBtn, panelWorldBtn))
+        panelStudentBtn = flat("Student pilot (shadow): off") { actions.studentPilot() }
+        col.addView(panelRow(panelStudentBtn))
         col.addView(panelRow(flat("legacy layout") { actions.legacyLayout() }))
         col.addView(header("Diagnostics"))
         visionTv = shade(TextView(ctx), 10f, Color.LTGRAY)

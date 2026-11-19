@@ -144,6 +144,8 @@ class MainActivity : AppCompatActivity() {
         engine.start()
         engine.onDepthRaw = { disp, w, h, t, ms -> LiveMap.onDepth(disp, w, h, t, ms) }     // INT-1 live map: raw relative depth (4 Hz max)
         LiveMap.enabled = prefs.getBoolean("liveMap", true); LiveMap.worldView = prefs.getBoolean("worldView", false); LiveMap.recorder = recorder
+        LiveMap.studentEnabled = prefs.getBoolean("studentPilot", false)   // IMIT-2b: student shadow pilot, DEFAULT OFF
+        if (LiveMap.studentEnabled) LiveMap.setStudent(this, true)          // load the model only when the saved flag is on
 
         if (useFlyLayout) buildFlyHud() else buildLegacyUi()
         if (android.os.Build.VERSION.SDK_INT >= 29) runCatching {
@@ -207,6 +209,8 @@ class MainActivity : AppCompatActivity() {
             battery = { openBatterySettings() },
             worldView = { LiveMap.worldView = !LiveMap.worldView; prefs.edit().putBoolean("worldView", LiveMap.worldView).apply(); worldViewV?.show(LiveMap.worldView); refreshButtons() },
             liveMap = { LiveMap.enabled = !LiveMap.enabled; prefs.edit().putBoolean("liveMap", LiveMap.enabled).apply(); log("live 3-D map: " + if (LiveMap.enabled) "ON" else "off"); refreshButtons() },
+            studentPilot = { val v = !LiveMap.studentEnabled; prefs.edit().putBoolean("studentPilot", v).apply(); LiveMap.setStudent(this, v)
+                log("student pilot (shadow, logs only): " + if (v) "ON" else "off"); refreshButtons() },
             framesMobile = { val v = !Uploads.framesOnMobile(this); prefs.edit().putBoolean("framesMobile", v).apply()
                 log("frame uploads on mobile data: " + if (v) "ON" else "off (Wi-Fi only)"); Uploads.kick(applicationContext); refreshButtons() }
         ))
@@ -618,6 +622,7 @@ class MainActivity : AppCompatActivity() {
         hud?.panelFramesMobileBtn?.text = "Upload frames on mobile data: " + if (Uploads.framesOnMobile(this)) "ON" else "off"
         hud?.panelWorldBtn?.text = "World view: " + if (LiveMap.worldView) "ON" else "off"
         hud?.panelLiveBtn?.text = "Live 3-D map: " + if (LiveMap.enabled) "ON" else "off"
+        hud?.panelStudentBtn?.text = "Student pilot (shadow): " + if (LiveMap.studentEnabled) "ON" else "off"
         hud?.panelBatteryBtn?.text = if (batteryUnrestricted()) "Battery: unrestricted (needed for background flight/uploads)" else "Battery: RESTRICTED - tap to allow background flight/uploads"
         boxesBtn.text = "Boxes: " + if (overlay.showBoxes) "ON" else "off"
         hud?.panelTacBtn?.text = "HUD: " + if (tac?.enabled_ == true) "ON" else "off"
