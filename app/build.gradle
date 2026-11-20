@@ -23,7 +23,7 @@ android {
         minSdk 26
         targetSdk 33
         versionCode Integer.parseInt(new Date().format('yyMMddHH'))
-        versionName "0.16.1-scale"
+        versionName "0.17.0-npu"
         ndk { abiFilters 'arm64-v8a' }
         manifestPlaceholders = [DJI_APP_KEY: appKey]
         multiDexEnabled true
@@ -45,7 +45,11 @@ android {
         }
     }
     packagingOptions {
-        jniLibs { useLegacyPackaging = true }
+        jniLibs {
+            useLegacyPackaging = true
+            // 0.17.0: keep only the Snapdragon 8 Elite (Hexagon V79, Ryan's Fold 7) NPU libraries; other generations fall back to the CPU path anyway
+            excludes += ['**/libQnnHtpV68*.so', '**/libQnnHtpV69*.so', '**/libQnnHtpV73*.so', '**/libQnnHtpV75*.so', '**/libQnnHtpV81*.so', '**/libQnnDsp*.so']
+        }
         doNotStrip "*/*/libdjivideo.so"
         doNotStrip "*/*/libSDKRelativeJNI.so"
         doNotStrip "*/*/libFlyForbid.so"
@@ -76,7 +80,9 @@ dependencies {
     testImplementation 'org.openpnp:opencv:4.9.0-0'
     implementation 'com.dji:dji-sdk:4.18'
     implementation 'org.apache.httpcomponents:httpclient-android:4.3.5.1'
-    implementation 'com.microsoft.onnxruntime:onnxruntime-android:1.20.0'
+    // 0.17.0: ORT with the Qualcomm QNN EP (pulls com.qualcomm.qti:qnn-runtime 2.42.0) so depth runs on the NPU (NpuDepth). Note: this build has NO
+    // XNNPACK and NO NNAPI; OrtPick's XNNPACK trial for the detector/re-id fails inside its try and those stay on the CPU, as before on most runs.
+    implementation 'com.microsoft.onnxruntime:onnxruntime-android-qnn:1.29.0'
     implementation 'org.osmdroid:osmdroid-android:6.1.18'
     testImplementation 'junit:junit:4.13.2'
     testImplementation 'org.json:json:20240303'

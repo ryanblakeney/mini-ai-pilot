@@ -141,10 +141,14 @@ class ReIdNet(ctx: Context) {
     fun close() { try { session.close() } catch (_: Throwable) {} }
 }
 
-/** Depth Anything V2 Small (Apache-2.0, 8-bit quantised) -> relative depth -> 3x5 obstacle grid. Optional: skipped if the model file is absent. */
+/** Depth Anything V2 Small (Apache-2.0) -> relative depth -> 3x5 obstacle grid. Optional: skipped if the model file is absent.
+ *  0.17.0: runs the fp32 model on the NPU (QNN HTP fp16, see [NpuDepth]) when it starts AND agrees with the CPU model; otherwise, and on any
+ *  NPU error later, the 8-bit model on the CPU exactly as before. */
 class DepthEstimator(ctx: Context) {
     private val env = OrtEnvironment.getEnvironment()
-    private val session: OrtSession
+    private var session: OrtSession
+    private val cpuSession: OrtSession
+    @Volatile private var onNpu = false
     private val norm = ObstacleGrid.Norm()
     var lastMs = 0L; private set
     var lastGrid: FloatArray? = null; private set
@@ -163,10 +167,36 @@ class DepthEstimator(ctx: Context) {
         val metricBytes = runCatching { ctx.assets.open(DepthOutput.METRIC_ASSET).readBytes() }.getOrNull()
         metric = metricBytes != null
         val bytes = metricBytes ?: ctx.assets.open("models/depth_anything_v2_small_q.onnx").readBytes()
-        // Plain CPU on purpose: this model is 8-bit quantised, the least-proven path for the XNNPACK trial in OrtPick (a native
-        // crash there could not be caught). The two float models (detector, re-id) do run the trial.
-        session = env.createSession(bytes, OrtSession.SessionOptions().apply { setIntraOpNumThreads(4) }); backend = "cpu"
+        // CPU session: plain CPU on purpose (8-bit model; the XNNPACK trial in OrtPick is not used for it). Always created: it is the fallback.
+        cpuSession = env.createSession(bytes, OrtSession.SessionOptions().apply { setIntraOpNumThreads(4) })
+        // NPU (0.17.0): only for the relative model; the fp32 448x252 export must be bundled.
+        var npu: OrtSession? = null; var note = ""; var createMs = 0L; var cached = false; var sanityR = Double.NaN
+        val fp32 = if (metric) null else runCatching { ctx.assets.open(NpuDepth.FP32_ASSET).readBytes() }.getOrNull()
+        if (fp32 != null) {
+            try {
+                android.system.Os.setenv("ADSP_LIBRARY_PATH", NpuDepth.adspLibraryPath(ctx.applicationInfo.nativeLibraryDir), true)
+                val cache = NpuDepth.cacheFile(ctx.filesDir, fp32, env.version)
+                val t0 = System.nanoTime()
+                if (cache.exists()) npu = try { env.createSession(cache.absolutePath, npuOptions(null)) } catch (e: Throwable) { cache.delete(); null }
+                cached = npu != null
+                if (npu == null) npu = env.createSession(fp32, npuOptions(cache))           // compiles (5-8 s once) and writes the cache
+                createMs = (System.nanoTime() - t0) / 1_000_000
+                val x = NpuDepth.sanityInput(3 * W * H)
+                sanityR = NpuDepth.pearson(runRaw(cpuSession, x), runRaw(npu!!, x))
+            } catch (e: Throwable) { note = "npu failed: ${e.javaClass.simpleName}: ${e.message?.take(160)}"; runCatching { npu?.close() }; npu = null }
+        } else note = if (metric) "metric model: cpu" else "no fp32 model bundled"
+        val choice = NpuDepth.choose(fp32 != null, metric, npu != null, sanityR)
+        if (choice == NpuDepth.Choice.NPU) { session = npu!!; onNpu = true; backend = "npu-qnn-fp16 (create ${createMs} ms, ${if (cached) "cached graph" else "compiled+cached"}, sanity r=${"%.4f".format(sanityR)})" }
+        else { runCatching { npu?.close() }; session = cpuSession; backend = "cpu" + (if (npu != null) " (npu sanity r=${"%.4f".format(sanityR)} < ${NpuDepth.MIN_SANITY_R})" else if (note.isNotEmpty()) " ($note)" else "") }
     }
+
+    private fun npuOptions(cacheWrite: java.io.File?) = OrtSession.SessionOptions().apply {
+        NpuDepth.sessionConfig(cacheWrite).forEach { (k, v) -> addConfigEntry(k, v) }
+        addQnn(NpuDepth.qnnOptions)
+    }
+    private fun runRaw(s: OrtSession, x: FloatArray): FloatArray =
+        OnnxTensor.createTensor(env, FloatBuffer.wrap(x), longArrayOf(1, 3, H.toLong(), W.toLong())).use { t -> s.run(mapOf("pixel_values" to t)).use { r ->
+            val fb = (r[0] as OnnxTensor).floatBuffer; val o = FloatArray(fb.remaining()); fb.get(o); o } }
 
     fun run(f: RgbFrame): ObstacleInfo {
         val t0 = System.nanoTime()
@@ -180,7 +210,14 @@ class DepthEstimator(ctx: Context) {
                 data[2 * plane + i] = ((p and 0xFF) / 255f - mean[2]) / std[2]
             } }
         OnnxTensor.createTensor(env, FloatBuffer.wrap(data), longArrayOf(1, 3, H.toLong(), W.toLong())).use { t ->
-            session.run(mapOf("pixel_values" to t)).use { r ->
+            val res = try { session.run(mapOf("pixel_values" to t)) } catch (e: Throwable) {
+                if (!onNpu) throw e
+                // NPU error in flight: switch to the CPU model for good, log it, and run this frame there
+                Diag.d("perf", "depth NPU error, falling back to CPU for the rest of the session: ${e.javaClass.simpleName}: ${e.message?.take(160)}")
+                onNpu = false; val old = session; session = cpuSession; runCatching { old.close() }
+                session.run(mapOf("pixel_values" to t))
+            }
+            res.use { r ->
                 val d = (r[0].value as Array<Array<FloatArray>>)[0]
                 for (y in 0 until H) System.arraycopy(d[y], 0, flat, y * W, W)
                 if (metric) DepthOutput.metresToDisparity(flat)   // 0.16.1: larger = closer, like the relative model
@@ -191,7 +228,7 @@ class DepthEstimator(ctx: Context) {
             }
         }
     }
-    fun close() { try { session.close() } catch (_: Throwable) {} }
+    fun close() { try { session.close() } catch (_: Throwable) {}; if (session !== cpuSession) try { cpuSession.close() } catch (_: Throwable) {} }
 }
 
 /**

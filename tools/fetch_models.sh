@@ -14,3 +14,7 @@ curl -L -o depth_anything_v2_small_q.onnx https://huggingface.co/onnx-community/
   echo "53cb9f42394254105fcb1cc786f6c1b2fb1b06ef0c4cc1ea7112feaea2888515  dl/osnet_ms_d_c.pth.tar" | sha256sum -c - || { echo "CHECKSUM FAILED dl/osnet_ms_d_c.pth.tar — upstream changed or file tampered; delete the dl/ copy and update the pin" >&2; exit 1; }
   "${REID_PY:-$HOME/.venvs/pilot/bin/python}" export_any.py osnet osnet_x1_0 dl/osnet_ms_d_c.pth.tar osnet_x1_0_msdc.onnx
   cp osnet_x1_0_msdc.onnx ../../app/src/main/assets/models/ )
+# 0.17.0 NPU depth: fp32 448x252 fixed-shape export of the SAME Depth Anything V2 Small weights (Apache-2.0, depth-anything/Depth-Anything-V2-Small)
+# for the Qualcomm NPU (NpuDepth). Needs the official repo code + weights; see tools/depth_npu/README.md. Output Pearson r vs the int8 model >= 0.999.
+( cd "$(dirname "$0")/depth_npu" 2>/dev/null || cd ../../../../../tools/depth_npu
+  "${DEPTH_PY:-$HOME/.venvs/pilot/bin/python}" export_rel.py && cp dav2s_rel_448x252_fp32.onnx ../../app/src/main/assets/models/ )
