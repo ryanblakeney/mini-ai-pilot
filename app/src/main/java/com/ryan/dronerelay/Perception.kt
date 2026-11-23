@@ -231,6 +231,11 @@ class PerceptionEngine(private val ctx: Context, private val onLog: (String) -> 
     @Volatile var obstacle: ObstacleInfo? = null; private set
     @Volatile var lastDetMs = 0L; private set
     @Volatile var lastDepthMs = 0L; private set
+    /** FIELD TEST plumbing: model rates (EMA-ish, refreshed where the perf line is computed) + last depth grid. */
+    @Volatile var detectFps = 0f; private set
+    @Volatile var depthFps = 0f; private set
+    @Volatile var lastDepthGrid: FloatArray? = null; private set
+    val depthModelPresent: Boolean get() = depth != null
     private var frames = 0; private var fpsT0 = 0L; private var fps = 0f
 
     fun submit(f: RgbFrame) { latest = f }
@@ -300,7 +305,7 @@ class PerceptionEngine(private val ctx: Context, private val onLog: (String) -> 
                     frames++
                     val now = System.currentTimeMillis()
                     if (fpsT0 == 0L) fpsT0 = now
-                    if (now - fpsT0 >= 2000) { fps = frames * 1000f / (now - fpsT0); frames = 0; fpsT0 = now }
+                    if (now - fpsT0 >= 2000) { fps = frames * 1000f / (now - fpsT0); frames = 0; fpsT0 = now; detectFps = fps }
                     onResult(tracks, dets, obstacle, "vision %.1f fps  det %d ms  depth %d ms  re-id %s".format(fps, lastDetMs, lastDepthMs, if (reid != null) "$lastReidMs ms" else "colour"))
                 } catch (e: Throwable) { onLog("perception error: ${e.javaClass.simpleName}: ${e.message}"); Thread.sleep(500) }
             }
@@ -314,14 +319,18 @@ class PerceptionEngine(private val ctx: Context, private val onLog: (String) -> 
     private fun startDepthThread(d: DepthEstimator) {
         Thread({
             var last: RgbFrame? = null
+            var prevDoneMs = 0L
             try {
             while (running) {
                 val f = depthFrame
                 if (!depthEnabled || f == null || f === last) { try { Thread.sleep(25) } catch (_: InterruptedException) {}; continue }
                 last = f
                 val t0 = System.currentTimeMillis()
-                try { obstacle = d.run(f); lastDepthMs = d.lastMs } catch (e: Throwable) { onLog("depth error: ${e.javaClass.simpleName}: ${e.message}"); Thread.sleep(500) }
-                val spent = System.currentTimeMillis() - t0
+                try { obstacle = d.run(f); lastDepthMs = d.lastMs; lastDepthGrid = d.lastGrid } catch (e: Throwable) { onLog("depth error: ${e.javaClass.simpleName}: ${e.message}"); Thread.sleep(500) }
+                val now = System.currentTimeMillis()
+                if (prevDoneMs != 0L && now > prevDoneMs) depthFps = depthFps * 0.5f + (1000f / (now - prevDoneMs)) * 0.5f
+                prevDoneMs = now
+                val spent = now - t0
                 if (spent < 250) try { Thread.sleep(250 - spent) } catch (_: InterruptedException) {}
             }
             } finally { try { d.close() } catch (_: Throwable) {} }

@@ -263,6 +263,21 @@ class DjiLink(private val ctx: Context) : FlightLink {
         })
     }
 
+    /**
+     * FIELD TEST rule 5: command the camera/gimbal to an ABSOLUTE pitch (negative = nose down; Ryan's field
+     * tests use −15°). Readback comes back through the existing gimbal state callback → Telemetry.gimbalPitch.
+     * Wrapped in runCatching: a product without a gimbal or a disconnected SDK answers false, never throws.
+     */
+    fun setGimbalPitchDeg(deg: Float, done: (Boolean, String) -> Unit) {
+        val g = try { (DJISDKManager.getInstance().product as? Aircraft)?.gimbal } catch (e: Throwable) { null }
+            ?: return run { log("gimbal rotate: no gimbal on this product"); done(false, "no gimbal") }
+        try {
+            g.rotate(dji.common.gimbal.Rotation.Builder()
+                .mode(dji.common.gimbal.RotationMode.ABSOLUTE_ANGLE)
+                .pitch(deg).time(1.0).build(), cb("gimbal pitch $deg°", done))
+        } catch (t: Throwable) { log("gimbal rotate threw: ${t.javaClass.simpleName}: ${t.message}"); done(false, t.message ?: "gimbal rotate threw") }
+    }
+
     override fun disableControl() {
         controlOn = false; groundMode = false; stickRefusalLogged = false
         val f = fc() ?: return
