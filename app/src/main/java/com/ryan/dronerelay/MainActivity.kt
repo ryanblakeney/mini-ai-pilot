@@ -52,6 +52,12 @@ class MainActivity : AppCompatActivity() {
     private var mapPage: MapPage? = null
     private var showingMap = false
     private var lastMapMs = 0L
+    // FIELD TEST (page in the same root stack — no new Activity, the link never restarts)
+    private var fieldPage: FieldTestPage? = null
+    private var showingField = false
+    @Volatile private var simFrameCount = 0L
+    @Volatile private var lastSimFrameWallMs = 0L
+    @Volatile private var fieldDepthForce = false   // FIELD TEST T3 shadow run needs depth inference without Engage
     /** Route the user is editing/flies (NAV1 C wires it). Kept here so the map page can draw it. */
     var navPlan: RoutePlan? = null
     private val useFlyLayout get() = prefs.getString("layout", "fly") != "legacy"
@@ -95,6 +101,7 @@ class MainActivity : AppCompatActivity() {
         pilot.policy = PolicyBehavior(filesDir) { s -> Diag.d("policy", s); runOnUiThread { log(s) } }
         engine = PerceptionEngine(applicationContext, { s -> Diag.d("vision", s); runOnUiThread { log(s) } }) { tracks, dets, ob, stats ->
             pilot.onPerception(tracks, ob)
+            fieldPage?.onPerception(tracks, ob)
             // Before Engage only the IoU tracker runs, so a tap-selected person who leaves and returns becomes a NEW track
             // id and the selection is left behind. Re-match their appearance here (same gates as FollowBehavior's re-lock).
             if (!pilot.engaged) {
@@ -110,7 +117,7 @@ class MainActivity : AppCompatActivity() {
             }
             engine.focusId = pilot.targetId
             // Depth only matters while the app can move the aircraft (safety slow/stop) or Avoid is on: off otherwise = cooler phone, faster tracking.
-            engine.depthEnabled = pilot.engaged || pcLink?.engaged == true || pilot.avoid
+            engine.depthEnabled = pilot.engaged || pcLink?.engaged == true || pilot.avoid || fieldDepthForce
             overlay.tracks = tracks; overlay.dets = dets; overlay.targetId = pilot.targetId; overlay.goalFt = pilot.followFt
             tac?.let { th -> th.tracks = tracks; th.targetId = pilot.targetId; th.following = pilot.engaged && pilot.mode == Mode.FOLLOW }
             runOnUiThread {
@@ -162,7 +169,7 @@ class MainActivity : AppCompatActivity() {
             takeoff = { link?.takeoff { ok, m -> log("takeoff: $m") } },
             land = { takeoffWaitToken++; pilot.stop("landing"); link?.land { ok, m -> log("land: $m") } },
             rth = { rth() },
-            stop = { takeoffWaitToken++; pilot.stop("STOP pressed"); pcLink?.stopAll("STOP pressed") },
+            stop = { takeoffWaitToken++; pilot.stop("STOP pressed"); pcLink?.stopAll("STOP pressed"); fieldPage?.onDockStop() },
             record = { toggleRecord() },
             track = { toggleTrack() },
             follow = { cls -> follow(cls) },
@@ -177,6 +184,7 @@ class MainActivity : AppCompatActivity() {
             fencePlus = { setFence(pilot.fenceM + 5f) },
             connect = { sim -> start(sim) },
             map = { showMap() },
+            field = { showField() },
             legacyLayout = { prefs.edit().putString("layout", "legacy").apply(); recreate() },
             devSim = { devSimDialog() },
             tacHud = { toggleTacHud() }
@@ -195,7 +203,7 @@ class MainActivity : AppCompatActivity() {
         // NAV1 §1: root stacks [FlyHud, MapPage]. No setContentView swap — video surface and links stay alive under the map.
         val mp = MapPage(this, MapActions(
             video = { showHud() },
-            stop = { takeoffWaitToken++; pilot.stop("STOP pressed"); pcLink?.stopAll("STOP pressed") },
+            stop = { takeoffWaitToken++; pilot.stop("STOP pressed"); pcLink?.stopAll("STOP pressed"); fieldPage?.onDockStop() },
             log = { s -> Diag.d("map", s); log(s) },
             planChanged = { p -> navPlan = p; mapPage?.setPlan(p) },
             check = { showChecklist() },
@@ -205,9 +213,54 @@ class MainActivity : AppCompatActivity() {
         ))
         mp.visibility = View.GONE
         mapPage = mp
+        // FIELD TEST page (third member of the root stack; FlyHud stays the default page)
+        val fpg = FieldTestPage(this, object : FieldHost {
+            override fun linkPresent(): Boolean = link != null
+            override fun sink(): FieldCommandSink = object : FieldCommandSink {
+                override fun sendVel(cmd: VelCmd): Boolean = link?.sendVel(cmd) ?: false
+                override fun enableControl(done: (Boolean, String) -> Unit) {
+                    val l = link
+                    if (l == null) done(false, "no aircraft link") else l.enableControl(done)
+                }
+                override fun disableControl() { link?.disableControl() }
+                override fun log(s: String) { Diag.d("field", s); runOnUiThread { log(s) } }
+            }
+            override fun latestTelemetry(): Telemetry? = pilot.tele
+            override fun videoAgeMs(): Long {
+                val now = System.currentTimeMillis()
+                return if (dji != null) now - lastVideoWallMs                       // DjiLink packets watched at 5 Hz in updateFlyChrome
+                        else if (lastSimFrameWallMs == 0L) Long.MAX_VALUE / 4        // sim: no frame ever arrived
+                        else now - lastSimFrameWallMs
+            }
+            override fun videoFrames(): Long = dji?.videoPackets ?: simFrameCount
+            override fun vision(): VisionRates {
+                val obAge = engine.obstacle?.let { System.currentTimeMillis() - it.tMs } ?: Long.MAX_VALUE / 4
+                return VisionRates(engine.detectFps, engine.depthFps, engine.lastDetMs, engine.lastDepthMs,
+                    engine.depthModelPresent, engine.lastDepthGrid, obAge)
+            }
+            override fun gimbalCommand(deg: Float, done: (Boolean, String) -> Unit) {
+                val d = dji
+                if (d == null) done(false, "no camera link (laptop simulator has no gimbal)") else d.setGimbalPitchDeg(deg, done)
+            }
+            override fun followDesiredM(): Float = pilot.followFt / Range.FT
+            override fun t1GateFresh(): Boolean = System.currentTimeMillis() - getSharedPreferences("fieldtest", MODE_PRIVATE).getLong("t1PassMs", 0L) <= FieldTestPage.T1_FRESH_MS
+            override fun onT1Passed() {
+                getSharedPreferences("fieldtest", MODE_PRIVATE).edit().putLong("t1PassMs", System.currentTimeMillis()).apply()
+                Diag.d("field", "T1 PASS recorded (gate opens T2/T3 for 10 min)")
+            }
+            override fun log(s: String) { Diag.d("field", s); runOnUiThread { log(s) } }
+            override fun onDockStop() { takeoffWaitToken++; pilot.stop("STOP pressed"); pcLink?.stopAll("STOP pressed") }
+            override fun recorderEvent(kind: String, info: String) { recorder.event("field_" + kind, info) }
+            override fun navFly() = runOnUiThread { showHud() }
+            override fun navMap() = runOnUiThread { showMap() }
+            override fun forceDepth(on: Boolean) { fieldDepthForce = on }
+        })
+        fpg.visibility = View.GONE
+        fieldPage = fpg
         val root = FrameLayout(this)
         root.addView(h, FrameLayout.LayoutParams(-1, -1))
         root.addView(mp, FrameLayout.LayoutParams(-1, -1))
+        root.addView(fpg, FrameLayout.LayoutParams(-1, -1))
         setContentView(root)
         // immersive: hide system bars, transient on swipe
         WindowCompat.setDecorFitsSystemWindows(window, false)
@@ -227,11 +280,26 @@ class MainActivity : AppCompatActivity() {
         mp.visibility = View.VISIBLE
         mp.bringToFront()
         showingMap = true
+        if (showingField) { fieldPage?.onPageHidden(); showingField = false }
+        fieldPage?.visibility = View.GONE
         mp.post { mp.recenter(animate = false) }   // rule: the map opens centred on the aircraft (else the phone)
+    }
+
+    /** FIELD TEST page: third member of the same root stack — FlyHud/Map hide, the link is never touched. */
+    private fun showField() {
+        val fp = fieldPage ?: return
+        showingMap = false; showingField = true
+        hud?.visibility = View.GONE
+        mapPage?.visibility = View.GONE
+        fp.bringToFront()
+        fp.visibility = View.VISIBLE
+        fp.onPageShown()
     }
 
     private fun showHud() {
         mapPage?.visibility = View.GONE
+        if (showingField) { fieldPage?.onPageHidden(); showingField = false }
+        fieldPage?.visibility = View.GONE
         hud?.bringToFront()
         showingMap = false
     }
@@ -630,6 +698,7 @@ class MainActivity : AppCompatActivity() {
         }
         l.onLog = { s -> Diag.d("link", s); runOnUiThread { log(s) } }
         l.onSticks = { lx, ly, rx, ry ->
+            fieldPage?.onSticks(lx, ly, rx, ry)
             recorder.sticks(lx, ly, rx, ry)
             if ((pilot.engaged || pcLink?.engaged == true) && maxOf(Math.abs(lx), Math.abs(ly), Math.abs(rx), Math.abs(ry)) > 0.25f) {
                 takeoffWaitToken++; pilot.stop("remote stick moved"); pcLink?.stopAll("remote stick moved")
@@ -642,6 +711,7 @@ class MainActivity : AppCompatActivity() {
             recorder.telemetry(t)
             server.publish(t)
             pcLink?.onTelemetry(t)
+            fieldPage?.onTelemetry(t)
             val now = System.currentTimeMillis()
             // The map page accrues its trail at ~5 Hz regardless of which page is showing (its own guard, outside the 200 ms UI throttle).
             if (now - lastMapMs >= 200) { lastMapMs = now; runOnUiThread { mapPage?.onTelemetry(t) } }
@@ -666,6 +736,7 @@ class MainActivity : AppCompatActivity() {
         }
         l.onFrame = frame@{ bmp ->
             if (isFinishing || isDestroyed) return@frame
+            simFrameCount++; lastSimFrameWallMs = System.currentTimeMillis()
             runOnUiThread { simImg.setImageBitmap(bmp) }
             val now = System.currentTimeMillis()
             if (now - lastFrameMs >= 90) { lastFrameMs = now; engine.submit(YuvConverter.fromBitmap(bmp, 640, 360)) }
@@ -733,7 +804,7 @@ class MainActivity : AppCompatActivity() {
 
     // Either volume key is a hardware STOP.
     override fun onKeyDown(keyCode: Int, e: KeyEvent?): Boolean {
-        if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN || keyCode == KeyEvent.KEYCODE_VOLUME_UP) { takeoffWaitToken++; pilot.stop("volume key"); pcLink?.stopAll("volume key"); return true }
+        if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN || keyCode == KeyEvent.KEYCODE_VOLUME_UP) { takeoffWaitToken++; pilot.stop("volume key"); pcLink?.stopAll("volume key"); fieldPage?.onDockStop(); return true }
         return super.onKeyDown(keyCode, e)
     }
     /** Fold / unfold / resize: the manifest keeps this activity alive (a restart would drop the drone link, the recording and

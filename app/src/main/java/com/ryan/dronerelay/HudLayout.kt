@@ -33,13 +33,14 @@ class HudActions(
     val fencePlus: () -> Unit,
     val connect: (Boolean) -> Unit,
     val map: () -> Unit,
+    val field: () -> Unit = {},   // FIELD TEST page (open-field hardware validation) — Map | Field switch pair
     val legacyLayout: () -> Unit,
     val devSim: () -> Unit = {},   // S9b: props-off FC-simulator bench dialog (button in Settings + long-press Aircraft)
     val tacHud: () -> Unit = {},   // tactical HUD on/off (Settings > Display)
 )
 
 /** Line icons drawn in code (no drawable resources in this project). All drawn in a 24-unit box. */
-enum class HudIcon { ENGAGE, TAKEOFF, LAND, HOME, FOLLOW, TRACK, SCAN, RECORD, MAP, SETTINGS, VIDEO, DOWNLOAD, CLOUD, CHECK, PAUSE, SKIP }
+enum class HudIcon { ENGAGE, TAKEOFF, LAND, HOME, FOLLOW, TRACK, SCAN, RECORD, MAP, FIELD, SETTINGS, VIDEO, DOWNLOAD, CLOUD, CHECK, PAUSE, SKIP }
 
 /**
  * Controller-safe zones (Ryan 2026-11-13, Mavic Mini remote): the remote's body grips the phone along its TOP edge, so the
@@ -190,6 +191,11 @@ class HudButton(ctx: Context, private val icon: HudIcon?, private val baseLabel:
                 path.lineTo(15f, 20f); path.lineTo(9f, 18f); path.lineTo(3f, 20f); path.close(); c.drawPath(path, p)
                 c.drawLine(9f, 4f, 9f, 18f, p); c.drawLine(15f, 6f, 15f, 20f, p)
             }
+            HudIcon.FIELD -> {                                       // a survey flag on a base line: the open-field bench
+                c.drawLine(6f, 3f, 6f, 21f, p)
+                path.moveTo(6f, 4f); path.lineTo(19f, 7f); path.lineTo(6f, 11f); path.close(); c.drawPath(path, p)
+                c.drawLine(2f, 21f, 22f, 21f, p)
+            }
             HudIcon.VIDEO -> {                                     // camera
                 c.drawRoundRect(RectF(3f, 6f, 17f, 18f), 2.5f, 2.5f, p)
                 path.moveTo(17f, 10.5f); path.lineTo(21f, 7.5f); path.lineTo(21f, 16.5f); path.lineTo(17f, 13.5f); path.close(); c.drawPath(path, p)
@@ -253,6 +259,7 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
     val scanBtn: Button
     val gearBtn: Button
     val mapBtn: Button
+    val fieldBtn: Button          // Map | Field switch pair at the dock's left (FIELD TEST page)
     // --- follow pop-out ---
     val followPopup: LinearLayout
     // --- always-visible STOP ---
@@ -360,6 +367,7 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
 
         // ---------- bottom dock: every control lives here ----------
         mapBtn = tileBtn(HudIcon.MAP, "Map") { actions.map() }
+        fieldBtn = tileBtn(HudIcon.FIELD, "Field") { actions.field() }
         gearBtn = tileBtn(HudIcon.SETTINGS, "Settings") { togglePanel() }
         engageBtn = tileBtn(HudIcon.ENGAGE, "ENGAGE") { actions.engage() }
         takeoffBtn = tileBtn(HudIcon.TAKEOFF, "Take off") { }.also { holdToConfirm(it, "Hold to take off") { actions.takeoff() } }
@@ -385,11 +393,12 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
             setPadding(dp(6), dp(6), dp(6), dp(6))
             background = GradientDrawable().apply { cornerRadius = dcpf(20); setColor(Color.argb(110, 8, 10, 14)); setStroke(dp(1), Color.argb(40, 255, 255, 255)) }
             fun sep(gap: Int) { addView(divider(), LinearLayout.LayoutParams(dp(1), dp(36)).apply { setMargins(dp(gap), 0, dp(gap), 0) }) }
-            addView(mapBtn, LinearLayout.LayoutParams(dp(tile), dp(tile)).apply { setMargins(dp(3), 0, dp(3), 0) })
-            sep(5); addView(leftCol)
-            addView(stopBtn, LinearLayout.LayoutParams(dp(112), dp(tile)).apply { setMargins(dp(14), 0, dp(14), 0) })
-            addView(rightCol); sep(5)
-            addView(gearBtn, LinearLayout.LayoutParams(dp(tile), dp(tile)).apply { setMargins(dp(3), 0, dp(3), 0) })
+            addView(mapBtn, LinearLayout.LayoutParams(dp(tile), dp(tile)).apply { setMargins(dp(2), 0, dp(2), 0) })
+            addView(fieldBtn, LinearLayout.LayoutParams(dp(tile), dp(tile)).apply { setMargins(dp(2), 0, dp(2), 0) })
+            sep(3); addView(leftCol)
+            addView(stopBtn, LinearLayout.LayoutParams(dp(112), dp(tile)).apply { setMargins(dp(12), 0, dp(12), 0) })
+            addView(rightCol); sep(3)
+            addView(gearBtn, LinearLayout.LayoutParams(dp(tile), dp(tile)).apply { setMargins(dp(2), 0, dp(2), 0) })
         }
         run { val lp = LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL); lp.bottomMargin = dp(10); addView(dock, lp) }
 
