@@ -2,6 +2,8 @@ package com.ryan.dronerelay
 
 import org.junit.Assert.*
 import org.junit.Test
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * FIELD TEST safety core — pure JVM logic tests (no Android). Covers the hard rules:
@@ -23,6 +25,46 @@ class FieldGuardTest {
     private var clock = 0L
     private val aborts = mutableListOf<AbortReason>()
     private fun guard(sink: FakeSink = FakeSink()) = FieldGuard(sink, FieldCaps(), { r, _ -> aborts.add(r) }, { clock })
+    private fun guardOf(sink: FieldCommandSink) = FieldGuard(sink, FieldCaps(), { r, _ -> aborts.add(r) }, { clock })
+
+    /** Sink whose first non-ZERO sendVel blocks until released; commands are recorded when the send COMPLETES (that is the whole point of the stall). */
+    private class StallingSendSink : FieldCommandSink {
+        val sent = mutableListOf<VelCmd>()
+        val logs = mutableListOf<String>()
+        var disableCalls = 0
+        val enteredSend = CountDownLatch(1)
+        val releaseSend = CountDownLatch(1)
+        private var stalled = false
+        override fun sendVel(cmd: VelCmd): Boolean {
+            if (!stalled && cmd != VelCmd.ZERO) {
+                stalled = true
+                enteredSend.countDown()
+                if (!releaseSend.await(10, TimeUnit.SECONDS)) throw AssertionError("sendVel was never released — gateSend does not hold the send under the revoke monitor?")
+                sent.add(cmd)          // recorded on COMPLETION: a revoke ZERO that lands mid-send would sort before it
+            } else sent.add(cmd)
+            return true
+        }
+        override fun enableControl(done: (Boolean, String) -> Unit) = done(true, "ok")
+        override fun disableControl() { disableCalls++ }
+        override fun log(s: String) { logs.add(s) }
+    }
+
+    /** Sink whose enableControl callback is fired manually by the test (for the late-arm-callback race test). */
+    private class ManualEnableSink : FieldCommandSink {
+        val sent = mutableListOf<VelCmd>()
+        val logs = mutableListOf<String>()
+        var disableCalls = 0
+        private var pendingDone: ((Boolean, String) -> Unit)? = null
+        override fun sendVel(cmd: VelCmd): Boolean { sent.add(cmd); return true }
+        override fun enableControl(done: (Boolean, String) -> Unit) { pendingDone = done }
+        fun fireEnable(ok: Boolean, msg: String) {
+            val d = pendingDone
+            pendingDone = null
+            if (d == null) fail("no enableControl callback pending") else d(ok, msg)
+        }
+        override fun disableControl() { disableCalls++ }
+        override fun log(s: String) { logs.add(s) }
+    }
 
     private fun tele(altM: Double = 1.5, batt: Int = 72) = Telemetry(
         tMs = clock, source = "test", pitch = 0.0, roll = 0.0, yaw = 0.0,
@@ -190,5 +232,55 @@ class FieldGuardTest {
         val g = guard()
         val r = g.gateSend(VelCmd(0.2f, 0f, 0f, 0f))
         assertEquals(ArmState.DISARMED, r.refused)
+    }
+
+    // ---------------------------------------------------------------- regression: concurrency races
+
+    /**
+     * gateSend must hold the revoke monitor across sink.sendVel: while the movement command is in flight,
+     * revoke() cannot interleave, so the revocation ZERO can never be followed by a non-zero velocity.
+     */
+    @Test fun gateSendConcurrentWithRevokeCannotReorder() {
+        val sink = StallingSendSink()
+        val g = guardOf(sink)
+        var armed = false; g.armControl { ok, _ -> armed = ok }
+        assertTrue("arm ok", armed)
+        g.beginCommand()
+        var senderError: Throwable? = null
+        val sender = Thread({ try { g.gateSend(VelCmd(0.5f, 0f, 0f, 0f)) } catch (e: Throwable) { senderError = e } }, "gateSend-race")
+        sender.start()
+        assertTrue("gateSend reached sink.sendVel", sink.enteredSend.await(10, TimeUnit.SECONDS))
+        val revoker = Thread({ g.revoke(AbortReason.RC_OVERRIDDEN, "test") }, "revoke-race")
+        revoker.start()
+        Thread.sleep(100)                                  // give revoke time to park on the monitor
+        sink.releaseSend.countDown()
+        sender.join(10_000); revoker.join(10_000)
+        assertFalse("gateSend thread finished", sender.isAlive)
+        assertFalse("revoke thread finished", revoker.isAlive)
+        assertNull("gateSend thread completed cleanly", senderError)
+        assertEquals(ArmState.REVOKED, g.arm)
+        // all reads after the joins: no list data races
+        assertEquals("the movement command went out first", VelCmd(0.5f, 0f, 0f, 0f), sink.sent.first())
+        assertEquals("the revocation ZERO must be the LAST send — never a non-zero after it", VelCmd.ZERO, sink.sent.last())
+    }
+
+    /**
+     * An enableControl success callback that arrives AFTER revoke() latched REVOKED must not set ARMED:
+     * the latch is kept, the stick is handed back, and the arm caller is told it failed.
+     */
+    @Test fun lateArmCallbackCannotClearRevokedLatch() {
+        val sink = ManualEnableSink()
+        val g = guardOf(sink)
+        var armResult: Pair<Boolean, String>? = null
+        g.armControl { ok, msg -> armResult = ok to msg }
+        assertNull("enableControl callback has not fired yet", armResult)
+        g.revoke(AbortReason.RC_OVERRIDDEN, "revoked mid-arm")
+        assertEquals(ArmState.REVOKED, g.arm)
+        val disablesBefore = sink.disableCalls
+        sink.fireEnable(true, "late ok")
+        assertEquals("a late arm success must NOT clear the REVOKED latch", ArmState.REVOKED, g.arm)
+        assertTrue("the late callback must disable the stick it just enabled", sink.disableCalls > disablesBefore)
+        assertNotNull("the arm caller got its result", armResult)
+        assertFalse("the arm caller is told the arm failed", armResult!!.first)
     }
 }

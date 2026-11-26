@@ -8,6 +8,7 @@ import android.media.AudioManager
 import android.media.ToneGenerator
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.Gravity
 import android.view.View
 import android.widget.Button
@@ -103,7 +104,7 @@ class FieldTestPage(private val ctx: Context, private val host: FieldHost) : Fra
     @Volatile private var abortReason: AbortReason? = null
     @Volatile private var phaseTag = "idle"
     @Volatile private var lastTele: Telemetry? = null
-    @Volatile private var lastTeleWallMs = 0L
+    @Volatile private var lastTeleMonoMs = 0L
     @Volatile private var pTracks: List<Track> = emptyList()
     @Volatile private var pTracksMs = 0L
     @Volatile private var pObstacle: ObstacleInfo? = null
@@ -115,7 +116,7 @@ class FieldTestPage(private val ctx: Context, private val host: FieldHost) : Fra
     private var tone: ToneGenerator? = null
 
     // T3 perception pushes (MainActivity's engine callback → here)
-    fun onTelemetry(t: Telemetry) { lastTele = t; lastTeleWallMs = System.currentTimeMillis() }
+    fun onTelemetry(t: Telemetry) { lastTele = t; lastTeleMonoMs = SystemClock.elapsedRealtime() }
     fun onSticks(lx: Float, ly: Float, rx: Float, ry: Float) { guard.onSticks(lx, ly, rx, ry) }
     fun onPerception(tracks: List<Track>, obstacle: ObstacleInfo?) { pTracks = tracks; pTracksMs = System.currentTimeMillis(); pObstacle = obstacle }
 
@@ -133,6 +134,7 @@ class FieldTestPage(private val ctx: Context, private val host: FieldHost) : Fra
                 host.recorderEvent("field_abort", "$reason $detail")
                 post { setResult(lastCardFor(reason), "ABORTED: $reason — $detail", Color.rgb(230, 60, 60)) }
             },
+            nowMs = { SystemClock.elapsedRealtime() },
         )
 
         fun shade(v: TextView, size: Float, color: Int = Color.WHITE): TextView {
@@ -235,7 +237,7 @@ class FieldTestPage(private val ctx: Context, private val host: FieldHost) : Fra
 
     fun onPageShown() {
         pageOpen = true
-        heartbeatMs = System.currentTimeMillis()
+        heartbeatMs = SystemClock.elapsedRealtime()
         if (!engineRun) {
             engineRun = true
             Thread({ engineLoop() }, "field-engine").also { it.isDaemon = true }.start()
@@ -269,10 +271,10 @@ class FieldTestPage(private val ctx: Context, private val host: FieldHost) : Fra
         var lastCsvMs = 0L
         while (engineRun) {
             val t0 = System.currentTimeMillis()
-            heartbeatMs = t0
+            heartbeatMs = SystemClock.elapsedRealtime()
             try { evaluateWatchdog() } catch (_: Throwable) {}
             if (activeTest != null) {
-                try { engineTestTick(t0) } catch (e: Throwable) { host.log("field engine tick error: ${e.javaClass.simpleName}: ${e.message}") }
+                try { engineTestTick(SystemClock.elapsedRealtime()) } catch (e: Throwable) { host.log("field engine tick error: ${e.javaClass.simpleName}: ${e.message}") }
                 if (t0 - lastCsvMs >= 200) { lastCsvMs = t0; writeCsvTick(t0) }
             }
             val frames = host.videoFrames()
@@ -287,7 +289,7 @@ class FieldTestPage(private val ctx: Context, private val host: FieldHost) : Fra
     private fun engineTestTick(now: Long) {
         // rule 3 + rule 4 checks running continuously while a test is active
         val t = lastTele
-        val age = if (lastTeleWallMs == 0L) null else now - lastTeleWallMs
+        val age = if (lastTeleMonoMs == 0L) null else now - lastTeleMonoMs
         guard.observeLink(age)?.let { guard.abortTest(it, "relay ping ${age}ms > ${guard.caps.rttAbortMs}ms twice") }
         guard.capsAbort(t)?.let { guard.abortTest(it, "agl=%.2f batt=%d%%".format(t?.altM ?: 0.0, t?.batteryPct ?: -1)) }
         guard.onFlightMode(t?.flightMode)
@@ -296,7 +298,7 @@ class FieldTestPage(private val ctx: Context, private val host: FieldHost) : Fra
     private fun evaluateWatchdog() {
         if (!pageOpen) return
         if (host.videoFrames() == 0L && !host.linkPresent()) { wdLatched = false; return }   // nothing streamed yet / no link: nothing to guard
-        val now = System.currentTimeMillis()
+        val now = SystemClock.elapsedRealtime()
         val trip = guard.watchdog(now, heartbeatMs, host.videoAgeMs())
         if (trip != null) {
             if (!wdLatched) {
@@ -320,8 +322,8 @@ class FieldTestPage(private val ctx: Context, private val host: FieldHost) : Fra
 
     private fun refreshStatusUi() {
         val t = lastTele
-        val now = System.currentTimeMillis()
-        val relay = if (lastTeleWallMs == 0L) null else now - lastTeleWallMs
+        val now = SystemClock.elapsedRealtime()
+        val relay = if (lastTeleMonoMs == 0L) null else now - lastTeleMonoMs
         val v = host.vision()
         statusRow1.text = "FIELD TEST   relay ${relay?.toString() ?: "--"} ms   video %.0f fps".format(videoFps)
         val gs = when (guard.arm) { ArmState.DISARMED -> "DISARMED"; ArmState.ARMED -> "ARMED"; ArmState.REVOKED -> "REVOKED" }
@@ -723,7 +725,7 @@ class FieldTestPage(private val ctx: Context, private val host: FieldHost) : Fra
         val t = lastTele
         val v = host.vision()
         val cmd = if (guard.shadow) guard.lastShadow else guard.lastSent
-        val ageMs = if (lastTeleWallMs == 0L) null else now - lastTeleWallMs
+        val ageMs = if (lastTeleMonoMs == 0L) null else SystemClock.elapsedRealtime() - lastTeleMonoMs
         // body-frame measured velocity from the NED telemetry + heading
         var bx = 0.0; var by = 0.0
         if (t != null) {

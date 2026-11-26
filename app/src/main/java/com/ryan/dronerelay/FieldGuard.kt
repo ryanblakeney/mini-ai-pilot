@@ -75,7 +75,7 @@ class FieldGuard(
 
     @Volatile private var modeBaseline: String? = null
     @Volatile private var commandSinceMs = 0L
-    @Volatile private var rttStrikes = 0
+    private val rttStrikes = java.util.concurrent.atomic.AtomicInteger(0)
 
     // ---------------------------------------------------------------- arm / disarm / RE-ARM
 
@@ -83,7 +83,17 @@ class FieldGuard(
     fun armControl(done: (Boolean, String) -> Unit) {
         if (arm == ArmState.REVOKED) { sink.log("FIELD GUARD: arm refused — REVOKED, press RE-ARM first"); return done(false, "REVOKED — press RE-ARM first") }
         sink.enableControl { ok, msg ->
-            if (ok) arm = ArmState.ARMED
+            if (ok) {
+                var accepted = false
+                synchronized(this) {
+                    if (arm == ArmState.REVOKED) {
+                        // revoke() latched while the enable round-trip was in flight: keep the latch, hand the stick back.
+                        sink.log("FIELD GUARD: arm callback arrived while REVOKED — latch kept, stick disabled")
+                        try { sink.disableControl() } catch (_: Throwable) {}
+                    } else { arm = ArmState.ARMED; accepted = true }
+                }
+                if (!accepted) return@enableControl done(false, "REVOKED during arm")
+            }
             sink.log("FIELD GUARD: ${if (ok) "ARMED" else "arm failed: $msg"}")
             done(ok, msg)
         }
@@ -94,7 +104,7 @@ class FieldGuard(
     fun reArm(): Boolean {
         if (arm != ArmState.REVOKED) return false
         arm = ArmState.DISARMED
-        rttStrikes = 0
+        rttStrikes.set(0)
         sink.log("FIELD GUARD: RE-ARM pressed — revocation latch cleared (DISARMED)")
         return true
     }
@@ -121,7 +131,7 @@ class FieldGuard(
         commandActive = true
         commandSinceMs = nowMs()
         modeBaseline = null
-        rttStrikes = 0
+        rttStrikes.set(0)
     }
 
     fun endCommand() { commandActive = false; modeBaseline = null }
@@ -186,6 +196,7 @@ class FieldGuard(
      * The ONLY command exit of any Field Test. Refuses while DISARMED or REVOKED (rule 1's latch), logs and
      * sends nothing in SHADOW mode, clamps every command (rule 4), and aborts the test if the link refuses.
      */
+    @Synchronized
     fun gateSend(cmd: VelCmd): GateResult {
         when (arm) {
             ArmState.REVOKED -> { sink.log("FIELD GUARD: command refused — REVOKED (press RE-ARM)"); return GateResult.REFUSED_REVOKED }
@@ -223,9 +234,8 @@ class FieldGuard(
     fun observeLink(teleAgeMs: Long?): AbortReason? {
         if (teleAgeMs == null) return null
         if (teleAgeMs > caps.rttAbortMs) {
-            rttStrikes++
-            if (rttStrikes >= caps.rttStrikes) return AbortReason.LINK_RTT
-        } else rttStrikes = 0
+            if (rttStrikes.incrementAndGet() >= caps.rttStrikes) return AbortReason.LINK_RTT
+        } else rttStrikes.set(0)
         return null
     }
 
@@ -243,7 +253,7 @@ class FieldGuard(
 
     /**
      * Rule 5 helper: given the moment the gimbal command was issued and the current telemetry, decide
-     * PASS (within tol) / PENDING (inside the 2 s window) / GIMBAL_VERIFY (window expired, never verified).
+     * PASS (within tol) / PENDING (inside the 2 s window) / FAIL (window expired, never verified).
      */
     enum class GimbalCheck { PENDING, PASS, FAIL }
     fun gimbalCheck(cmdMs: Long, now: Long, gimbalDeg: Double?): GimbalCheck = when {
