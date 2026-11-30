@@ -278,6 +278,18 @@ class DjiLink(private val ctx: Context) : FlightLink {
         } catch (t: Throwable) { log("gimbal rotate threw: ${t.javaClass.simpleName}: ${t.message}"); done(false, t.message ?: "gimbal rotate threw") }
     }
 
+    /**
+     * K-18 FlightLink gimbal write: clip to [-90, 0], pitch-only ABSOLUTE_ANGLE rotation (NEVER yaw/roll).
+     * The SDK rotation is ASYNCHRONOUS: this returns true once the command is issued (the two synchronous
+     * failure paths inside [setGimbalPitchDeg] — no gimbal / throw — answer false); the actual angle is
+     * confirmed by the existing gimbal state callback feeding Telemetry.gimbalPitch on the next ticks.
+     */
+    override fun setGimbalPitch(deg: Float): Boolean {
+        var ok = true
+        try { setGimbalPitchDeg(deg.coerceIn(-90f, 0f)) { o, _ -> ok = ok && o } } catch (t: Throwable) { ok = false }
+        return ok
+    }
+
     override fun disableControl() {
         controlOn = false; groundMode = false; stickRefusalLogged = false
         val f = fc() ?: return

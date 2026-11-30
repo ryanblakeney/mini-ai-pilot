@@ -102,6 +102,14 @@ class SimLink(private val host: String, private val port: Int = 9930) : FlightLi
         val (f, r, d) = Geo.nedToBody(vn, ve, vd, lastYaw)
         return sendVel(VelCmd(f, r, d, yawRate))
     }
+    /** K-18: the sim has no gimbal actuator — echo the requested pitch into the link log (no-op for the bridge). */
+    override fun setGimbalPitch(deg: Float): Boolean {
+        val d = deg.coerceIn(-90f, 0f)
+        if (d != lastGimbalEchoDeg) { lastGimbalEchoDeg = d; onLog?.invoke("sim gimbal echo: %.0f deg".format(d)) }
+        return true
+    }
+    @Volatile private var lastGimbalEchoDeg = Float.NaN
+
     override fun takeoff(done: (Boolean, String) -> Unit) = control("takeoff") { ok, m -> if (ok) flyingFlag = true; done(ok, m) }
     override fun land(done: (Boolean, String) -> Unit) = control("land") { ok, m -> if (ok) flyingFlag = false; done(ok, m) }
     override fun goHome(done: (Boolean, String) -> Unit) = control("home", done)

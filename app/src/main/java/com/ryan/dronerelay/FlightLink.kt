@@ -56,6 +56,12 @@ interface FlightLink {
      * Default: not supported -> false (the PC link then releases control rather than flying blind).
      */
     fun sendGroundVel(vn: Float, ve: Float, vd: Float, yawRate: Float): Boolean = false
+    /**
+     * K-18: command the camera/gimbal to an ABSOLUTE pitch in degrees (0 = level, -90 = straight down;
+     * implementations clip to [-90, 0] and NEVER touch yaw/roll). Read-back flows through Telemetry.gimbalPitch.
+     * Default false = this link has no gimbal write path (the sim echoes instead).
+     */
+    fun setGimbalPitch(deg: Float): Boolean = false
     fun takeoff(done: (Boolean, String) -> Unit)
     fun land(done: (Boolean, String) -> Unit)
     fun goHome(done: (Boolean, String) -> Unit)
