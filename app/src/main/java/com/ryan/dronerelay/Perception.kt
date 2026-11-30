@@ -151,6 +151,12 @@ class DepthEstimator(ctx: Context) {
     private val W = 448; private val H = 252   // multiples of 14, 16:9
     val backend: String
     private val data = FloatArray(3 * W * H); private val flat = FloatArray(W * H)   // reused every run
+    /** K-18: last dense RELATIVE depth (disparity-like: larger = closer) + the Norm range used this run.
+     *  Owned by the depth thread (DepthEstimator.run is single-threaded); the depthCloudSink consumer copies
+     *  what it needs immediately inside the sink call. */
+    @Volatile var lastDepthFlat: FloatArray? = null; private set
+    @Volatile var lastNormLo = 0f; private set
+    @Volatile var lastNormHi = 1f; private set
     private val mean = floatArrayOf(0.485f, 0.456f, 0.406f); private val std = floatArrayOf(0.229f, 0.224f, 0.225f)
     init {
         val bytes = ctx.assets.open("models/depth_anything_v2_small_q.onnx").readBytes()
@@ -176,6 +182,7 @@ class DepthEstimator(ctx: Context) {
                 for (y in 0 until H) System.arraycopy(d[y], 0, flat, y * W, W)
                 val (info, grid) = ObstacleGrid.reduce(flat, W, H, norm, System.currentTimeMillis())
                 lastGrid = grid; lastMs = (System.nanoTime() - t0) / 1_000_000
+                lastDepthFlat = flat; lastNormLo = norm.lo; lastNormHi = norm.hi   // K-18: raw relative depth for the OccMap feed
                 return info
             }
         }
@@ -228,6 +235,9 @@ class PerceptionEngine(private val ctx: Context, private val onLog: (String) -> 
     @Volatile var thermalLevel = 0
     val deepReid: Boolean get() = reid != null
     @Volatile var depthEnabled = true
+    /** K-18: fed dense relative depth straight off the depth thread (runs AFTER DepthEstimator.run, same
+     *  thread, so the reused flat buffer is safe to read until this returns). Null = no OccMap feed. */
+    @Volatile var depthCloudSink: ((FloatArray, Int, Int, Float, Float, Long) -> Unit)? = null
     @Volatile var obstacle: ObstacleInfo? = null; private set
     @Volatile var lastDetMs = 0L; private set
     @Volatile var lastDepthMs = 0L; private set
@@ -327,6 +337,8 @@ class PerceptionEngine(private val ctx: Context, private val onLog: (String) -> 
                 last = f
                 val t0 = System.currentTimeMillis()
                 try { obstacle = d.run(f); lastDepthMs = d.lastMs; lastDepthGrid = d.lastGrid } catch (e: Throwable) { onLog("depth error: ${e.javaClass.simpleName}: ${e.message}"); Thread.sleep(500) }
+                // K-18: OccMap point feed, same thread as the depth model (the flat buffer is reused per run).
+                try { d.lastDepthFlat?.let { flatArr -> depthCloudSink?.invoke(flatArr, 448, 252, d.lastNormLo, d.lastNormHi, f.tMs) } } catch (e: Throwable) { onLog("depth-cloud error: ${e.javaClass.simpleName}: ${e.message}") }
                 val now = System.currentTimeMillis()
                 if (prevDoneMs != 0L && now > prevDoneMs) depthFps = depthFps * 0.5f + (1000f / (now - prevDoneMs)) * 0.5f
                 prevDoneMs = now

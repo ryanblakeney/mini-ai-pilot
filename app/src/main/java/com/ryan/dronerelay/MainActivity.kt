@@ -78,6 +78,9 @@ class MainActivity : AppCompatActivity() {
     private var lastFrameMs = 0L
     private lateinit var pilot: Pilot
     private lateinit var engine: PerceptionEngine
+    // K-18 v2 pipeline plumbing (OccMap boundary + depth feed + kill-switch inputs)
+    private var k18Tele: Telemetry? = null
+    private var k18Pos = Pair(0f, 0f)
     private var lastPreIdReport = ""; private var lastPreIdReportMs = 0L
     private val preReFinder = PreEngageReFinder()   // appearance re-lock of the tap selection BEFORE Engage (FollowBehavior's only runs in Pilot.tick while engaged)
     private lateinit var recorder: Recorder
@@ -101,6 +104,7 @@ class MainActivity : AppCompatActivity() {
         pilot.policy = PolicyBehavior(filesDir) { s -> Diag.d("policy", s); runOnUiThread { log(s) } }
         engine = PerceptionEngine(applicationContext, { s -> Diag.d("vision", s); runOnUiThread { log(s) } }) { tracks, dets, ob, stats ->
             pilot.onPerception(tracks, ob)
+            pilot.noteFrameMs(tracks.maxOfOrNull { it.lastSeenMs } ?: System.currentTimeMillis())   // K-18 kill switch: honest frame freshness
             fieldPage?.onPerception(tracks, ob)
             // Before Engage only the IoU tracker runs, so a tap-selected person who leaves and returns becomes a NEW track
             // id and the selection is left behind. Re-match their appearance here (same gates as FollowBehavior's re-lock).
@@ -129,6 +133,19 @@ class MainActivity : AppCompatActivity() {
             }
         }
         engine.start()
+
+        // K-18 v2 pipeline: OccMap-backed drift-guard boundary + the V2 follower in Mode.POLICY (follow_v2_policy.onnx).
+        run {
+            val occ = OccMap()
+            val policyV2 = FollowV2Policy(this) { s -> Diag.d("policy", s); runOnUiThread { log(s) } }
+            val behV2 = FollowV2Behavior(occ, FollowSupervisorV2(), policyV2, { pilot.link }) { s -> Diag.d("pilot", s) }
+            pilot.armV2Pipeline(behV2, occ)
+            val mapper = DepthCloudMapper(occ,
+                tReference = { val t = k18Tele; Triple(t?.gimbalPitch ?: 0.0, t?.yaw ?: 0.0, t?.altM ?: 0.0) },
+                posReference = { k18Pos },
+                enabled = { pilot.engaged && k18Tele != null })
+            engine.depthCloudSink = { flat, w, h, lo, hi, tMs -> mapper.onDepthFlat(flat, w, h, lo, hi, tMs) }
+        }
 
         if (useFlyLayout) buildFlyHud() else buildLegacyUi()
         if (android.os.Build.VERSION.SDK_INT >= 29) runCatching {
@@ -698,6 +715,7 @@ class MainActivity : AppCompatActivity() {
         }
         l.onLog = { s -> Diag.d("link", s); runOnUiThread { log(s) } }
         l.onSticks = { lx, ly, rx, ry ->
+            pilot.noteRc(lx, ly, rx, ry)   // K-18 kill switch: RC takeover must stop the relay
             fieldPage?.onSticks(lx, ly, rx, ry)
             recorder.sticks(lx, ly, rx, ry)
             if ((pilot.engaged || pcLink?.engaged == true) && maxOf(Math.abs(lx), Math.abs(ly), Math.abs(rx), Math.abs(ry)) > 0.25f) {
@@ -706,6 +724,8 @@ class MainActivity : AppCompatActivity() {
         }
         l.onTelemetry = { t ->
             pilot.tele = t
+            k18Tele = t   // K-18: gimbal/heading/alt feed for the depth->OccMap projection
+            k18Pos = if (t.lat != 0.0) Geo.northEast(if (t.homeSet) t.homeLat else t.lat, if (t.homeSet) t.homeLon else t.lon, t.lat, t.lon) else Pair(0f, 0f)
             updateCamRates(t)
             autoRecState.autoRecord(t)   // auto-record each flight (ownership lives in AutoRecordState)
             recorder.telemetry(t)

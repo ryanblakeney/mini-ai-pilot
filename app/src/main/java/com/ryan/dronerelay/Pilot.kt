@@ -28,6 +28,18 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
     @Volatile var lastGuardReasons: List<String> = emptyList()   // drift-guard trace (separate: lastReasons stays safety-only)
     var driftGuardEnabled = true                 // Option D residual drift-guard (K-16 duty; DriftGuard.kt)
     var boundary: BoundaryMap = NoBoundary       // K-18 wires the real OccMap/stop_v here
+    // ---- K-18 v2 pipeline + kill switch ----
+    @Volatile var behaviorV2: FollowV2Behavior? = null   // the V2 follower used in Mode.POLICY when armed (PolicyBehavior stays as the legacy v1 fallback)
+    private var occV2: OccMap? = null                    // constructed together with behaviorV2 (armV2Pipeline); also wired to `boundary`
+    @Volatile var killStopPressed = false                // external kill trigger (stop button wired to the kill path; STOP itself always stops anyway)
+    @Volatile private var lastFrameMs = 0L               // newest vision frame delivery (kill switch: frame age)
+    @Volatile private var rcMaxAbs = 0f                  // newest remote-stick max deflection (kill switch: RC takeover)
+    @Volatile private var rcMs = 0L                      // when rcMaxAbs was set (stale readings fall back to 0)
+    private val killCfg = KillConfig()
+    fun noteFrameMs(tMs: Long) { if (tMs > lastFrameMs) lastFrameMs = tMs }
+    fun noteRc(lx: Float, ly: Float, rx: Float, ry: Float) { rcMaxAbs = maxOf(kotlin.math.abs(lx), kotlin.math.abs(ly), kotlin.math.abs(rx), kotlin.math.abs(ry)); rcMs = System.currentTimeMillis() }
+    /** K-18 arm point: install the v2 stack (OccMap boundary + behaviour + fresh policy). Pilot thread or UI thread before engage. */
+    fun armV2Pipeline(beh: FollowV2Behavior, occ: OccMap) { occV2 = occ; boundary = occ; behaviorV2 = beh }
     private var lastGuardLogMs = 0L
     @Volatile var lastCmd = VelCmd.ZERO; private set
     @Volatile var lastProposed = VelCmd.ZERO; private set
@@ -64,6 +76,7 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
             if (ok) {
                 homeLat = if (t.homeSet) t.homeLat else t.lat; homeLon = if (t.homeSet) t.homeLon else t.lon; homeKnown = t.lat != 0.0
                 safety.reset(); roster.reset(); seenKeys.clear(); rosterEntries = emptyList(); setMode(Mode.HOLD); startLoop(); onLog("ENGAGED (hover under app control). Remote sticks may be ignored until STOP.")
+                if (lastFrameMs == 0L) lastFrameMs = System.currentTimeMillis()   // kill switch: don't fire on "never had a frame" before the first delivery
             }
             done(ok, msg)
         }
@@ -95,9 +108,14 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
         if (m == mode) return
         if (m == Mode.FOLLOW) follow = FollowBehavior({ followFt / Range.FT })
         if (m == Mode.POLICY) {
-            val p = policy; val t = tele
-            if (p == null || !p.available) { onLog("policy not available"); return }
-            if (t != null) { val (n, e) = Geo.northEast(homeLat, homeLon, t.lat, t.lon); p.setHold(n, e, t.altM.toFloat()) }
+            val v2 = behaviorV2
+            if (v2 != null) {
+                v2.onEngage(System.currentTimeMillis())   // episode start: zero-pad the frame stack, reset supervisor/map
+            } else {
+                val p = policy; val t = tele
+                if (p == null || !p.available) { onLog("policy not available"); return }
+                if (t != null) { val (n, e) = Geo.northEast(homeLat, homeLon, t.lat, t.lon); p.setHold(n, e, t.altM.toFloat()) }
+            }
         }
         if (m == Mode.ROUTE && route == null) { onLog("no route loaded"); return }
         mode = m; onLog("mode -> $m"); recorder?.event("mode", m.name); post()
@@ -149,6 +167,15 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
     private fun tick(now: Long) {
         val t = tele; val l = link; val s = safety
         if (l == null || t == null) { stop("no link/telemetry"); return }
+        // K-18 kill switch: BEFORE any behaviour runs, while engaged (card: on reason -> stop("kill-switch: ...")).
+        // Frame age counts from the last vision delivery only once a frame has ever arrived; RC readings older
+        // than 1 s are forgotten (some aircraft never emit stick telemetry at all — SimLink keeps it 0).
+        if (engaged) {
+            val frameAge = if (lastFrameMs == 0L) 0L else now - lastFrameMs
+            val rc = if (now - rcMs > 1000) 0f else rcMaxAbs
+            val kill = KillSwitch.evaluate(now, frameAge, t.batteryPct, rc, killStopPressed, killCfg)
+            if (kill != null) { stop("kill-switch: $kill"); return }
+        }
         val (n, e) = if (homeKnown) Geo.northEast(homeLat, homeLon, t.lat, t.lon) else Pair(0f, 0f)
         val heading = t.yaw.toFloat()
         // choose the followed track: class auto-pick runs ONCE (first ever match), never again — after a loss the behaviour searches and
@@ -162,7 +189,7 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
         val ob = obstacle
         if (mode == Mode.SCAN) updateRoster(heading, now)
         val obs = Observation(t, now, target, ob, n, e, heading, tracks)
-        val beh: Behavior = when (mode) { Mode.FOLLOW -> follow; Mode.SCAN -> ScanBehavior; Mode.POLICY -> policy ?: HoldBehavior; Mode.ROUTE -> route ?: HoldBehavior; else -> HoldBehavior }
+        val beh: Behavior = when (mode) { Mode.FOLLOW -> follow; Mode.SCAN -> ScanBehavior; Mode.POLICY -> behaviorV2 ?: policy ?: HoldBehavior; Mode.ROUTE -> route ?: HoldBehavior; else -> HoldBehavior }
         var cmd = beh.step(obs)
         val rl = (beh as? FollowBehavior)?.consumeReLock()
         if (rl != null) { targetId = rl; recorder?.event("relock", "track $rl ${follow.identity.lastReport}"); onLog("re-locked onto the same person: ${follow.identity.lastReport}") }
