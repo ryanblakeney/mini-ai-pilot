@@ -1,0 +1,30 @@
+package com.ryan.dronerelay
+
+/**
+ * K-18 kill switch: the hard "anything unhealthy -> stop NOW" gate evaluated at the TOP of every pilot
+ * tick while engaged, BEFORE any behaviour runs. Pure logic, JVM-tested; the Pilot only feeds it numbers.
+ *
+ * Triggers (card K-18): vision frame older than 300 ms (the camera chain died), battery at/below 15%
+ * (the -1 "unknown" reading never triggers), a remote stick outside its 0.10 deadband (a human grabbed
+ * the radio — the relay must get out of the way), or the stop button pressed.
+ */
+class KillConfig(
+    val frameAgeMaxMs: Long = 300L,
+    val battPct: Int = 15,
+    val rcDeadband: Float = 0.10f,
+)
+
+object KillSwitch {
+    /** First hit wins; null = healthy. nowMs is kept in the signature for traceability of the evaluation tick. */
+    fun evaluate(
+        nowMs: Long, frameAgeMs: Long, batteryPct: Int, rcMaxAbsStick: Float, stopPressed: Boolean,
+        cfg: KillConfig = KillConfig(),
+    ): String? {
+        if (stopPressed) return "stop button pressed"
+        if (frameAgeMs > cfg.frameAgeMaxMs) return "vision frame ${frameAgeMs} ms stale (>${cfg.frameAgeMaxMs})"
+        if (batteryPct in 0..cfg.battPct) return "battery ${batteryPct}% <= ${cfg.battPct}%"
+        if (rcMaxAbsStick > cfg.rcDeadband)
+            return "rc stick ${String.format(java.util.Locale.US, "%.2f", rcMaxAbsStick)} outside deadband"
+        return null
+    }
+}
