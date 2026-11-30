@@ -25,6 +25,10 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
     private val seenKeys = HashSet<Int>()         // roster keys already logged this sweep
     @Volatile private var everLocked = false                // once a target has been picked/locked this follow session, class auto-pick is OFF (no wrong-person grabs)
     @Volatile var lastReasons: List<String> = emptyList(); private set
+    @Volatile var lastGuardReasons: List<String> = emptyList()   // drift-guard trace (separate: lastReasons stays safety-only)
+    var driftGuardEnabled = true                 // Option D residual drift-guard (K-16 duty; DriftGuard.kt)
+    var boundary: BoundaryMap = NoBoundary       // K-18 wires the real OccMap/stop_v here
+    private var lastGuardLogMs = 0L
     @Volatile var lastCmd = VelCmd.ZERO; private set
     @Volatile var lastProposed = VelCmd.ZERO; private set
     @Volatile var tele: Telemetry? = null
@@ -182,6 +186,17 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
         if (beh.finished) { onLog("target lost too long -> hover"); targetId = -1; targetClassWanted = -1; setMode(Mode.HOLD); cmd = VelCmd.ZERO }
         if (avoid) cmd = AvoidModifier.apply(cmd, ob, now, s.cfg)
         lastProposed = cmd
+        // drift-guard (safety > guard > policy: the guard rewrites the PROPOSAL; safety.filter below stays the last word
+        // and can still only reduce/refuse). Stateless P-control on the FC-leaked residual, see DriftGuard.kt (K-16).
+        var guardReasons: List<String> = emptyList()
+        if (driftGuardEnabled && mode != Mode.MANUAL) {
+            val g = DriftGuard.correct(cmd, t, n, e, boundary)
+            cmd = g.cmd; lastGuardReasons = g.reasons
+            if (g.reasons.isNotEmpty()) {
+                guardReasons = g.reasons
+                if (now - lastGuardLogMs >= 1000) { lastGuardLogMs = now; onLog("drift-guard: ${g.reasons.joinToString()}") }   // rate-limit like the re-id line
+            }
+        }
         val res = s.filter(cmd, SafetyInput(now, now, t.tMs, t.altM.toFloat(), n, e, heading, t.batteryPct, ob, homeKnown))
         lastReasons = res.reasons; lastCmd = res.cmd
         when (res.action) {
@@ -190,6 +205,6 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
             SafetyAction.NONE -> {}
         }
         if (!l.sendVel(res.cmd)) { stop("link refused command"); return }
-        recorder?.command(now, mode.name, cmd, res.cmd, res.reasons)
+        recorder?.command(now, mode.name, cmd, res.cmd, res.reasons + guardReasons)
     }
 }
