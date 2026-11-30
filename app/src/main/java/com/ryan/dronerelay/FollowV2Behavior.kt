@@ -1,0 +1,133 @@
+package com.ryan.dronerelay
+
+import kotlin.math.abs
+import kotlin.math.atan
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.hypot
+import kotlin.math.sin
+
+/**
+ * K-18 pipeline integrator: the Mode.POLICY behaviour running the V2 follower end-to-end on the phone.
+ *
+ * Every 250 ms policy tick (the V2 DT contract; between ticks the last command is simply re-sent by the
+ * pilot loop): OccMap polar proximity + walker feature + body velocity + AGL -> [FollowV2Obs] 31-dim ->
+ * [FrameStack] x93 -> [ActionPolicy] (follow_v2_policy.onnx, physical [vx,vy,yaw_rate] with the in-graph
+ * vx>=0 clamp) -> hard decode clamp -> [FollowSupervisorV2] vz + gimbal (the deterministic truth_act pair:
+ * the LEARNED policy owns vx/vy/yaw, the DETERMINISTIC supervisor owns vz/gimbal, ppo_follow_v2.step_policy)
+ * -> [StopShield] clone shield against the OccMap -> command. The DriftGuard boundary check stays behind it
+ * (Pilot.boundary = the same OccMap), safety layer keeps final authority.
+ *
+ * Walker feature state mirrors WalkerDetector (follow_pilot.py L622) SIMPLIFIED for the phone: a Track this
+ * tick means the app tracker already passed identity (TargetIdentity owns re-acquisition — this behaviour
+ * never grabs a guessed person); the world estimate is HELD in the home frame while unseen, so own-motion
+ * odometry comes free from telemetry, exactly like the detector's last-seen hold.
+ *
+ * Lost-person: tss > 20 s of no sighting -> finished=true -> the Pilot drops to HOLD (documented choice,
+ * card K-18; the 10 s tss obs cap trains amnesia well before that).
+ */
+class FollowV2Behavior(
+    private val occ: OccMap,
+    private val supervisor: FollowSupervisorV2,
+    private val policy: ActionPolicy,
+    private val link: () -> FlightLink?,
+    private val onLog: (String) -> Unit = {},
+) : Behavior {
+    override val name = "follow-v2"
+
+    private val frames = FrameStack()
+    private var prevMs = 0L
+    private var lastPolicyMs = 0L
+    private var engagedMs = 0L
+
+    // walker feature memory (WalkerDetector-style hold; home frame => odometry is free)
+    private var estN = Float.NaN; private var estE = Float.NaN
+    private var tssS = 0f
+    private var lastVx = 0f; private var lastVy = 0f
+
+    @Volatile private var gaveUp = false
+    override val finished get() = gaveUp
+
+    @Volatile var lastCmd = VelCmd.ZERO; private set
+    @Volatile var lastGimbalPitchDeg = Float.NaN; private set
+    private var lastSentGimbal = Float.NaN
+    @Volatile var lastInferMs = 0L; private set
+    @Volatile var lastOccMs = 0L; private set
+    @Volatile var lastState = FollowSupervisorV2.State.FOLLOW; private set
+    private var logTick = 0
+
+    /** Pilot calls this on mode entry (and reset between policy runs): episode semantics restart, zero-pad. */
+    fun onEngage(nowMs: Long) {
+        frames.reset(); supervisor.reset(); occ.reset()
+        estN = Float.NaN; estE = Float.NaN; tssS = 0f; lastVx = 0f; lastVy = 0f
+        prevMs = 0L; lastPolicyMs = 0L; engagedMs = nowMs; gaveUp = false
+        lastCmd = VelCmd.ZERO; lastSentGimbal = Float.NaN; lastGimbalPitchDeg = Float.NaN
+    }
+
+    override fun step(o: Observation): VelCmd {
+        val t = o.tele ?: return lastCmd
+        val now = o.nowMs
+        val dt = if (prevMs == 0L) 0.25f else ((now - prevMs).coerceIn(1L, 500L) / 1000f)
+        prevMs = now
+        val headingRad = Math.toRadians(o.headingDeg.toDouble())
+        val hfovRad = Math.toRadians(HFOV_DEG)
+
+        // ---- walker feature state ----
+        val tg = o.target
+        if (tg != null) {
+            val r = if (!tg.rangeM.isNaN()) tg.rangeM else if (!estN.isNaN()) hypot(estN - o.northM, estE - o.eastM) else FALLBACK_RANGE
+            val off = FollowV2Policy.bearingOffRad(tg.box.cx, hfovRad)
+            val brg = headingRad + off
+            estN = o.northM + (r * cos(brg)).toFloat()
+            estE = o.eastM + (r * sin(brg)).toFloat()
+            tssS = 0f
+        } else if (estN.isNaN()) {
+            tssS = ((now - engagedMs).coerceAtLeast(0L) / 1000f)      // never seen: honest zero feature, tss grows (python: [0,0,0,t])
+        } else {
+            tssS += dt                                                 // hold the estimate; range/bearing change via own motion only
+        }
+        if (tssS > GIVEUP_TSS_S && !estN.isNaN()) { gaveUp = true; return VelCmd.ZERO }
+        val seen = !estN.isNaN() && tssS <= 0.01f
+        val range = if (estN.isNaN()) 0f else hypot(estN - o.northM, estE - o.eastM)
+        val bErr = if (estN.isNaN()) 0f else OccMap.wrap(atan2((estE - o.eastM).toDouble(), (estN - o.northM).toDouble()) - headingRad).toFloat()
+
+        // ---- 4 Hz policy tick ----
+        if (now - lastPolicyMs >= POLICY_PERIOD_MS) {
+            lastPolicyMs = now
+            val t0 = System.nanoTime()
+            val prox = occ.polarProximity(o.northM, o.eastM, headingRad)
+            lastOccMs = (System.nanoTime() - t0) / 1_000_000
+            // body velocity from telemetry ground velocity (world NED) — the obs was built from exactly this rotation
+            val (vb, vs, _) = Geo.nedToBody(t.velN.toFloat(), t.velE.toFloat(), 0f, o.headingDeg)
+            val obs = FollowV2Obs.build(prox, bErr, range, seen, tssS, vb, vs, t.altM.toFloat())
+            val x93 = frames.stackAndPush(obs)
+            val t1 = System.nanoTime()
+            val act = try { policy.infer(x93) } catch (e: Throwable) { lastInferMs = -1L; FloatArray(3) }
+            lastInferMs = (System.nanoTime() - t1) / 1_000_000
+            val out = supervisor.step(if (estN.isNaN()) 99f else range, t.altM.toFloat(), POLICY_PERIOD_MS / 1000f)
+            lastState = out.state
+            // learned [vx,vy,yaw] + deterministic (vz, gimbal): down = -vz (VelCmd down-positive convention)
+            lastCmd = FollowV2Policy.decode(act, -out.vz, act.getOrElse(2) { 0f })
+            lastGimbalPitchDeg = out.gimbalActualDeg
+            val g = link()?.let { it }
+            if (lastSentGimbal.isNaN() || abs(out.gimbalActualDeg - lastSentGimbal) >= 1.0f) {
+                if (g != null && g.setGimbalPitch(out.gimbalActualDeg)) lastSentGimbal = out.gimbalActualDeg
+            }
+            if (logTick++ % 20 == 0)   // one perf/state line every ~5 s of policy ticks
+                onLog("v2 pipeline: occ pts ${occ.pointCount}, infer $lastInferMs ms, occ $lastOccMs ms, state ${out.state}, tss ${String.format(java.util.Locale.US, "%.1f", tssS)}")
+        }
+        // clone shield AFTER the policy command (card K-18): scale the planar velocity to stop_v(clear)
+        val scaled = StopShield.scale(lastCmd, occ, o.northM, o.eastM, headingRad, true)
+        return FollowV2Policy.sanitize(FollowV2Behavior.reclamp(scaled.cmd))
+    }
+
+    companion object {
+        const val POLICY_PERIOD_MS = 250L          // the V2 DT contract (4 Hz)
+        const val HFOV_DEG = 72.0                  // the app's camera constant (CameraMotion.fromRates default)
+        const val GIVEUP_TSS_S = 20f               // documented choice: fall back to HOLD after 20 s no-sighting
+        const val FALLBACK_RANGE = 4.0f            // first-seen without a usable apparent-size range
+
+        /** Final forward-only guarantee at the behaviour exit (belt-and-braces after the shield re-rotation). */
+        fun reclamp(cmd: VelCmd): VelCmd = VelCmd(StopShield.hardForwardOnly(cmd.fwd), cmd.right, cmd.down, cmd.yawRate)
+    }
+}
