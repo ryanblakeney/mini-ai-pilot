@@ -15,11 +15,21 @@ class H(BaseHTTPRequestHandler):
         b = body.encode(); self.send_response(code); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
     def do_POST(self):
         u = urlparse(self.path)
-        if u.path == "/file":      # flight recordings from the app -> ~/dji-relay-logs/flights/<name>
-            name = os.path.basename(parse_qs(u.query).get("name", ["flight.jsonl"])[0])
-            n = min(int(self.headers.get("Content-Length", 0)), 50 * 1024 * 1024)
-            d = os.path.expanduser("~/dji-relay-logs/flights"); os.makedirs(d, exist_ok=True)
-            open(os.path.join(d, name), "wb").write(self.rfile.read(n))
+        if u.path == "/file":      # flight recordings from the app -> ~/dji-relay-logs/flights/[<flight>/]<name>
+            q = parse_qs(u.query)
+            name = os.path.basename(q.get("name", ["flight.jsonl"])[0])
+            n = int(self.headers.get("Content-Length", 0))
+            if n < 0 or n > 4 * 1024 * 1024 * 1024: return self._send(413, "too large")   # VID-1c: onboard video is big
+            d = os.path.expanduser("~/dji-relay-logs/flights")
+            if "flight" in q:      # REC-1 frame + VID-1c video uploads: name is sanitized above, the flight dir just as much
+                d = os.path.join(d, os.path.basename(q["flight"][0]))
+            os.makedirs(d, exist_ok=True)
+            with open(os.path.join(d, name), "wb") as out:   # VID-1c: stream to disk (was: read whole body into memory, 50 MB cap)
+                rem = n
+                while rem > 0:
+                    chunk = self.rfile.read(min(1 << 20, rem))
+                    if not chunk: break
+                    out.write(chunk); rem -= len(chunk)
             return self._send(200, "ok")
         n = min(int(self.headers.get("Content-Length", 0)), MAX)
         body = self.rfile.read(n).decode("utf-8", "replace")
