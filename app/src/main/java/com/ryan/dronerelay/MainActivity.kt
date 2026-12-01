@@ -104,7 +104,10 @@ class MainActivity : AppCompatActivity() {
         pilot.policy = PolicyBehavior(filesDir) { s -> Diag.d("policy", s); runOnUiThread { log(s) } }
         engine = PerceptionEngine(applicationContext, { s -> Diag.d("vision", s); runOnUiThread { log(s) } }) { tracks, dets, ob, stats ->
             pilot.onPerception(tracks, ob)
-            pilot.noteFrameMs(tracks.maxOfOrNull { it.lastSeenMs } ?: System.currentTimeMillis())   // K-18 kill switch: honest frame freshness
+            // K-18 kill switch: onResult only fires once per newly delivered & processed camera frame.
+            // Never use tracks.maxOfOrNull { it.lastSeenMs }: coasting/lost tracks freeze lastSeenMs and
+            // trip a false stale-frame kill while the camera is still streaming live.
+            pilot.noteFrameMs(System.currentTimeMillis())
             fieldPage?.onPerception(tracks, ob)
             // Before Engage only the IoU tracker runs, so a tap-selected person who leaves and returns becomes a NEW track
             // id and the selection is left behind. Re-match their appearance here (same gates as FollowBehavior's re-lock).

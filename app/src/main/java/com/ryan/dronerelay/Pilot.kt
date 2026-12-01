@@ -76,8 +76,9 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
         l.enableControl { ok, msg ->
             if (ok) {
                 homeLat = if (t.homeSet) t.homeLat else t.lat; homeLon = if (t.homeSet) t.homeLon else t.lon; homeKnown = t.lat != 0.0
-                safety.reset(); roster.reset(); seenKeys.clear(); rosterEntries = emptyList(); setMode(Mode.HOLD); startLoop(); onLog("ENGAGED (hover under app control). Remote sticks may be ignored until STOP.")
-                if (lastFrameMs == 0L) lastFrameMs = System.currentTimeMillis()   // kill switch: don't fire on "never had a frame" before the first delivery
+                safety.reset(); roster.reset(); seenKeys.clear(); rosterEntries = emptyList(); setMode(Mode.HOLD)
+                if (lastFrameMs == 0L) lastFrameMs = System.currentTimeMillis()   // kill switch: seed before startLoop() so the first tick cannot race on "never had a frame"
+                startLoop(); onLog("ENGAGED (hover under app control). Remote sticks may be ignored until STOP.")
             }
             done(ok, msg)
         }

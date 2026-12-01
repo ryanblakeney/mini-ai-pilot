@@ -109,6 +109,29 @@ class K18PilotV2Test {
     }
 
     @Test
+    fun coastingTrackDoesNotTriggerStaleFrameKillWhileFramesStream() {
+        val r = Rig()
+        val staleTrackMs = System.currentTimeMillis() - 1_500L
+        val coasting = Track(id = 1, cls = 0, box = Det(0, 0.8f, 0.4f, 0.3f, 0.6f, 0.7f), firstMs = staleTrackMs, lastSeenMs = staleTrackMs).apply { lostMs = 1_500L }
+        r.engagePolicy()
+        // Feed a coasting track alongside live frame-completion timestamps (100 ms cadence, ~10 fps):
+        // must stay engaged rather than tripping >300 ms stale kill on the coasting track's old lastSeenMs.
+        val t0 = System.currentTimeMillis()
+        while (System.currentTimeMillis() - t0 < 800L) {
+            r.pilot.tele = tele(r.batt)
+            r.pilot.onPerception(listOf(coasting), null)
+            r.pilot.noteFrameMs(System.currentTimeMillis())
+            Thread.sleep(90)
+        }
+        assertTrue("must stay engaged while live frames arrive despite coasting track: ${r.logs}", r.pilot.engaged)
+        assertEquals(Mode.POLICY, r.pilot.mode)
+        // Once live frames actually stop, kill switch must still trip.
+        val died = r.pollUntil(5_000) { !r.pilot.engaged }
+        assertTrue("kill switch must still fire when live frames actually stop", died)
+        assertTrue(r.logs.any { it.contains("kill-switch: vision frame") })
+    }
+
+    @Test
     fun rcStickTriggersKillSwitch() {
         val r = Rig()
         r.engagePolicy()
