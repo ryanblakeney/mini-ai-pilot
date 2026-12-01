@@ -35,6 +35,19 @@ class SimGateTest {
         assertTrue(g.simStartedMs > 0)
     }
 
+    @Test fun liveFlightUnlockPermitsStickAndRelocksCleanly() {
+        val g = SimGate()
+        assertFalse(g.liveFlightUnlocked)
+        assertFalse(g.permitStickLive(true))
+        g.unlockLiveFlight()
+        assertTrue(g.liveFlightUnlocked)
+        assertTrue(g.permitStickLive(true))
+        assertFalse(g.permitStickLive(false))
+        g.lockLiveFlight()
+        assertFalse(g.liveFlightUnlocked)
+        assertFalse(g.permitStickLive(true))
+    }
+
     @org.junit.Test fun simHomeSkipsNanAndZero() {
         org.junit.Assert.assertFalse(SimGate.validHome(Double.NaN, Double.NaN))
         org.junit.Assert.assertFalse(SimGate.validHome(0.0, 0.0))

@@ -36,6 +36,7 @@ class HudActions(
     val field: () -> Unit = {},   // FIELD TEST page (open-field hardware validation) — Map | Field switch pair
     val legacyLayout: () -> Unit,
     val devSim: () -> Unit = {},   // S9b: props-off FC-simulator bench dialog (button in Settings + long-press Aircraft)
+    val realFlight: () -> Unit = {}, // K-21: explicit outdoor real-flight virtual-stick unlock (0.7 m/s cap)
     val tacHud: () -> Unit = {},   // tactical HUD on/off (Settings > Display)
 )
 
@@ -428,6 +429,7 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
         col.addView(header("Connect"))
         col.addView(panelRow(flat("Aircraft") { actions.connect(false) }.apply { setOnLongClickListener { actions.devSim(); true } }, flat("Simulator") { actions.connect(true) }))
         col.addView(panelRow(flat("FC simulator (props-off bench)") { actions.devSim() }))
+        col.addView(panelRow(flat("Real Flight Unlock (0.7 m/s cap)") { actions.realFlight() }))
         simHost = EditText(ctx).apply { hint = "laptop IP (sim)"; textSize = 12f; setTextColor(Color.WHITE); setHintTextColor(Color.GRAY) }
         col.addView(simHost)
         col.addView(header("Flight mode"))

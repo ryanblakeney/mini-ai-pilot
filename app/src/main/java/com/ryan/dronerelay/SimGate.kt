@@ -13,6 +13,9 @@ class SimGate {
     /** True only after the SDK confirms the FC simulator actually started. Never true by default. */
     @Volatile var simConfirmed: Boolean = false; private set
 
+    /** True only after the pilot explicitly unlocks outdoor live flight in the UI. Fail-closed on boot/disconnect. */
+    @Volatile var liveFlightUnlocked: Boolean = false; private set
+
     /** Wall-clock ms of the last confirmed start (0 = never). Diagnostics only, not the gate. */
     @Volatile var simStartedMs: Long = 0L; private set
 
@@ -22,8 +25,13 @@ class SimGate {
     /** Called on stop (whatever the SDK reports) and on any doubt. Fail closed. */
     fun confirmStopped() { simConfirmed = false }
 
-    /** The gate DjiLink consults on every stick send: both the confirmed FC sim AND armed control. */
+    /** Explicit outdoor live-flight unlock (K-21: requires user confirmation in UI; cleared on disconnect). */
+    fun unlockLiveFlight() { liveFlightUnlocked = true }
+    fun lockLiveFlight() { liveFlightUnlocked = false }
+
+    /** The gate DjiLink consults on every stick send: confirmed FC sim (or explicit live-flight unlock) AND armed control. */
     fun permitStick(simConfirmed: Boolean, controlOn: Boolean): Boolean = simConfirmed && controlOn
+    fun permitStickLive(controlOn: Boolean): Boolean = (simConfirmed || liveFlightUnlocked) && controlOn
 
     companion object {
         /** Static view of the exact same decision (unit tests target this entry point). */

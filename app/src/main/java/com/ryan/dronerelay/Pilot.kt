@@ -57,7 +57,10 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
     val engaged get() = mode != Mode.MANUAL
 
     /** Runtime geofence change (7b uses this): rebuilds the safety layer with a new max radius. */
-    fun setFenceM(m: Float) { val v = m.coerceIn(5f, 200f); fenceM = v; safety = SafetyLayer(SafetyConfig(maxRadiusM = v)) }
+    fun setFenceM(m: Float) { val v = m.coerceIn(5f, 200f); fenceM = v; safety = SafetyLayer(safety.cfg.copy(maxRadiusM = v)) }
+
+    /** K-21: cap max horizontal speed at runtime (e.g. 0.7 m/s on real-flight unlock). */
+    fun setMaxHorizMps(mps: Float) { safety = SafetyLayer(safety.cfg.copy(maxHoriz = mps.coerceIn(0.3f, 2.0f))) }
 
     /** A tap-pick counts as a lock: the class auto-pick must never overwrite it. */
     fun noteTargetPicked() { everLocked = true; follow.resetIdentity() }

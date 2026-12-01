@@ -87,7 +87,7 @@ class DjiLink(private val ctx: Context) : FlightLink {
                         log("registration failed: ${e?.description}")
                     }
                 }
-                override fun onProductDisconnect() { status = "aircraft disconnected"; log("product disconnected") }
+                override fun onProductDisconnect() { simGate.lockLiveFlight(); status = "aircraft disconnected"; log("product disconnected (real flight locked)") }
                 override fun onProductConnect(p: BaseProduct?) { log("product connected: ${p?.model}"); attach(p) }
                 override fun onProductChanged(p: BaseProduct?) { log("product changed: ${p?.model}"); attach(p) }
                 override fun onComponentChange(k: BaseProduct.ComponentKey?, o: BaseComponent?, n: BaseComponent?) {
@@ -226,7 +226,7 @@ class DjiLink(private val ctx: Context) : FlightLink {
     /** Edge-triggered refusal log: at most once per sim/control state change, never at 20 Hz. controlOn=false stays silent as before. */
     private fun refuseStick() {
         if (!controlOn) return
-        if (!stickRefusalLogged) { stickRefusalLogged = true; log("virtual stick refused: FC simulator not running (dev sim toggle OFF)") }
+        if (!stickRefusalLogged) { stickRefusalLogged = true; log("virtual stick refused: unlock Real Flight or start FC simulator first") }
     }
 
     /** Virtual stick ON with: velocity in the body frame (forward/right), vertical velocity, yaw as angular velocity. */
@@ -299,7 +299,7 @@ class DjiLink(private val ctx: Context) : FlightLink {
     }
 
     override fun sendVel(cmd: VelCmd): Boolean {
-        if (!simGate.permitStick(simGate.simConfirmed, controlOn)) { refuseStick(); return false }
+        if (!simGate.permitStickLive(controlOn)) { refuseStick(); return false }
         val f = fc() ?: return false
         if (groundMode) { try { f.rollPitchCoordinateSystem = FlightCoordinateSystem.BODY; groundMode = false } catch (_: Throwable) { return false } }
         // DJI BODY + VELOCITY: pitch (arg 1) = right (Y), roll (arg 2) = forward (X). Mapping lives in DjiAxes (unit-tested).
@@ -309,7 +309,7 @@ class DjiLink(private val ctx: Context) : FlightLink {
     }
 
     override fun sendGroundVel(vn: Float, ve: Float, vd: Float, yawRate: Float): Boolean {
-        if (!simGate.permitStick(simGate.simConfirmed, controlOn)) { refuseStick(); return false }
+        if (!simGate.permitStickLive(controlOn)) { refuseStick(); return false }
         val f = fc() ?: return false
         if (!groundMode) { try { f.rollPitchCoordinateSystem = FlightCoordinateSystem.GROUND; groundMode = true } catch (_: Throwable) { return false } }
         // GROUND + VELOCITY: pitch (arg 1) = east, roll (arg 2) = north. Mapping lives in DjiAxes (unit-tested).
@@ -321,7 +321,7 @@ class DjiLink(private val ctx: Context) : FlightLink {
     /** Bench build: take-off is locked exactly like the sticks - only while the FC simulator is CONFIRMED running (fail closed).
      *  (0.13.5 and earlier sent startTakeoff to the real aircraft unconditionally.) */
     override fun takeoff(done: (Boolean, String) -> Unit) {
-        if (!simGate.simConfirmed) { log("take-off refused: FC simulator not running (bench build)"); return done(false, "locked - turn the FC simulator ON first (props off)") }
+        if (!simGate.simConfirmed && !simGate.liveFlightUnlocked) { log("take-off refused: unlock Real Flight or start FC simulator first"); return done(false, "locked - unlock Real Flight or start FC sim first") }
         val f = fc() ?: return done(false, "no flight controller")
         log("takeoff requested | " + stateSummary())
         f.startTakeoff(object : CommonCallbacks.CompletionCallback<DJIError> {

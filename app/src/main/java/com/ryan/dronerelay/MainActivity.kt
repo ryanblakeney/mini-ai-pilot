@@ -208,6 +208,7 @@ class MainActivity : AppCompatActivity() {
             field = { showField() },
             legacyLayout = { prefs.edit().putString("layout", "legacy").apply(); recreate() },
             devSim = { devSimDialog() },
+            realFlight = { realFlightDialog() },
             tacHud = { toggleTacHud() }
         ))
         h.setVideo(video)
@@ -564,8 +565,30 @@ class MainActivity : AppCompatActivity() {
         d.startSim(lat, lon) { _, m -> runOnUiThread { log(m); refreshButtons() } }
     }
 
-    /** The dev bench FC-sim flag appended to the status line whenever the SDK confirmed the simulator running. */
-    private fun simTag() = if (dji?.simGate?.simConfirmed == true) "  FC-SIM ON" else ""
+    /** K-21: explicit outdoor real-flight unlock (caps max horizontal speed at 0.7 m/s; clears on disconnect). */
+    private fun realFlightDialog() {
+        val d = dji ?: return log("connect the Aircraft link first")
+        if (d.simGate.liveFlightUnlocked) {
+            d.simGate.lockLiveFlight(); pilot.stop("real flight locked"); log("REAL FLIGHT LOCKED"); refreshButtons(); return
+        }
+        confirm("Unlock REAL FLIGHT?",
+            "Allows virtual sticks WITHOUT the FC simulator.\n\n" +
+            "• Horizontal speed capped at 0.7 m/s\n" +
+            "• Nudge any RC stick (>10%) or tap STOP for instant takeover\n" +
+            "• Only use outdoors in open space after manual hover.") {
+            d.simGate.unlockLiveFlight()
+            pilot.setMaxHorizMps(0.7f)
+            log("REAL FLIGHT UNLOCKED (speed cap 0.7 m/s — tap again to lock)")
+            refreshButtons()
+        }
+    }
+
+    /** The dev bench FC-sim / live-flight flag appended to the status line. */
+    private fun simTag() = when {
+        dji?.simGate?.simConfirmed == true -> "  FC-SIM ON"
+        dji?.simGate?.liveFlightUnlocked == true -> "  LIVE FLIGHT (0.7 m/s)"
+        else -> ""
+    }
     private fun setStatus(s: String) { statusBase = s; if (::statusTv.isInitialized) statusTv.text = s + simTag() }
     private fun needEngaged(f: () -> Unit) { if (!pilot.engaged) log("Engage first") else f() }
     private fun confirmEngage() {
@@ -700,6 +723,9 @@ class MainActivity : AppCompatActivity() {
                 d.onYuv = yuv@{ fmt, buf, w, h ->
                     if (isFinishing || isDestroyed) return@yuv
                     val now = System.currentTimeMillis()
+                    // K-18 kill switch: raw camera frame arrival proves the camera/airlink chain is alive
+                    // even if YOLO/depth spikes briefly >300 ms under thermal status 2.
+                    pilot.noteFrameMs(now)
                     // preview/vision up to ~20 fps; eased off automatically when the phone reports heat (PowerManager thermal status)
                     if (now - lastFrameMs < (if (thermal >= 3) 140 else if (thermal >= 2) 90 else 50)) return@yuv
                     lastFrameMs = now
