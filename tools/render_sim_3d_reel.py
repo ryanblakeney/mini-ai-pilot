@@ -450,10 +450,10 @@ def render_frame(
 
     if has_pov:
         # Subtle badge on POV card
-        draw.rounded_rectangle([SAFE_X0 + 12, 366, SAFE_X0 + 278, 396], radius=8, fill=(10, 16, 26, 205))
+        draw.rounded_rectangle([SAFE_X0 + 12, 366, SAFE_X0 + 332, 396], radius=8, fill=(10, 16, 26, 205))
         draw.text((SAFE_X0 + 22, 372), f"UNREAL CAM POV  |  GIMBAL {r['gimbal']:+.0f}°", font=f_small, fill=(120, 245, 185, 255))
         # Subtle label on 3D view
-        draw.rounded_rectangle([SAFE_X0 + 12, 778, SAFE_X0 + 305, 808], radius=8, fill=(10, 16, 26, 205))
+        draw.rounded_rectangle([SAFE_X0 + 12, 778, SAFE_X0 + 325, 808], radius=8, fill=(10, 16, 26, 205))
         draw.text((SAFE_X0 + 22, 784), f"LIVE 3D VOXEL MAP  |  {len(vox)} CELLS", font=f_small, fill=(255, 205, 95, 255))
     else:
         draw.text((SAFE_X1 - 210, 366), "24-RAY POLAR RADAR", font=f_small, fill=(160, 210, 245, 255))
