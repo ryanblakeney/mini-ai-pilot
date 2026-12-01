@@ -124,6 +124,11 @@ class DepthCloudMapper(
             ) SubjectMask.apply(metric, w, h, Math.toRadians(headingDeg), gimbalDeg, altM, est) else 0
         } else 0
         val pts = DepthCloudMath.backproject(metric, w, h, gimbalDeg.toFloat(), headingDeg, altM, tMs)
-        occ.addCloud(DepthCloudMath.offset(pts, posN, posE))
+        // Reject ground/lawn points (upM < 0.8 m) and high canopy above the drone so outdoor grass does not
+        // fill OccMap at 0.3-1.5 m and freeze FollowV2Policy's forward velocity to 0.
+        val zLo = if (altM >= 1.2) 0.75 else -0.5
+        val zHi = altM + 1.2
+        val bandPts = pts.filter { it.upM >= zLo && it.upM <= zHi }
+        occ.addCloud(DepthCloudMath.offset(bandPts, posN, posE))
     }
 }
