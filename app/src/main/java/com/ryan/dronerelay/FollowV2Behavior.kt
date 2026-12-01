@@ -1,7 +1,6 @@
 package com.ryan.dronerelay
 
 import kotlin.math.abs
-import kotlin.math.atan
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.hypot
@@ -24,7 +23,8 @@ import kotlin.math.sin
  * odometry comes free from telemetry, exactly like the detector's last-seen hold.
  *
  * Lost-person: tss > 20 s of no sighting -> finished=true -> the Pilot drops to HOLD (documented choice,
- * card K-18; the 10 s tss obs cap trains amnesia well before that).
+ * card K-18; the 10 s tss obs cap trains amnesia well before that). A never-acquired target times out on
+ * the same 20 s window (tss measured from engage), added by K18-REV-C.
  */
 class FollowV2Behavior(
     private val occ: OccMap,
@@ -46,7 +46,6 @@ class FollowV2Behavior(
     // walker feature memory (WalkerDetector-style hold; home frame => odometry is free)
     private var estN = Float.NaN; private var estE = Float.NaN
     private var tssS = 0f
-    private var lastVx = 0f; private var lastVy = 0f
 
     @Volatile private var gaveUp = false
     override val finished get() = gaveUp
@@ -69,7 +68,7 @@ class FollowV2Behavior(
     /** Pilot calls this on mode entry (and reset between policy runs): episode semantics restart, zero-pad. */
     fun onEngage(nowMs: Long) {
         frames.reset(); supervisor.reset(); occ.reset()
-        estN = Float.NaN; estE = Float.NaN; tssS = 0f; lastVx = 0f; lastVy = 0f; subjectEst = null
+        estN = Float.NaN; estE = Float.NaN; tssS = 0f; subjectEst = null
         prevMs = 0L; lastPolicyMs = 0L; engagedMs = nowMs; gaveUp = false
         lastCmd = VelCmd.ZERO; lastSentGimbal = Float.NaN; lastGimbalPitchDeg = Float.NaN
     }
@@ -96,7 +95,10 @@ class FollowV2Behavior(
         } else {
             tssS += dt                                                 // hold the estimate; range/bearing change via own motion only
         }
-        if (tssS > GIVEUP_TSS_S && !estN.isNaN()) { gaveUp = true; return VelCmd.ZERO }
+        // K18-REV-C: no `!estN.isNaN()` condition — in the never-seen branch tssS grows from engage time,
+        // so the same 20 s cap also times out a target that was NEVER acquired: the behaviour finishes and
+        // the Pilot falls back to HOLD instead of running the follow loop forever on zero sightings.
+        if (tssS > GIVEUP_TSS_S) { gaveUp = true; return VelCmd.ZERO }
         val seen = !estN.isNaN() && tssS <= 0.01f
         val range = if (estN.isNaN()) 0f else hypot(estN - o.northM, estE - o.eastM)
         val bErr = if (estN.isNaN()) 0f else OccMap.wrap(atan2((estE - o.eastM).toDouble(), (estN - o.northM).toDouble()) - headingRad).toFloat()
@@ -114,14 +116,16 @@ class FollowV2Behavior(
             val obs = FollowV2Obs.build(prox, bErr, range, seen, tssS, vb, vs, t.altM.toFloat())
             val x93 = frames.stackAndPush(obs)
             val t1 = System.nanoTime()
-            val act = try { policy.infer(x93) } catch (e: Throwable) { lastInferMs = -1L; FloatArray(3) }
+            var inferOk = true
+            val act = try { policy.infer(x93) } catch (e: Throwable) { inferOk = false; FloatArray(3) }
             lastInferMs = (System.nanoTime() - t1) / 1_000_000
+            if (!inferOk) lastInferMs = -1L   // K18-REV-C: failure sentinel set AFTER timing so it reaches the perf log
             val out = supervisor.step(if (estN.isNaN()) 99f else range, t.altM.toFloat(), POLICY_PERIOD_MS / 1000f)
             lastState = out.state
             // learned [vx,vy,yaw] + deterministic (vz, gimbal): down = -vz (VelCmd down-positive convention)
             lastCmd = FollowV2Policy.decode(act, -out.vz, act.getOrElse(2) { 0f })
             lastGimbalPitchDeg = out.gimbalActualDeg
-            val g = link()?.let { it }
+            val g = link()
             if (lastSentGimbal.isNaN() || abs(out.gimbalActualDeg - lastSentGimbal) >= 1.0f) {
                 if (g != null && g.setGimbalPitch(out.gimbalActualDeg)) lastSentGimbal = out.gimbalActualDeg
             }
