@@ -1,7 +1,5 @@
 package com.ryan.dronerelay
 
-import kotlin.math.PI
-import kotlin.math.atan
 import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.math.tan
@@ -63,7 +61,7 @@ object DepthCloudMath {
                     val nrm = kotlin.math.sqrt(bF * bF + bR * bR + bD * bD)
                     val (dN, dE) = Geo.bodyToNe((bF / nrm).toFloat(), (bR / nrm).toFloat(), headingDeg.toFloat())
                     out += OccPoint(
-                        (0.0 + dN * d).toFloat(), (0.0 + dE * d).toFloat(),
+                        dN * d, dE * d,
                         (altM - d * (bD / nrm)).toFloat(), tMs,
                     )
                 }
@@ -83,7 +81,10 @@ object DepthCloudMath {
      * farM at the frame's minimum disparity to nearM at the maximum (EMA lo/hi from ObstacleGrid.Norm style).
      */
     fun remapMetric(rel: FloatArray, lo: Float, hi: Float, nearM: Float = NEAR_M, farM: Float = FAR_M): FloatArray {
-        val span = (hi - lo).coerceAtLeast(1e-3f)
+        // K18-REV-C: degenerate span (lo >= hi, or lo/hi NaN from an upstream EMA bug) would clamp to 1e-3 and
+        // saturate every pixel to near-binary garbage depth. Conservative all-clear: report everything far.
+        if (!(hi > lo)) return FloatArray(rel.size) { farM }
+        val span = hi - lo
         return FloatArray(rel.size) { i ->
             val t = ((rel[i] - lo) / span).coerceIn(0f, 1f)
             farM - t * (farM - nearM)
