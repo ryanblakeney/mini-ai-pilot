@@ -43,6 +43,7 @@ class DjiLink(private val ctx: Context) : FlightLink {
     var onYuv: ((MediaFormat?, ByteBuffer, Int, Int) -> Unit)? = null
     @Volatile private var homeLat = 0.0; @Volatile private var homeLon = 0.0; @Volatile private var homeSet = false
     @Volatile private var goingHome = false; @Volatile private var fmode = ""; @Volatile private var motors = false
+    @Volatile private var ultrasonic = Double.NaN
     private var controlOn = false
     @Volatile private var groundMode = false   // which roll/pitch coordinate system the virtual stick is currently set to
     /** Props-off bench gate: virtual-stick sends are refused unless the FC-internal simulator is confirmed running (dev-only, fail closed). */
@@ -114,6 +115,8 @@ class DjiLink(private val ctx: Context) : FlightLink {
                 flying = s.isFlying; sats = s.satelliteCount
                 homeSet = s.isHomeLocationSet; s.homeLocation?.let { homeLat = it.latitude; homeLon = it.longitude }
                 goingHome = s.isGoingHome; fmode = s.flightModeString ?: ""; motors = s.areMotorsOn()
+                ultrasonic = if (s.isUltrasonicBeingUsed && !s.doesUltrasonicHaveError() && s.ultrasonicHeightInMeters > 0.1f)
+                    s.ultrasonicHeightInMeters.toDouble() else Double.NaN
                 emit()
             }
             try { (p as? Aircraft)?.remoteController?.setHardwareStateCallback { hs ->
@@ -143,7 +146,7 @@ class DjiLink(private val ctx: Context) : FlightLink {
     private fun emit() {
         // TODO(vision_pos): surface DJI vision-positioning availability on Telemetry.visionPos once a reliable 4.18 state source is chosen; stays false for now.
         onTelemetry?.invoke(Telemetry(System.currentTimeMillis(), "dji", pitch, roll, yaw, lat, lon, alt, vn, ve, vd, batt, gimbal, flying, sats,
-            homeLat, homeLon, homeSet, goingHome, fmode, motors))
+            homeLat, homeLon, homeSet, goingHome, fmode, motors, ultrasonicM = ultrasonic))
     }
 
     override fun disconnect() { codec?.cleanSurface(); codec = null; started = false }

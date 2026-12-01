@@ -15,6 +15,7 @@ data class Telemetry(
     val homeLat: Double = 0.0, val homeLon: Double = 0.0, val homeSet: Boolean = false,
     val goingHome: Boolean = false, val flightMode: String = "", val motorsOn: Boolean = false,
     val visionPos: Boolean = false,
+    val ultrasonicM: Double = Double.NaN,
 )
 
 /**

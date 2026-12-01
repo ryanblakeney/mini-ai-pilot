@@ -137,17 +137,23 @@ class MainActivity : AppCompatActivity() {
         }
         engine.start()
 
-        // K-18 v2 pipeline: OccMap-backed drift-guard boundary + the V2 follower in Mode.POLICY (follow_v2_policy.onnx).
+        // K-18 + 3D Rolling Voxel Map pipeline: Ultrasonic+Gimbal metric depth -> RollingVoxelMap (ray-carving + behind-drone memory) -> FollowV2Behavior + LocalDetourPlanner.
         run {
             val occ = OccMap()
+            val voxels = RollingVoxelMap()
+            val calibrator = MetricDepthCalibrator()
             val policyV2 = FollowV2Policy(this) { s -> Diag.d("policy", s); runOnUiThread { log(s) } }
-            val behV2 = FollowV2Behavior(occ, FollowSupervisorV2(), policyV2, { pilot.link }) { s -> Diag.d("pilot", s) }
+            val behV2 = FollowV2Behavior(occ, FollowSupervisorV2(), policyV2, { pilot.link }, { s -> Diag.d("pilot", s) }, voxels = voxels, calibrator = calibrator)
             pilot.armV2Pipeline(behV2, occ)
+            pilot.boundary = voxels   // DriftGuard also uses the 3D carved voxel map with real Mavic Mini R_SAFE=0.42m
             val mapper = DepthCloudMapper(occ,
                 tReference = { val t = k18Tele; Triple(t?.gimbalPitch ?: 0.0, t?.yaw ?: 0.0, t?.altM ?: 0.0) },
                 posReference = { k18Pos },
                 enabled = { pilot.engaged && k18Tele != null },
-                subjectRef = { behV2.subjectEst }, maskEnabled = { pilot.subjectMaskEnabled }, outdoorScale = true)
+                subjectRef = { behV2.subjectEst }, maskEnabled = { pilot.subjectMaskEnabled },
+                outdoorScale = true, voxels = voxels, calibrator = calibrator,
+                aglReference = { val t = k18Tele; t?.ultrasonicM?.takeIf { it.isFinite() && it > 0.2 } ?: (t?.altM ?: 0.0) },
+                onVoxelSnapshot = { tMs, pn, pe, z, yaw, pts -> recorder.voxelMap(tMs, pn, pe, z, yaw, pts) })
             engine.depthCloudSink = { flat, w, h, lo, hi, tMs -> mapper.onDepthFlat(flat, w, h, lo, hi, tMs) }
         }
 

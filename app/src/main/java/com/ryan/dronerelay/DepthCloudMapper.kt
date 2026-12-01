@@ -110,6 +110,10 @@ class DepthCloudMapper(
     // airborne (alt >= 1.2 m), blank the bottom 1/3 ground strip and remap onto [1.8 m, 8.0 m] so
     // open yard reads clear while closer real obstacles still populate OccMap & StopShield.
     private val outdoorScale: Boolean = false,
+    private val voxels: RollingVoxelMap? = null,
+    private val calibrator: MetricDepthCalibrator? = null,
+    private val aglReference: (() -> Double)? = null,
+    private val onVoxelSnapshot: ((Long, Float, Float, Float, Float, FloatArray) -> Unit)? = null,
 ) {
     /** Masked-pixel count of the last [onDepthFlat] (0 when masked off / no fresh estimate). Readable for diagnostics; the cadence log line is deliberately unchanged. */
     @Volatile var lastMaskedPx = 0; private set
@@ -118,31 +122,43 @@ class DepthCloudMapper(
         if (!enabled()) return
         val (gimbalDeg, headingDeg, altM) = tReference()
         val (posN, posE) = posReference()
-        val liveOutdoor = outdoorScale && altM >= 1.2
-        val nearM = if (liveOutdoor) 1.8f else DepthCloudMath.NEAR_M
-        val farM = if (liveOutdoor) 8.0f else DepthCloudMath.FAR_M
-        val metric = DepthCloudMath.remapMetric(flat, lo, hi, nearM = nearM, farM = farM)
-        if (liveOutdoor) {
-            // Blank bottom 1/3 ground strip (at alt >= 1.2 m, lower rows are lawn/ground)
+        val aglM = aglReference?.invoke()?.takeIf { it.isFinite() && it > 0.2 } ?: altM
+        val liveOutdoor = outdoorScale && aglM >= 1.2
+        val nearM = if (calibrator != null) MetricDepthCalibrator.MIN_M else if (liveOutdoor) 1.8f else DepthCloudMath.NEAR_M
+        val farM = if (calibrator != null) MetricDepthCalibrator.MAX_M else if (liveOutdoor) 8.0f else DepthCloudMath.FAR_M
+        val metric = if (calibrator != null) {
+            calibrator.toMetric(flat, w, h, lo, hi, gimbalDeg, aglM)
+        } else {
+            DepthCloudMath.remapMetric(flat, lo, hi, nearM = nearM, farM = farM)
+        }
+        if (liveOutdoor && calibrator == null) {
+            // Blank bottom 1/3 ground strip when using uncalibrated linear remap
             val groundRow = (h * 2) / 3
             if (groundRow < h && groundRow * w < metric.size) {
                 java.util.Arrays.fill(metric, groundRow * w, metric.size, 0f)
             }
         }
-        // ENV-2-R2 subject mask: AFTER remapMetric, BEFORE backproject (zeroed pixels are skipped by
+        // ENV-2-R2 subject mask: AFTER metric remap, BEFORE backproject (zeroed pixels are skipped by
         // backproject's d.isFinite && d >= nearM filter). Freshness gate: tss <= 0.5 s — no fresh tracker
         // estimate means NO masking (a real obstacle must never be blanked on a stale guess).
         lastMaskedPx = if (maskEnabled()) {
             val est = subjectRef()
             if (est != null && est.tssSec.isFinite() && est.tssSec <= SubjectMask.MAX_TSS_SEC &&
                 est.rangeM.isFinite() && est.rangeM >= SubjectMask.R_MIN_M
-            ) SubjectMask.apply(metric, w, h, Math.toRadians(headingDeg), gimbalDeg, altM, est) else 0
+            ) SubjectMask.apply(metric, w, h, Math.toRadians(headingDeg), gimbalDeg, aglM, est) else 0
         } else 0
-        val pts = DepthCloudMath.backproject(metric, w, h, gimbalDeg.toFloat(), headingDeg, altM, tMs, nearM = nearM, farM = farM)
+        val pts = DepthCloudMath.backproject(metric, w, h, gimbalDeg.toFloat(), headingDeg, aglM, tMs, nearM = nearM, farM = farM)
         // Reject ground/lawn points (upM < 0.75 m) and high canopy above the drone
-        val zLo = if (altM >= 1.2) 0.75 else -0.5
-        val zHi = altM + 1.2
-        val bandPts = pts.filter { it.upM >= zLo && it.upM <= zHi }
-        occ.addCloud(DepthCloudMath.offset(bandPts, posN, posE))
+        val zLo = if (aglM >= 1.2) 0.75 else -0.5
+        val zHi = aglM + 1.5
+        val worldPts = DepthCloudMath.offset(pts.filter { it.upM >= zLo && it.upM <= zHi }, posN, posE)
+        occ.addCloud(worldPts)
+        if (voxels != null) {
+            voxels.integrateRays(posN, posE, aglM.toFloat(), worldPts)
+            onVoxelSnapshot?.let { cb ->
+                val snap = voxels.snapshotOccupied(600)
+                if (snap.isNotEmpty()) cb(tMs, posN, posE, aglM.toFloat(), headingDeg.toFloat(), snap)
+            }
+        }
     }
 }

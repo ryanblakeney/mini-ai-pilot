@@ -32,6 +32,8 @@ class FollowV2Behavior(
     private val policy: ActionPolicy,
     private val link: () -> FlightLink?,
     private val onLog: (String) -> Unit = {},
+    private val voxels: RollingVoxelMap? = null,
+    private val calibrator: MetricDepthCalibrator? = null,
 ) : Behavior {
     override val name = "follow-v2"
 
@@ -39,6 +41,7 @@ class FollowV2Behavior(
     val available: Boolean get() = policy.available
 
     private val frames = FrameStack()
+    private val detour = LocalDetourPlanner()
     private var prevMs = 0L
     private var lastPolicyMs = 0L
     private var engagedMs = 0L
@@ -67,7 +70,7 @@ class FollowV2Behavior(
 
     /** Pilot calls this on mode entry (and reset between policy runs): episode semantics restart, zero-pad. */
     fun onEngage(nowMs: Long) {
-        frames.reset(); supervisor.reset(); occ.reset()
+        frames.reset(); supervisor.reset(); occ.reset(); voxels?.reset(); calibrator?.reset(); detour.reset()
         estN = Float.NaN; estE = Float.NaN; tssS = 0f; subjectEst = null
         prevMs = 0L; lastPolicyMs = 0L; engagedMs = nowMs; gaveUp = false
         lastCmd = VelCmd.ZERO; lastSentGimbal = Float.NaN; lastGimbalPitchDeg = Float.NaN
@@ -106,24 +109,33 @@ class FollowV2Behavior(
         subjectEst = if (estN.isNaN()) null else SubjectEst(bErr.toDouble(), range.toDouble(), tssS.toDouble())
 
         // ---- 4 Hz policy tick ----
+        val zAgl = (if (t.ultrasonicM.isFinite() && t.ultrasonicM > 0.2) t.ultrasonicM else t.altM).toFloat()
+        voxels?.lastZ = zAgl
         if (now - lastPolicyMs >= POLICY_PERIOD_MS) {
             lastPolicyMs = now
             val t0 = System.nanoTime()
-            val prox = occ.polarProximity(o.northM, o.eastM, headingRad)
+            val prox = voxels?.polarProximity(o.northM, o.eastM, headingRad, zAgl)
+                ?: occ.polarProximity(o.northM, o.eastM, headingRad)
             lastOccMs = (System.nanoTime() - t0) / 1_000_000
             // body velocity from telemetry ground velocity (world NED) — the obs was built from exactly this rotation
             val (vb, vs, _) = Geo.nedToBody(t.velN.toFloat(), t.velE.toFloat(), 0f, o.headingDeg)
-            val obs = FollowV2Obs.build(prox, bErr, range, seen, tssS, vb, vs, t.altM.toFloat())
+            val obs = FollowV2Obs.build(prox, bErr, range, seen, tssS, vb, vs, zAgl)
             val x93 = frames.stackAndPush(obs)
             val t1 = System.nanoTime()
             var inferOk = true
             val act = try { policy.infer(x93) } catch (e: Throwable) { inferOk = false; FloatArray(3) }
             lastInferMs = (System.nanoTime() - t1) / 1_000_000
             if (!inferOk) lastInferMs = -1L   // K18-REV-C: failure sentinel set AFTER timing so it reaches the perf log
-            val out = supervisor.step(if (estN.isNaN()) 99f else range, t.altM.toFloat(), POLICY_PERIOD_MS / 1000f)
+            val out = supervisor.step(if (estN.isNaN()) 99f else range, zAgl, POLICY_PERIOD_MS / 1000f)
             lastState = out.state
             // learned [vx,vy,yaw] + deterministic (vz, gimbal): down = -vz (VelCmd down-positive convention)
-            lastCmd = FollowV2Policy.decode(act, -out.vz, act.getOrElse(2) { 0f })
+            var cmd4 = FollowV2Policy.decode(act, -out.vz, act.getOrElse(2) { 0f })
+            // 3D detour / duck-under / parallax probe when blocked & stalled on real 3D voxel map
+            if (voxels != null) {
+                val dtr = detour.assist(cmd4, voxels, o.northM, o.eastM, headingRad, zAgl, range, seen)
+                if (dtr != null) cmd4 = dtr.cmd
+            }
+            lastCmd = cmd4
             lastGimbalPitchDeg = out.gimbalActualDeg
             val g = link()
             if (lastSentGimbal.isNaN() || abs(out.gimbalActualDeg - lastSentGimbal) >= 1.0f) {
@@ -131,13 +143,16 @@ class FollowV2Behavior(
             }
             val logNow = (logTick++ % 20 == 0)
             if (logNow) {
-                val sc = StopShield.scale(lastCmd, occ, o.northM, o.eastM, headingRad, true)
+                val sc = voxels?.let { StopShield.scale(lastCmd, it, o.northM, o.eastM, headingRad, zAgl, true) }
+                    ?: StopShield.scale(lastCmd, occ, o.northM, o.eastM, headingRad, true)
                 val maxProx = prox.maxOrNull() ?: 0f
-                onLog("v2 pipeline: occ pts ${occ.pointCount}, infer $lastInferMs ms, occ $lastOccMs ms, state ${out.state}, tss ${String.format(java.util.Locale.US, "%.1f", tssS)}, rng ${String.format(java.util.Locale.US, "%.1f", range)}m, maxP ${String.format(java.util.Locale.US, "%.2f", maxProx)}, rawFwd ${String.format(java.util.Locale.US, "%.2f", lastCmd.fwd)}, shFwd ${String.format(java.util.Locale.US, "%.2f", sc.cmd.fwd)}, clr ${String.format(java.util.Locale.US, "%.1f", sc.clearM)}m")
+                val voxStr = voxels?.let { ", vox ${it.occupiedCount}, dtr ${detour.lastAction}, cal ${if (calibrator?.lastCalibrated == true) "Y" else "N"}" } ?: ""
+                onLog("v2 pipeline: occ pts ${occ.pointCount}, infer $lastInferMs ms, occ $lastOccMs ms, state ${out.state}, tss ${String.format(java.util.Locale.US, "%.1f", tssS)}, rng ${String.format(java.util.Locale.US, "%.1f", range)}m, maxP ${String.format(java.util.Locale.US, "%.2f", maxProx)}, rawFwd ${String.format(java.util.Locale.US, "%.2f", lastCmd.fwd)}, shFwd ${String.format(java.util.Locale.US, "%.2f", sc.cmd.fwd)}, clr ${String.format(java.util.Locale.US, "%.1f", sc.clearM)}m$voxStr")
             }
         }
         // clone shield AFTER the policy command (card K-18): scale the planar velocity to stop_v(clear)
-        val scaled = StopShield.scale(lastCmd, occ, o.northM, o.eastM, headingRad, true)
+        val scaled = voxels?.let { StopShield.scale(lastCmd, it, o.northM, o.eastM, headingRad, zAgl, true) }
+            ?: StopShield.scale(lastCmd, occ, o.northM, o.eastM, headingRad, true)
         return FollowV2Policy.sanitize(FollowV2Behavior.reclamp(scaled.cmd))
     }
 

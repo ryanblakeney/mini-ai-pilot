@@ -19,8 +19,8 @@ import kotlin.math.sqrt
 object StopShield {
 
     /** The analytic stop-model inverse (EXACT follow_pilot.py L121 constants). */
-    fun stopV(clearM: Double): Double =
-        -0.2275 + 0.35 * sqrt(0.4225 + 5.7143 * max(0.0, clearM - OccMap.R_SAFE))
+    fun stopV(clearM: Double, rSafe: Double = OccMap.R_SAFE): Double =
+        -0.2275 + 0.35 * sqrt(0.4225 + 5.7143 * max(0.0, clearM - rSafe))
 
     /** Belt-and-braces forward-only clamp (twin_follow_env_v2 step: vx = max(0, a[0])). */
     fun hardForwardOnly(fwd: Float): Float = max(0f, fwd)
@@ -39,6 +39,20 @@ object StopShield {
         if (speed <= 0.01f) return Scaled(cmd, false, OccMap.RMAX)
         val clear = occ.rayClear(posN, posE, atan2(wE.toDouble(), wN.toDouble()))
         val vOk = stopV(clear)
+        if (speed <= vOk) return Scaled(cmd, false, clear)
+        val k = (vOk / speed).toFloat()
+        val (fF, fR, _) = Geo.nedToBody(wN * k, wE * k, 0f, Math.toDegrees(headingRad).toFloat())
+        return Scaled(VelCmd(fF, fR, cmd.down, cmd.yawRate), true, clear)
+    }
+
+    /** Overload for [RollingVoxelMap] using 3D flight-band clearance and the real Mavic Mini `rSafe`. */
+    fun scale(cmd: VelCmd, voxels: RollingVoxelMap, posN: Float, posE: Float, headingRad: Double, zAgl: Float, homeKnown: Boolean): Scaled {
+        if (!homeKnown) return Scaled(cmd, false, OccMap.RMAX)
+        val (wN, wE) = Geo.bodyToNe(cmd.fwd, cmd.right, Math.toDegrees(headingRad).toFloat())
+        val speed = hypot(wN, wE)
+        if (speed <= 0.01f) return Scaled(cmd, false, OccMap.RMAX)
+        val clear = voxels.rayClearAtZ(posN, posE, atan2(wE.toDouble(), wN.toDouble()), zAgl)
+        val vOk = stopV(clear, voxels.rSafe)
         if (speed <= vOk) return Scaled(cmd, false, clear)
         val k = (vOk / speed).toFloat()
         val (fF, fR, _) = Geo.nedToBody(wN * k, wE * k, 0f, Math.toDegrees(headingRad).toFloat())

@@ -56,6 +56,25 @@ class Recorder(private val ctx: Context, private val onLog: (String) -> Unit) {
         line("""{"k":"s","t":${System.currentTimeMillis()},"lx":$lx,"ly":$ly,"rx":$rx,"ry":$ry}""")
     }
     fun event(kind: String, info: String) { line("""{"k":"e","t":${System.currentTimeMillis()},"e":"$kind","i":"${info.replace("\"", "'")}"}""") }
+    @Volatile private var lastVoxelMs = 0L
+    /** 1 Hz 3D voxel-world snapshot (confirmed occupied voxel centres [n,e,u]) for study & 3D social video renders. */
+    fun voxelMap(now: Long, posN: Float, posE: Float, zAgl: Float, yawDeg: Float, flatNeu: FloatArray) {
+        if (!recording || flatNeu.isEmpty() || now - lastVoxelMs < 950L) return
+        lastVoxelMs = now
+        val sb = StringBuilder(flatNeu.size * 7 + 80)
+        sb.append("""{"k":"v3d","t":$now,"pos":[""").append(fmt2(posN)).append(',').append(fmt2(posE)).append(',').append(fmt2(zAgl))
+            .append("""],"yaw":""").append(fmt2(yawDeg)).append(""","pts":[""")
+        var i = 0
+        while (i + 2 < flatNeu.size) {
+            if (i > 0) sb.append(',')
+            sb.append('[').append(fmt2(flatNeu[i])).append(',').append(fmt2(flatNeu[i + 1])).append(',').append(fmt2(flatNeu[i + 2])).append(']')
+            i += 3
+        }
+        sb.append("]}")
+        line(sb.toString())
+    }
+    private fun fmt2(v: Float): String = String.format(java.util.Locale.US, "%.2f", v)
+
     /** Dev bench FC-simulator lifecycle: start / start-fail / stop with SDK latency, for the plant model. */
     fun simEvent(kind: String, latencyMs: Long, detail: String) { line("""{"k":"sim","t":${System.currentTimeMillis()},"kind":"$kind","latencyMs":$latencyMs,"detail":"${detail.replace("\"", "'")}"}""") }
 
