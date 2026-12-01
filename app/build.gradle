@@ -16,8 +16,8 @@ android {
         applicationId "com.ryan.dronerelay"
         minSdk 26
         targetSdk 33
-        versionCode Integer.parseInt(new Date().format('yyMMddHH')) + 8   // Outdoor relative-depth [1.8, 8.0]m + bottom-third ground blanking (0.15.4-outdoor-depth)
-        versionName "0.15.4-outdoor-depth"
+        versionCode Integer.parseInt(new Date().format('yyMMddHH')) + 9   // Safety: disable auto-RTH on low battery (hover/release only) + STOP cancels active RTH (0.15.5-safe-batt)
+        versionName "0.15.5-safe-batt"
         ndk { abiFilters 'arm64-v8a' }
         manifestPlaceholders = [DJI_APP_KEY: appKey]
         multiDexEnabled true

@@ -137,6 +137,10 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
         val l = link
         try { l?.sendVel(VelCmd.ZERO) } catch (_: Throwable) {}
         try { l?.disableControl() } catch (_: Throwable) {}
+        // Safety (2026-12-01): STOP must also cancel any active DJI RTH climb so the pilot has 100% manual descent control.
+        if (tele?.goingHome == true) {
+            try { l?.cancelGoHome { ok, msg -> onLog(if (ok) "RTH cancelled by STOP" else "RTH cancel: $msg") } } catch (_: Throwable) {}
+        }
         safety.reset(); lastCmd = VelCmd.ZERO
         if (was != Mode.MANUAL) onLog("STOP: $reason -> remote sticks have the aircraft")
         recorder?.event("stop", reason); post()
@@ -253,7 +257,9 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
         val res = s.filter(cmd, SafetyInput(now, now, t.tMs, t.altM.toFloat(), n, e, heading, t.batteryPct, safetyOb, homeKnown))
         lastReasons = res.reasons; lastCmd = res.cmd
         when (res.action) {
-            SafetyAction.RTH -> { onLog("SAFETY: ${res.reasons.joinToString()} -> return to home"); returnHome(); return }
+            // Safety (2026-12-01): NEVER auto-trigger DJI RTH on low battery — RTH climbs straight up into tree canopy
+            // and fights manual descent. Release virtual stick cleanly so the pilot hovers & lands manually.
+            SafetyAction.RTH -> { onLog("SAFETY: ${res.reasons.joinToString()} -> releasing control (NO auto-RTH; fly & land manually)"); stop("${res.reasons.joinToString()} (low battery)"); return }
             SafetyAction.HOVER -> { onLog("SAFETY: ${res.reasons.joinToString()} -> releasing control"); stop(res.reasons.joinToString()); return }
             SafetyAction.NONE -> {}
         }
