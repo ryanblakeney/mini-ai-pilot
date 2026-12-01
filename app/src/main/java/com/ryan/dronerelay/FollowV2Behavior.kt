@@ -56,10 +56,17 @@ class FollowV2Behavior(
     @Volatile var lastState = FollowSupervisorV2.State.FOLLOW; private set
     private var logTick = 0
 
+    /**
+     * ENV-2-R2: the CURRENT walker estimate the obs is built from, exposed for the depth thread's
+     * [SubjectMask] gate (same estimate, not ground truth: bearing rel nose == obs 24, range == obs 25
+     * raw, tss == obs 27 raw). Null until the first track; staleness is the caller's [SubjectEst.tssSec] check.
+     */
+    @Volatile var subjectEst: SubjectEst? = null; private set
+
     /** Pilot calls this on mode entry (and reset between policy runs): episode semantics restart, zero-pad. */
     fun onEngage(nowMs: Long) {
         frames.reset(); supervisor.reset(); occ.reset()
-        estN = Float.NaN; estE = Float.NaN; tssS = 0f; lastVx = 0f; lastVy = 0f
+        estN = Float.NaN; estE = Float.NaN; tssS = 0f; lastVx = 0f; lastVy = 0f; subjectEst = null
         prevMs = 0L; lastPolicyMs = 0L; engagedMs = nowMs; gaveUp = false
         lastCmd = VelCmd.ZERO; lastSentGimbal = Float.NaN; lastGimbalPitchDeg = Float.NaN
     }
@@ -90,6 +97,8 @@ class FollowV2Behavior(
         val seen = !estN.isNaN() && tssS <= 0.01f
         val range = if (estN.isNaN()) 0f else hypot(estN - o.northM, estE - o.eastM)
         val bErr = if (estN.isNaN()) 0f else OccMap.wrap(atan2((estE - o.eastM).toDouble(), (estN - o.northM).toDouble()) - headingRad).toFloat()
+        // ENV-2-R2: publish THIS tick's estimate for the depth-thread subject mask (same numbers as obs 24/25/27).
+        subjectEst = if (estN.isNaN()) null else SubjectEst(bErr.toDouble(), range.toDouble(), tssS.toDouble())
 
         // ---- 4 Hz policy tick ----
         if (now - lastPolicyMs >= POLICY_PERIOD_MS) {

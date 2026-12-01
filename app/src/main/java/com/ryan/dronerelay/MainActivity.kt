@@ -143,7 +143,8 @@ class MainActivity : AppCompatActivity() {
             val mapper = DepthCloudMapper(occ,
                 tReference = { val t = k18Tele; Triple(t?.gimbalPitch ?: 0.0, t?.yaw ?: 0.0, t?.altM ?: 0.0) },
                 posReference = { k18Pos },
-                enabled = { pilot.engaged && k18Tele != null })
+                enabled = { pilot.engaged && k18Tele != null },
+                subjectRef = { behV2.subjectEst }, maskEnabled = { pilot.subjectMaskEnabled })
             engine.depthCloudSink = { flat, w, h, lo, hi, tMs -> mapper.onDepthFlat(flat, w, h, lo, hi, tMs) }
         }
 

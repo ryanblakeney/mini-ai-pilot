@@ -27,6 +27,7 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
     @Volatile var lastReasons: List<String> = emptyList(); private set
     @Volatile var lastGuardReasons: List<String> = emptyList()   // drift-guard trace (separate: lastReasons stays safety-only)
     var driftGuardEnabled = true                 // Option D residual drift-guard (K-16 duty; DriftGuard.kt)
+    var subjectMaskEnabled = true                // ENV-2-R2: mask the tracked subject's pixels out of the metric depth before OccMap backprojection (SubjectMask.kt)
     var boundary: BoundaryMap = NoBoundary       // K-18 wires the real OccMap/stop_v here
     // ---- K-18 v2 pipeline + kill switch ----
     @Volatile var behaviorV2: FollowV2Behavior? = null   // the V2 follower used in Mode.POLICY when armed (PolicyBehavior stays as the legacy v1 fallback)
