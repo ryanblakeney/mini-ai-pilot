@@ -101,12 +101,27 @@ class DepthCloudMapper(
     private val tReference: () -> Triple<Double, Double, Double>,  // (gimbalPitchDeg, headingDeg, altM) from telemetry
     private val posReference: () -> Pair<Float, Float>,            // (northM, eastM) home-relative (0,0 until home known)
     private val enabled: () -> Boolean = { true },
+    // ENV-2-R2: the tracker's subject estimate feeding [SubjectMask] (null = no fresh estimate -> no-op).
+    private val subjectRef: () -> SubjectEst? = { null },
+    private val maskEnabled: () -> Boolean = { true },
 ) {
+    /** Masked-pixel count of the last [onDepthFlat] (0 when masked off / no fresh estimate). Readable for diagnostics; the cadence log line is deliberately unchanged. */
+    @Volatile var lastMaskedPx = 0; private set
+
     fun onDepthFlat(flat: FloatArray, w: Int, h: Int, lo: Float, hi: Float, tMs: Long) {
         if (!enabled()) return
         val (gimbalDeg, headingDeg, altM) = tReference()
         val (posN, posE) = posReference()
         val metric = DepthCloudMath.remapMetric(flat, lo, hi)
+        // ENV-2-R2 subject mask: AFTER remapMetric, BEFORE backproject (zeroed pixels are skipped by
+        // backproject's d.isFinite && d >= nearM filter). Freshness gate: tss <= 0.5 s — no fresh tracker
+        // estimate means NO masking (a real obstacle must never be blanked on a stale guess).
+        lastMaskedPx = if (maskEnabled()) {
+            val est = subjectRef()
+            if (est != null && est.tssSec.isFinite() && est.tssSec <= SubjectMask.MAX_TSS_SEC &&
+                est.rangeM.isFinite() && est.rangeM >= SubjectMask.R_MIN_M
+            ) SubjectMask.apply(metric, w, h, Math.toRadians(headingDeg), gimbalDeg, altM, est) else 0
+        } else 0
         val pts = DepthCloudMath.backproject(metric, w, h, gimbalDeg.toFloat(), headingDeg, altM, tMs)
         occ.addCloud(DepthCloudMath.offset(pts, posN, posE))
     }
