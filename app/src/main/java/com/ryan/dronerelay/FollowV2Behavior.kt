@@ -129,8 +129,11 @@ class FollowV2Behavior(
             if (lastSentGimbal.isNaN() || abs(out.gimbalActualDeg - lastSentGimbal) >= 1.0f) {
                 if (g != null && g.setGimbalPitch(out.gimbalActualDeg)) lastSentGimbal = out.gimbalActualDeg
             }
-            if (logTick++ % 20 == 0)   // one perf/state line every ~5 s of policy ticks
-                onLog("v2 pipeline: occ pts ${occ.pointCount}, infer $lastInferMs ms, occ $lastOccMs ms, state ${out.state}, tss ${String.format(java.util.Locale.US, "%.1f", tssS)}")
+            val logNow = (logTick++ % 20 == 0)
+            if (logNow) {
+                val sc = StopShield.scale(lastCmd, occ, o.northM, o.eastM, headingRad, true)
+                onLog("v2 pipeline: occ pts ${occ.pointCount}, infer $lastInferMs ms, occ $lastOccMs ms, state ${out.state}, tss ${String.format(java.util.Locale.US, "%.1f", tssS)}, rng ${String.format(java.util.Locale.US, "%.1f", range)}m, rawFwd ${String.format(java.util.Locale.US, "%.2f", lastCmd.fwd)}, shFwd ${String.format(java.util.Locale.US, "%.2f", sc.cmd.fwd)}, clr ${String.format(java.util.Locale.US, "%.1f", sc.clearM)}m")
+            }
         }
         // clone shield AFTER the policy command (card K-18): scale the planar velocity to stop_v(clear)
         val scaled = StopShield.scale(lastCmd, occ, o.northM, o.eastM, headingRad, true)

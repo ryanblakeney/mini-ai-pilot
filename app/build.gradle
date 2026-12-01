@@ -16,8 +16,8 @@ android {
         applicationId "com.ryan.dronerelay"
         minSdk 26
         targetSdk 33
-        versionCode Integer.parseInt(new Date().format('yyMMddHH')) + 5   // One-tap AI Follow + clean Settings panel (0.15.1-ux)
-        versionName "0.15.1-ux"
+        versionCode Integer.parseInt(new Date().format('yyMMddHH')) + 6   // K-21 flight2: Policy re-lock + bypass legacy relative-depth false brake + v2 fwd/clr telemetry (0.15.2-flight2)
+        versionName "0.15.2-flight2"
         ndk { abiFilters 'arm64-v8a' }
         manifestPlaceholders = [DJI_APP_KEY: appKey]
         multiDexEnabled true

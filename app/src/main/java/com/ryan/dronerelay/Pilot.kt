@@ -49,6 +49,7 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
     private var thread: Thread? = null
     @Volatile private var run = false
     private var follow = FollowBehavior({ followFt / Range.FT })
+    private val policyReFinder = PreEngageReFinder()   // K-21: appearance re-lock while in Mode.POLICY (stops infinite 360 spin on track-ID drop)
     @Volatile private var route: RouteBehavior? = null   // NAV1: active plan in ROUTE mode, null when none loaded
     private var homeLat = 0.0; private var homeLon = 0.0; private var homeKnown = false
     private val main = Handler(Looper.getMainLooper())
@@ -63,7 +64,7 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
     fun setMaxHorizMps(mps: Float) { safety = SafetyLayer(safety.cfg.copy(maxHoriz = mps.coerceIn(0.3f, 2.0f))) }
 
     /** A tap-pick counts as a lock: the class auto-pick must never overwrite it. */
-    fun noteTargetPicked() { everLocked = true; follow.resetIdentity() }
+    fun noteTargetPicked() { everLocked = true; follow.resetIdentity(); policyReFinder.identity.reset() }
 
     /** 'Follow <class>' pressed: allow the nearest match to pick once, then lock it in. */
     fun resetFollowTargetSelection() { targetId = -1; everLocked = false; follow.resetIdentity() }
@@ -189,6 +190,20 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
         // choose the followed track: class auto-pick runs ONCE (first ever match), never again — after a loss the behaviour searches and
         // re-locks by appearance, so a different bystander must never be grabbed as "the target".
         var target: Track? = tracks.firstOrNull { it.id == targetId }
+        if (mode == Mode.POLICY) {
+            val rf = policyReFinder.observe(tracks, targetId)
+            if (rf != null) {
+                targetId = rf
+                target = tracks.firstOrNull { it.id == rf }
+                recorder?.event("relock", "track $rf ${policyReFinder.identity.lastReport}")
+                onLog("re-locked onto the same person (policy): ${policyReFinder.identity.lastReport}")
+            } else if (target == null) {
+                val rep = policyReFinder.identity.lastReport
+                if (rep.isNotEmpty() && rep != lastIdReport && now - lastIdReportMs >= 1000) {
+                    lastIdReport = rep; lastIdReportMs = now; onLog("re-id (policy): $rep")
+                }
+            }
+        }
         if (target != null) everLocked = true
         if (target == null && targetClassWanted >= 0 && !everLocked && mode == Mode.FOLLOW) {
             target = tracks.filter { it.cls == targetClassWanted }.maxByOrNull { it.box.h * (1.2f - kotlin.math.abs(it.box.cx - 0.5f)) }
@@ -232,7 +247,10 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
                 if (now - lastGuardLogMs >= 1000) { lastGuardLogMs = now; onLog("drift-guard: ${g.reasons.joinToString()}") }   // rate-limit like the re-id line
             }
         }
-        val res = s.filter(cmd, SafetyInput(now, now, t.tMs, t.altM.toFloat(), n, e, heading, t.batteryPct, ob, homeKnown))
+        // In Mode.POLICY (v2), StopShield + OccMap + DriftGuard own 3D obstacle braking; bypass the legacy
+        // relative-normalized SafetyLayer obstacleStop (which normalizes open-yard grass to 1.0 and false-brakes).
+        val safetyOb = if (mode == Mode.POLICY && behaviorV2 != null) null else ob
+        val res = s.filter(cmd, SafetyInput(now, now, t.tMs, t.altM.toFloat(), n, e, heading, t.batteryPct, safetyOb, homeKnown))
         lastReasons = res.reasons; lastCmd = res.cmd
         when (res.action) {
             SafetyAction.RTH -> { onLog("SAFETY: ${res.reasons.joinToString()} -> return to home"); returnHome(); return }

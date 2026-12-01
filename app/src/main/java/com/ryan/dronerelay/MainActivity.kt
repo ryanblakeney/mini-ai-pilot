@@ -603,8 +603,8 @@ class MainActivity : AppCompatActivity() {
         val launch = {
             if (needsUnlock && d != null) {
                 d.simGate.unlockLiveFlight()
-                pilot.setMaxHorizMps(0.7f)
-                log("REAL FLIGHT UNLOCKED (speed cap 0.7 m/s)")
+                pilot.setMaxHorizMps(0.8f)
+                log("REAL FLIGHT UNLOCKED (speed cap 0.8 m/s)")
             }
             if (!recorder.recording) recorder.start()
             hud?.closePanel()
