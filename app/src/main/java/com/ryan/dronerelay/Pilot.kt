@@ -111,6 +111,9 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
         if (m == Mode.FOLLOW) follow = FollowBehavior({ followFt / Range.FT })
         if (m == Mode.POLICY) {
             val v2 = behaviorV2
+            if (v2 != null && !v2.available) {
+                onLog("POLICY refused: v2 policy not available (model failed to load) — staying in $mode"); return
+            }
             if (v2 != null) {
                 v2.onEngage(System.currentTimeMillis())   // episode start: zero-pad the frame stack, reset supervisor/map
             } else {

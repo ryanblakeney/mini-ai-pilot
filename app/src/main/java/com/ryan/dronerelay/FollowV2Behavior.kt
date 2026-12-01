@@ -35,6 +35,9 @@ class FollowV2Behavior(
 ) : Behavior {
     override val name = "follow-v2"
 
+    /** Used by Pilot to gate Mode.POLICY: a dead (zero-output) follower — model failed to load — can never engage. */
+    val available: Boolean get() = policy.available
+
     private val frames = FrameStack()
     private var prevMs = 0L
     private var lastPolicyMs = 0L

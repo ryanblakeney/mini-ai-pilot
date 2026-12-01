@@ -24,6 +24,13 @@ class K18PilotV2Test {
         override fun infer(x93: FloatArray): FloatArray { calls++; return floatArrayOf(0.8f, 0f, 0.2f) }
     }
 
+    /** A dead follower: model failed to load (available=false), infer would only ever return zeros. */
+    private class DeadPolicy : ActionPolicy {
+        override val available = false
+        @Volatile var calls = 0
+        override fun infer(x93: FloatArray): FloatArray { calls++; return FloatArray(3) }
+    }
+
     private class Rig {
         val logs = CopyOnWriteArrayList<String>()
         val pilot = Pilot({ logs.add(it) }, {})
@@ -160,6 +167,44 @@ class K18PilotV2Test {
         val died = r.pollUntil(3_000) { !r.pilot.engaged }
         assertTrue(died)
         assertTrue(r.logs.any { it.contains("kill-switch: stop button pressed") })
+    }
+
+    /** K18-REV-A: POLICY must REFUSE to engage a dead v2 follower (model failed to load) — mode stays HOLD,
+     *  the dead policy is never queried, and only hover zeros go out. */
+    @Test
+    fun deadV2PolicyRefusesPolicyMode() {
+        val logs = CopyOnWriteArrayList<String>()
+        val pilot = Pilot({ logs.add(it) }, {})
+        val link = RecordingLink()
+        link.onLog = { logs.add(it) }
+        val occ = OccMap()
+        val dead = DeadPolicy()
+        pilot.link = link
+        pilot.tele = tele()
+        pilot.armV2Pipeline(FollowV2Behavior(occ, FollowSupervisorV2(), dead, { link }, { logs.add(it) }), occ)
+        var result: Pair<Boolean, String>? = null
+        pilot.engage { ok, msg -> result = ok to msg }
+        assertNotNull(result)
+        assertTrue("engage failed: ${result!!.second}", result!!.first)
+        assertEquals(Mode.HOLD, pilot.mode)
+        pilot.setMode(Mode.POLICY)                                       // the dead follower must be refused
+        assertEquals("a dead (unavailable) v2 policy must never engage", Mode.HOLD, pilot.mode)
+        assertTrue("refusal must be logged: $logs",
+            logs.any { it.contains("POLICY refused") && it.contains("not available") })
+        // keep ticking the HOLD loop: the dead policy must stay unqueried, and every sent command stays a hover.
+        val t0 = System.currentTimeMillis()
+        while (System.currentTimeMillis() - t0 < 400) {
+            pilot.tele = tele()
+            pilot.noteFrameMs(System.currentTimeMillis())
+            Thread.sleep(20)
+        }
+        assertEquals("dead policy infer must never be called", 0, dead.calls)
+        assertTrue("hover commands must flow", link.sent.isNotEmpty())
+        for (s in link.sent)
+            assertTrue("only zeros may be sent while POLICY is refused, got $s",
+                s.fwd == 0f && s.right == 0f && s.down == 0f && s.yawRate == 0f)
+        pilot.stop("test end")
+        assertEquals(Mode.MANUAL, pilot.mode)
     }
 }
 
