@@ -185,7 +185,7 @@ class MainActivity : AppCompatActivity() {
         tac = TacticalHud(this).also { th -> th.enabled_ = prefs.getBoolean("tachud", true); overlay.hudOwnsTarget = th.enabled_
             video.addView(th, FrameLayout.LayoutParams(-1, -1)) }
         val h = FlyHud(this, HudActions(
-            engage = { confirmEngage() },
+            engage = { oneTapAiFollow() },
             // the HUD's press-and-hold IS the confirmation (DJI Fly pattern), so no dialog here
             takeoff = { link?.takeoff { ok, m -> log("takeoff: $m") } },
             land = { takeoffWaitToken++; pilot.stop("landing"); link?.land { ok, m -> log("land: $m") } },
@@ -591,6 +591,47 @@ class MainActivity : AppCompatActivity() {
     }
     private fun setStatus(s: String) { statusBase = s; if (::statusTv.isInitialized) statusTv.text = s + simTag() }
     private fun needEngaged(f: () -> Unit) { if (!pilot.engaged) log("Engage first") else f() }
+    /** One-tap outdoor AI Follow: unlocks real flight (0.7 m/s cap) if needed, starts recording, engages, and enters Mode.POLICY. */
+    private fun oneTapAiFollow() {
+        if (pilot.engaged) {
+            if (pilot.mode != Mode.POLICY) { pilot.setMode(Mode.POLICY); refreshButtons() }
+            return
+        }
+        if (pcLink?.engaged == true) { log("PC link has control"); return }
+        val d = dji
+        val needsUnlock = d != null && !d.simGate.simConfirmed && !d.simGate.liveFlightUnlocked
+        val launch = {
+            if (needsUnlock && d != null) {
+                d.simGate.unlockLiveFlight()
+                pilot.setMaxHorizMps(0.7f)
+                log("REAL FLIGHT UNLOCKED (speed cap 0.7 m/s)")
+            }
+            if (!recorder.recording) recorder.start()
+            hud?.closePanel()
+            pilot.engage { ok, m ->
+                runOnUiThread {
+                    if (ok) {
+                        log("engaged -> starting AI Policy")
+                        pilot.setMode(Mode.POLICY)
+                    } else {
+                        log("engage failed: $m")
+                    }
+                    refreshButtons()
+                }
+            }
+        }
+        if (needsUnlock) {
+            confirm("Start AI Follow?",
+                "One-tap launch:\n" +
+                "• Unlocks real flight (0.7 m/s speed cap)\n" +
+                "• Starts flight recording\n" +
+                "• Engages AI Policy follow\n\n" +
+                "Nudge any RC stick (>10%) or tap STOP anytime.") { launch() }
+        } else {
+            launch()
+        }
+    }
+
     private fun confirmEngage() {
         if (pilot.engaged) return
         if (pcLink?.engaged == true) { log("PC link has control"); return }

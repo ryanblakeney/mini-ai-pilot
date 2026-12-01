@@ -410,6 +410,10 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
             background = GradientDrawable().apply { cornerRadius = dcpf(16); setColor(Color.argb(200, 14, 16, 20)); setStroke(dp(1), Color.argb(50, 255, 255, 255)) }
         }
         followPopup.addView(TextView(ctx).apply { text = "FOLLOW"; textSize = 10f; letterSpacing = 0.12f; setTextColor(Color.argb(160, 255, 255, 255)); typeface = Typeface.DEFAULT_BOLD; setPadding(dp(8), 0, dp(6), 0) })
+        run {
+            val aiBtn = HudButton(ctx, null, "AI V2").apply { setOnClickListener { actions.engage(); toggleFollowPopup() } }
+            followPopup.addView(aiBtn, LinearLayout.LayoutParams(dp(76), dp(48)).apply { setMargins(dp(3), 0, dp(3), 0) })
+        }
         for ((label, cls) in listOf("Person" to 0, "Bike" to 1, "Car" to 2)) {
             val b = HudButton(ctx, null, label).apply { setOnClickListener { actions.follow(cls); toggleFollowPopup() } }
             followPopup.addView(b, LinearLayout.LayoutParams(dp(72), dp(48)).apply { setMargins(dp(3), 0, dp(3), 0) })
@@ -425,19 +429,19 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
         }
         val panelScroll = ScrollView(ctx)
         val col = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(12), dp(HudZones.TOP_BLOCK_DP), dp(12 + 0), dp(8)) }
-        col.addView(TextView(ctx).apply { text = "Settings"; textSize = 17f; setTextColor(Color.WHITE); typeface = Typeface.DEFAULT_BOLD; setPadding(dp(4), 0, 0, dp(2)) })
-        col.addView(header("Connect"))
-        col.addView(panelRow(flat("Aircraft") { actions.connect(false) }.apply { setOnLongClickListener { actions.devSim(); true } }, flat("Simulator") { actions.connect(true) }))
-        col.addView(panelRow(flat("FC simulator (props-off bench)") { actions.devSim() }))
-        col.addView(panelRow(flat("Real Flight Unlock (0.7 m/s cap)") { actions.realFlight() }))
-        simHost = EditText(ctx).apply { hint = "laptop IP (sim)"; textSize = 12f; setTextColor(Color.WHITE); setHintTextColor(Color.GRAY) }
-        col.addView(simHost)
-        col.addView(header("Flight mode"))
-        col.addView(panelRow(flat("ENGAGE") { actions.engage() }, flat("Hold") { actions.mode(Mode.HOLD) }, flat("Policy") { actions.mode(Mode.POLICY) }))
+        col.addView(TextView(ctx).apply { text = "Flight Control"; textSize = 17f; setTextColor(Color.WHITE); typeface = Typeface.DEFAULT_BOLD; setPadding(dp(4), 0, 0, dp(4)) })
+        // Hero 1-tap launch button at the very top of Settings
+        val aiStartBtn = flat("▶  START AI FOLLOW (1-TAP)") { actions.engage() }.apply {
+            background = GradientDrawable().apply { cornerRadius = dcpf(12); setColor(Color.rgb(18, 128, 92)); setStroke(dp(1), Color.argb(160, 120, 255, 200)) }
+            textSize = 13.5f
+        }
+        col.addView(panelRow(aiStartBtn))
+        col.addView(panelRow(flat("Real Flight Lock / Unlock (0.7 m/s)") { actions.realFlight() }))
+        col.addView(header("Mode"))
+        col.addView(panelRow(flat("AI Policy") { actions.mode(Mode.POLICY) }, flat("Hover Hold") { actions.mode(Mode.HOLD) }))
         col.addView(header("Follow distance"))
         panelDistTv = shade(TextView(ctx), 13f).apply { gravity = Gravity.CENTER; text = "-- ft" }
         col.addView(panelRow(flat("-5 ft") { actions.followMinus() }, panelDistTv, flat("+5 ft") { actions.followPlus() }))
-        col.addView(panelRow(flat("Calibrate range") { actions.calibrate() }))
         col.addView(header("Fence"))
         panelFenceTv = shade(TextView(ctx), 13f).apply { gravity = Gravity.CENTER; text = "-- m" }
         col.addView(panelRow(flat("-5 m") { actions.fenceMinus() }, panelFenceTv, flat("+5 m") { actions.fencePlus() }))
@@ -447,13 +451,29 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
         panelTacBtn = flat("HUD: ON") { actions.tacHud() }
         col.addView(panelRow(panelTacBtn, panelBoxesBtn))
         col.addView(panelRow(panelAvoidBtn))
-        col.addView(panelRow(flat("legacy layout") { actions.legacyLayout() }))
-        col.addView(header("Diagnostics"))
+
+        // Collapsible Bench & Dev section so everyday flight settings stay clean and uncluttered
+        val devBox = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL; visibility = GONE }
+        val devToggle = flat("Bench & Dev tools  ▸") { }
+        devToggle.setOnClickListener {
+            val open = devBox.visibility != VISIBLE
+            devBox.visibility = if (open) VISIBLE else GONE
+            devToggle.text = if (open) "Bench & Dev tools  ▾" else "Bench & Dev tools  ▸"
+        }
+        col.addView(header("Advanced"))
+        col.addView(panelRow(devToggle))
+        devBox.addView(panelRow(flat("Aircraft") { actions.connect(false) }.apply { setOnLongClickListener { actions.devSim(); true } }, flat("Simulator") { actions.connect(true) }))
+        devBox.addView(panelRow(flat("FC simulator (props-off bench)") { actions.devSim() }))
+        simHost = EditText(ctx).apply { hint = "laptop IP (sim)"; textSize = 12f; setTextColor(Color.WHITE); setHintTextColor(Color.GRAY) }
+        devBox.addView(simHost)
+        devBox.addView(panelRow(flat("Calibrate range") { actions.calibrate() }, flat("Legacy UI") { actions.legacyLayout() }))
+        devBox.addView(header("Diagnostics"))
         visionTv = shade(TextView(ctx), 10f, Color.LTGRAY)
         panelTelemTv = shade(TextView(ctx), 9f, Color.LTGRAY).apply { typeface = Typeface.MONOSPACE }
         diagTv = shade(TextView(ctx), 10f, Color.rgb(160, 220, 160))
         logTv = shade(TextView(ctx), 9f, Color.rgb(190, 190, 190))
-        col.addView(visionTv); col.addView(panelTelemTv); col.addView(diagTv); col.addView(logTv)
+        devBox.addView(visionTv); devBox.addView(panelTelemTv); devBox.addView(diagTv); devBox.addView(logTv)
+        col.addView(devBox)
         panelScroll.addView(col)
         // Close sits at the panel's BOTTOM (the old top-right X was under the remote's grip).
         panelCloseBtn = flat("Close") { closePanel() }
