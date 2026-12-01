@@ -79,8 +79,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var pilot: Pilot
     private lateinit var engine: PerceptionEngine
     // K-18 v2 pipeline plumbing (OccMap boundary + depth feed + kill-switch inputs)
-    private var k18Tele: Telemetry? = null
-    private var k18Pos = Pair(0f, 0f)
+    @Volatile private var k18Tele: Telemetry? = null
+    @Volatile private var k18Pos = Pair(0f, 0f)
     private var lastPreIdReport = ""; private var lastPreIdReportMs = 0L
     private val preReFinder = PreEngageReFinder()   // appearance re-lock of the tap selection BEFORE Engage (FollowBehavior's only runs in Pilot.tick while engaged)
     private lateinit var recorder: Recorder

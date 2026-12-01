@@ -31,7 +31,6 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
     var boundary: BoundaryMap = NoBoundary       // K-18 wires the real OccMap/stop_v here
     // ---- K-18 v2 pipeline + kill switch ----
     @Volatile var behaviorV2: FollowV2Behavior? = null   // the V2 follower used in Mode.POLICY when armed (PolicyBehavior stays as the legacy v1 fallback)
-    private var occV2: OccMap? = null                    // constructed together with behaviorV2 (armV2Pipeline); also wired to `boundary`
     @Volatile var killStopPressed = false                // external kill trigger (stop button wired to the kill path; STOP itself always stops anyway)
     @Volatile private var lastFrameMs = 0L               // newest vision frame delivery (kill switch: frame age)
     @Volatile private var rcMaxAbs = 0f                  // newest remote-stick max deflection (kill switch: RC takeover)
@@ -40,7 +39,7 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
     fun noteFrameMs(tMs: Long) { if (tMs > lastFrameMs) lastFrameMs = tMs }
     fun noteRc(lx: Float, ly: Float, rx: Float, ry: Float) { rcMaxAbs = maxOf(kotlin.math.abs(lx), kotlin.math.abs(ly), kotlin.math.abs(rx), kotlin.math.abs(ry)); rcMs = System.currentTimeMillis() }
     /** K-18 arm point: install the v2 stack (OccMap boundary + behaviour + fresh policy). Pilot thread or UI thread before engage. */
-    fun armV2Pipeline(beh: FollowV2Behavior, occ: OccMap) { occV2 = occ; boundary = occ; behaviorV2 = beh }
+    fun armV2Pipeline(beh: FollowV2Behavior, occ: OccMap) { boundary = occ; behaviorV2 = beh }
     private var lastGuardLogMs = 0L
     @Volatile var lastCmd = VelCmd.ZERO; private set
     @Volatile var lastProposed = VelCmd.ZERO; private set

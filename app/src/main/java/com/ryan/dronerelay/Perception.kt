@@ -149,6 +149,7 @@ class DepthEstimator(ctx: Context) {
     var lastMs = 0L; private set
     var lastGrid: FloatArray? = null; private set
     private val W = 448; private val H = 252   // multiples of 14, 16:9
+    val gridW get() = W; val gridH get() = H   // K18-REV-B: single source of truth for the OccMap feed dims
     val backend: String
     private val data = FloatArray(3 * W * H); private val flat = FloatArray(W * H)   // reused every run
     /** K-18: last dense RELATIVE depth (disparity-like: larger = closer) + the Norm range used this run.
@@ -336,9 +337,10 @@ class PerceptionEngine(private val ctx: Context, private val onLog: (String) -> 
                 if (!depthEnabled || f == null || f === last) { try { Thread.sleep(25) } catch (_: InterruptedException) {}; continue }
                 last = f
                 val t0 = System.currentTimeMillis()
-                try { obstacle = d.run(f); lastDepthMs = d.lastMs; lastDepthGrid = d.lastGrid } catch (e: Throwable) { onLog("depth error: ${e.javaClass.simpleName}: ${e.message}"); Thread.sleep(500) }
-                // K-18: OccMap point feed, same thread as the depth model (the flat buffer is reused per run).
-                try { d.lastDepthFlat?.let { flatArr -> depthCloudSink?.invoke(flatArr, 448, 252, d.lastNormLo, d.lastNormHi, f.tMs) } } catch (e: Throwable) { onLog("depth-cloud error: ${e.javaClass.simpleName}: ${e.message}") }
+                var depthOk = false
+                try { obstacle = d.run(f); lastDepthMs = d.lastMs; lastDepthGrid = d.lastGrid; depthOk = true } catch (e: Throwable) { onLog("depth error: ${e.javaClass.simpleName}: ${e.message}"); Thread.sleep(500) }
+                // K18-REV-B: only feed OccMap on a successful depth run — on failure lastDepthFlat is the LAST SUCCESSFUL frame's buffer while f.tMs is the current pose; projecting stale depth with fresh pose corrupts the OccMap. DepthEstimator can't be JVM-constructed (ONNX asset in ctor), so this guard is verified by control flow: the sink sits behind depthOk, which is set true only after d.run(f) returns normally.
+                if (depthOk) try { d.lastDepthFlat?.let { flatArr -> depthCloudSink?.invoke(flatArr, d.gridW, d.gridH, d.lastNormLo, d.lastNormHi, f.tMs) } } catch (e: Throwable) { onLog("depth-cloud error: ${e.javaClass.simpleName}: ${e.message}") }
                 val now = System.currentTimeMillis()
                 if (prevDoneMs != 0L && now > prevDoneMs) depthFps = depthFps * 0.5f + (1000f / (now - prevDoneMs)) * 0.5f
                 prevDoneMs = now
