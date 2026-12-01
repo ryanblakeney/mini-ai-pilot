@@ -51,6 +51,9 @@ class SafetyLayer(val cfg: SafetyConfig = SafetyConfig()) {
 
     fun reset() { prev = VelCmd.ZERO; prevMs = 0L }
 
+    /** Clamp stored forward slew state >= 0 (called on Mode.POLICY entry so legacy FOLLOW reverse cannot bleed into POLICY ticks). */
+    fun clampPrevForwardNonNegative() { if (prev.fwd < 0f) prev = VelCmd(0f, prev.right, prev.down, prev.yawRate) }
+
     fun filter(proposed: VelCmd, s: SafetyInput): SafetyResult {
         val why = ArrayList<String>()
         var action = SafetyAction.NONE

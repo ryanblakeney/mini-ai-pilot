@@ -114,6 +114,7 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
                 onLog("POLICY refused: v2 policy not available (model failed to load) — staying in $mode"); return
             }
             if (v2 != null) {
+                safety.clampPrevForwardNonNegative()
                 v2.onEngage(System.currentTimeMillis())   // episode start: zero-pad the frame stack, reset supervisor/map
             } else {
                 val p = policy; val t = tele

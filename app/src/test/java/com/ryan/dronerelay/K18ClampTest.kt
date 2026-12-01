@@ -58,4 +58,18 @@ class K18ClampTest {
         assertEquals(1.2f, StopShield.hardForwardOnly(1.2f), 0f)
         assertEquals(0f, StopShield.hardForwardOnly(0f), 0f)
     }
+
+    @Test
+    fun safetyLayerClampPrevForwardPreventsFollowToPolicyBleed() {
+        val safety = SafetyLayer()
+        val inp1 = SafetyInput(1000L, 1000L, 1000L, 2.0f, 0f, 0f, 0f, 80, null, true)
+        // Simulate legacy Mode.FOLLOW backing up at -0.2 m/s
+        val r1 = safety.filter(VelCmd(-0.2f, 0f, 0f, 0f), inp1)
+        assertTrue("FOLLOW should be allowed to slew negative", r1.cmd.fwd < 0f)
+        // On Mode.POLICY entry, Pilot calls clampPrevForwardNonNegative()
+        safety.clampPrevForwardNonNegative()
+        val inp2 = SafetyInput(1050L, 1050L, 1050L, 2.0f, 0f, 0f, 0f, 80, null, true)
+        val r2 = safety.filter(VelCmd(0.01f, 0f, 0f, 0f), inp2)
+        assertTrue("first POLICY tick must never bleed negative fwd, got ${r2.cmd.fwd}", r2.cmd.fwd >= 0f)
+    }
 }
