@@ -44,7 +44,7 @@ class DriftGuardLoopbackTest {
                     val lon = if (o.optDouble("lon", Double.NaN).isNaN()) 0.0 else o.getDouble("lon")
                     val (n, e) = if (homeLat.isNaN()) Pair(0f, 0f) else Geo.northEast(homeLat, homeLon, lat, lon)
                     out += Sample(
-                        VelCmd(c.getFloat("sf"), c.getFloat("sr"), c.getFloat("sd"), c.getFloat("sy")),
+                        VelCmd(c.optDouble("sf", 0.0).toFloat(), c.optDouble("sr", 0.0).toFloat(), c.optDouble("sd", 0.0).toFloat(), c.optDouble("sy", 0.0).toFloat()),
                         Telemetry(o.getLong("t"), "fixture", o.optDouble("pitch", 0.0), o.optDouble("roll", 0.0),
                             o.getDouble("yaw"), lat, lon, o.optDouble("alt", 0.0),
                             o.getDouble("vn"), o.getDouble("ve"), o.optDouble("vd", 0.0),

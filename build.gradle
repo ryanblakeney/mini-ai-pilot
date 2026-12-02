@@ -1,4 +1,4 @@
 plugins {
     id 'com.android.application' version '8.2.2' apply false
-    id 'org.jetbrains.kotlin.android' version '1.9.22' apply false
+    id 'org.jetbrains.kotlin.android' version '2.3.0' apply false   // 2.3.0: litertlm-android classes carry Kotlin 2.4 metadata (1.9 could not read them); a 2.4 KGP would force AGP >= 8.5.2
 }

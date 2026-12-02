@@ -27,6 +27,9 @@
         android:theme="@style/Theme.AppCompat.DayNight.NoActionBar">
         <uses-library android:name="com.android.future.usb.accessory" android:required="false"/>
         <uses-library android:name="org.apache.http.legacy" android:required="false"/>
+        <!-- LiteRT-LM GPU backend (Ask the drone beta): optional vendor libs, never required to install -->
+        <uses-native-library android:name="libvndksupport.so" android:required="false"/>
+        <uses-native-library android:name="libOpenCL.so" android:required="false"/>
         <meta-data android:name="com.dji.sdk.API_KEY" android:value="${DJI_APP_KEY}"/>
         <activity
             android:name="dji.sdk.sdkmanager.DJIAoaControllerActivity"

@@ -236,6 +236,8 @@ class PerceptionEngine(private val ctx: Context, private val onLog: (String) -> 
     @Volatile var thermalLevel = 0
     val deepReid: Boolean get() = reid != null
     @Volatile var depthEnabled = true
+    /** LLM-0: external pause (Ask-the-drone query while the phone is hot). Independent of depthEnabled; the depth thread skips inference while set. */
+    @Volatile var pauseDepthExtern = false
     /** K-18: fed dense relative depth straight off the depth thread (runs AFTER DepthEstimator.run, same
      *  thread, so the reused flat buffer is safe to read until this returns). Null = no OccMap feed. */
     @Volatile var depthCloudSink: ((FloatArray, Int, Int, Float, Float, Long) -> Unit)? = null
@@ -334,7 +336,7 @@ class PerceptionEngine(private val ctx: Context, private val onLog: (String) -> 
             try {
             while (running) {
                 val f = depthFrame
-                if (!depthEnabled || f == null || f === last) { try { Thread.sleep(25) } catch (_: InterruptedException) {}; continue }
+                if (!depthEnabled || pauseDepthExtern || f == null || f === last) { try { Thread.sleep(25) } catch (_: InterruptedException) {}; continue }
                 last = f
                 val t0 = System.currentTimeMillis()
                 var depthOk = false

@@ -38,10 +38,12 @@ class HudActions(
     val devSim: () -> Unit = {},   // S9b: props-off FC-simulator bench dialog (button in Settings + long-press Aircraft)
     val realFlight: () -> Unit = {}, // K-21: explicit outdoor real-flight virtual-stick unlock (0.7 m/s cap)
     val tacHud: () -> Unit = {},   // tactical HUD on/off (Settings > Display)
+    val ask: () -> Unit = {},      // LLM-0: "Ask the drone (beta)" page (bottom-dock tile, visible only when the feature is on)
+    val llmToggle: () -> Unit = {}, // LLM-0: feature on/off switch in the Settings panel
 )
 
 /** Line icons drawn in code (no drawable resources in this project). All drawn in a 24-unit box. */
-enum class HudIcon { ENGAGE, TAKEOFF, LAND, HOME, FOLLOW, TRACK, SCAN, RECORD, MAP, FIELD, SETTINGS, VIDEO, DOWNLOAD, CLOUD, CHECK, PAUSE, SKIP }
+enum class HudIcon { ENGAGE, TAKEOFF, LAND, HOME, FOLLOW, TRACK, SCAN, RECORD, MAP, FIELD, SETTINGS, VIDEO, DOWNLOAD, CLOUD, CHECK, PAUSE, SKIP, ASK }
 
 /**
  * Controller-safe zones (Ryan 2026-11-13, Mavic Mini remote): the remote's body grips the phone along its TOP edge, so the
@@ -215,6 +217,12 @@ class HudButton(ctx: Context, private val icon: HudIcon?, private val baseLabel:
                 path.moveTo(5f, 6f); path.lineTo(12f, 12f); path.lineTo(5f, 18f); c.drawPath(path, p)
                 path.reset(); path.moveTo(12f, 6f); path.lineTo(19f, 12f); path.lineTo(12f, 18f); c.drawPath(path, p)
             }
+            HudIcon.ASK -> {                                       // speech bubble with a dot: ask the drone
+                path.moveTo(4f, 5f); path.lineTo(20f, 5f); path.lineTo(20f, 15f); path.lineTo(11f, 15f); path.lineTo(7f, 19f); path.lineTo(7f, 15f); path.lineTo(4f, 15f); path.close()
+                c.drawPath(path, p)
+                fillPaint.color = Color.WHITE
+                for (x in listOf(8f, 12f, 16f)) c.drawCircle(x, 10f, 1.2f, fillPaint)
+            }
             HudIcon.SETTINGS -> {                                  // three sliders
                 c.drawLine(4f, 6f, 20f, 6f, p); c.drawLine(4f, 12f, 20f, 12f, p); c.drawLine(4f, 18f, 20f, 18f, p)
                 fillPaint.color = Color.rgb(20, 22, 26)
@@ -258,6 +266,7 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
     val trackBtn: Button
     val followBtn: Button
     val scanBtn: Button
+    val askBtn: Button            // LLM-0 Ask-the-drone tile: GONE until the feature toggle is on (bottom dock, never the top strip)
     val gearBtn: Button
     val mapBtn: Button
     val fieldBtn: Button          // Map | Field switch pair at the dock's left (FIELD TEST page)
@@ -276,6 +285,7 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
     val panelAvoidBtn: Button
     val panelBoxesBtn: Button
     val panelTacBtn: Button
+    val panelAskBtn: Button       // LLM-0: 'Ask the drone (beta)' feature switch
     val panelDistTv: TextView
     val panelFenceTv: TextView
     val panelCloseBtn: Button
@@ -378,6 +388,7 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
         trackBtn = tileBtn(HudIcon.TRACK, "Track") { actions.track() }
         scanBtn = tileBtn(HudIcon.SCAN, "Look around") { actions.scan() }
         recBtn = tileBtn(HudIcon.RECORD, "Record") { actions.record() }
+        askBtn = tileBtn(HudIcon.ASK, "Ask") { actions.ask() }
         leftCol = group(engageBtn, takeoffBtn, landBtn, rthBtn)
         rightCol = group(followBtn, trackBtn, scanBtn, recBtn)
 
@@ -399,6 +410,8 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
             sep(3); addView(leftCol)
             addView(stopBtn, LinearLayout.LayoutParams(dp(112), dp(tile)).apply { setMargins(dp(12), 0, dp(12), 0) })
             addView(rightCol); sep(3)
+            addView(askBtn, LinearLayout.LayoutParams(dp(tile), dp(tile)).apply { setMargins(dp(2), 0, dp(2), 0) })
+            askBtn.visibility = GONE   // shown only while 'Ask the drone (beta)' is enabled (MainActivity)
             addView(gearBtn, LinearLayout.LayoutParams(dp(tile), dp(tile)).apply { setMargins(dp(2), 0, dp(2), 0) })
         }
         run { val lp = LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL); lp.bottomMargin = dp(10); addView(dock, lp) }
@@ -451,6 +464,9 @@ class FlyHud(ctx: Context, private val actions: HudActions) : FrameLayout(ctx) {
         panelTacBtn = flat("HUD: ON") { actions.tacHud() }
         col.addView(panelRow(panelTacBtn, panelBoxesBtn))
         col.addView(panelRow(panelAvoidBtn))
+        col.addView(header("Ask the drone (beta)"))
+        panelAskBtn = flat("Ask the drone: off") { actions.llmToggle() }
+        col.addView(panelRow(panelAskBtn))
 
         // Collapsible Bench & Dev section so everyday flight settings stay clean and uncluttered
         val devBox = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL; visibility = GONE }

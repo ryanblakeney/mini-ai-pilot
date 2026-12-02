@@ -16,8 +16,8 @@ android {
         applicationId "com.ryan.dronerelay"
         minSdk 26
         targetSdk 33
-        versionCode Integer.parseInt(new Date().format('yyMMddHH')) + 10  // 3D RollingVoxelMap + Ultrasonic/Gimbal MetricDepthCalibrator + LocalDetourPlanner (0.16.0-voxel3d)
-        versionName "0.16.0-voxel3d"
+        versionCode Integer.parseInt(new Date().format('yyMMddHH')) + 11  // 3D RollingVoxelMap + Ultrasonic/Gimbal MetricDepthCalibrator + LocalDetourPlanner + Ask-the-drone VLM (0.16.1-llm0)
+        versionName "0.16.1-llm0"
         ndk { abiFilters 'arm64-v8a' }
         manifestPlaceholders = [DJI_APP_KEY: appKey]
         multiDexEnabled true
@@ -60,6 +60,10 @@ dependencies {
     implementation 'org.apache.httpcomponents:httpclient-android:4.3.5.1'
     implementation 'com.microsoft.onnxruntime:onnxruntime-android:1.20.0'
     implementation 'org.osmdroid:osmdroid-android:6.1.18'
+    // LLM-0: on-device vision-language model (Ask the drone beta). Models download on first use — nothing bundled in the APK.
+    // 0.17.1 (not 0.20.0): 0.20.0 ships Java 25 class files that AGP 8.2.2's D8 cannot dex; 0.17.1 is Java 21 and API-identical here.
+    implementation 'com.google.ai.edge.litertlm:litertlm-android:0.17.1'
+    implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-core:1.8.1'
     testImplementation 'junit:junit:4.13.2'
     testImplementation 'org.json:json:20240303'
     testImplementation 'org.robolectric:robolectric:4.13'

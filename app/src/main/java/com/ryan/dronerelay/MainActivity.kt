@@ -55,6 +55,11 @@ class MainActivity : AppCompatActivity() {
     // FIELD TEST (page in the same root stack — no new Activity, the link never restarts)
     private var fieldPage: FieldTestPage? = null
     private var showingField = false
+    // LLM-0 "Ask the drone (beta)": same root-stack page pattern; display-only, never a flight-control client.
+    private var askPage: AskPage? = null
+    private var showingAsk = false
+    @Volatile private var llmWantFrame = false                 // true while the Ask page is open: only then is a frame copy made
+    @Volatile private var llmFrame: Bitmap? = null             // copy of the newest preview frame (never a reused previewBmps slot)
     @Volatile private var simFrameCount = 0L
     @Volatile private var lastSimFrameWallMs = 0L
     @Volatile private var fieldDepthForce = false   // FIELD TEST T3 shadow run needs depth inference without Engage
@@ -215,7 +220,9 @@ class MainActivity : AppCompatActivity() {
             legacyLayout = { prefs.edit().putString("layout", "legacy").apply(); recreate() },
             devSim = { devSimDialog() },
             realFlight = { realFlightDialog() },
-            tacHud = { toggleTacHud() }
+            tacHud = { toggleTacHud() },
+            ask = { showAsk() },
+            llmToggle = { toggleLlm() }
         ))
         h.setVideo(video)
         // Wire the shared fields onto HUD widgets so every existing handler keeps working unchanged.
@@ -285,11 +292,24 @@ class MainActivity : AppCompatActivity() {
         })
         fpg.visibility = View.GONE
         fieldPage = fpg
+        // ASK page (LLM-0): fourth member of the root stack; read-only host — depth pause flag + metrics sinks only.
+        val ap = AskPage(this, object : AskHost {
+            override fun currentFrame(): Bitmap? = llmFrame
+            override fun depthActive(): Boolean = engine.depthEnabled && engine.depthModelPresent
+            override fun setDepthPaused(on: Boolean) { engine.pauseDepthExtern = on }
+            override fun emitMetrics(json: String) { recorder.event("llm", json); Diag.d("llm", json) }
+            override fun log(s: String) { Diag.d("llm", s); runOnUiThread { log(s) } }
+            override fun navFly() = runOnUiThread { showHud() }
+        })
+        ap.visibility = View.GONE
+        askPage = ap
         val root = FrameLayout(this)
         root.addView(h, FrameLayout.LayoutParams(-1, -1))
         root.addView(mp, FrameLayout.LayoutParams(-1, -1))
         root.addView(fpg, FrameLayout.LayoutParams(-1, -1))
+        root.addView(ap, FrameLayout.LayoutParams(-1, -1))
         setContentView(root)
+        h.askBtn.visibility = if (prefs.getBoolean("llmEnabled", false)) View.VISIBLE else View.GONE
         // immersive: hide system bars, transient on swipe
         WindowCompat.setDecorFitsSystemWindows(window, false)
         WindowInsetsControllerCompat(window, window.decorView).apply {
@@ -310,6 +330,8 @@ class MainActivity : AppCompatActivity() {
         showingMap = true
         if (showingField) { fieldPage?.onPageHidden(); showingField = false }
         fieldPage?.visibility = View.GONE
+        if (showingAsk) { askPage?.onPageHidden(); showingAsk = false; llmWantFrame = false }
+        askPage?.visibility = View.GONE
         mp.post { mp.recenter(animate = false) }   // rule: the map opens centred on the aircraft (else the phone)
     }
 
@@ -317,6 +339,8 @@ class MainActivity : AppCompatActivity() {
     private fun showField() {
         val fp = fieldPage ?: return
         showingMap = false; showingField = true
+        if (showingAsk) { askPage?.onPageHidden(); showingAsk = false; llmWantFrame = false }
+        askPage?.visibility = View.GONE
         hud?.visibility = View.GONE
         mapPage?.visibility = View.GONE
         fp.bringToFront()
@@ -324,10 +348,40 @@ class MainActivity : AppCompatActivity() {
         fp.onPageShown()
     }
 
+    /** ASK page (LLM-0): fourth member of the root stack. Loads the model engine on open (background), unloads on close. */
+    private fun showAsk() {
+        val ap = askPage ?: return
+        if (!prefs.getBoolean("llmEnabled", false)) { log("Ask the drone is off — turn it on in Settings"); return }
+        showingMap = false
+        if (showingField) { fieldPage?.onPageHidden(); showingField = false }
+        fieldPage?.visibility = View.GONE
+        hud?.visibility = View.GONE
+        mapPage?.visibility = View.GONE
+        ap.bringToFront()
+        ap.visibility = View.VISIBLE
+        showingAsk = true
+        llmWantFrame = true
+        ap.onPageShown()
+    }
+
+    private fun toggleLlm() {
+        val on = !prefs.getBoolean("llmEnabled", false)
+        prefs.edit().putBoolean("llmEnabled", on).apply()
+        if (!on) {
+            if (showingAsk) showHud()
+            LlmRuntime.close("feature off")
+            llmWantFrame = false; llmFrame = null
+        }
+        refreshButtons()
+    }
+
     private fun showHud() {
         mapPage?.visibility = View.GONE
         if (showingField) { fieldPage?.onPageHidden(); showingField = false }
         fieldPage?.visibility = View.GONE
+        if (showingAsk) { askPage?.onPageHidden(); showingAsk = false; llmWantFrame = false }
+        askPage?.visibility = View.GONE
+        hud?.visibility = View.VISIBLE
         hud?.bringToFront()
         showingMap = false
     }
@@ -730,6 +784,7 @@ class MainActivity : AppCompatActivity() {
         boxesBtn.text = "Boxes: " + if (overlay.showBoxes) "ON" else "off"
         hud?.panelTacBtn?.text = "HUD: " + if (tac?.enabled_ == true) "ON" else "off"
         trackBtn.text = "Track: " + if (overlay.showTrack) "ON" else "off"
+        hud?.let { it.panelAskBtn.text = "Ask the drone: " + if (prefs.getBoolean("llmEnabled", false)) "ON" else "off"; it.askBtn.visibility = if (prefs.getBoolean("llmEnabled", false)) View.VISIBLE else View.GONE }
         distTv.text = "Follow at ${pilot.followFt.toInt()} ft"
         fenceTv.text = "Fence: ${pilot.fenceM.toInt()} m"
         overlay.postInvalidate()
@@ -755,6 +810,7 @@ class MainActivity : AppCompatActivity() {
         pcLink?.stopAll("switching link")
         link?.disconnect()
         pcLink?.notifyLinkGone()
+        llmFrame = null   // stale frame from the old link must never answer an Ask
         val l: FlightLink = if (sim) {
             tex.visibility = View.GONE; simImg.visibility = View.VISIBLE
             SimLink(simHostNow().also { prefs.edit().putString("simHost", it).apply() })   // remembered across launches
@@ -778,6 +834,7 @@ class MainActivity : AppCompatActivity() {
                     lastFrameMs = now
                     val f = YuvConverter.toRgb(fmt, buf, w, h, 640, 360) { s -> Diag.d("vision", s) } ?: return@yuv
                     engine.submit(f)
+                    captureLlmFrame(f)
                     // With the SDK's YUV callback on, its own surface stops drawing, so show our converted frame as the preview.
                     showPreview(f)
                 }
@@ -836,7 +893,7 @@ class MainActivity : AppCompatActivity() {
             simFrameCount++; lastSimFrameWallMs = System.currentTimeMillis()
             runOnUiThread { simImg.setImageBitmap(bmp) }
             val now = System.currentTimeMillis()
-            if (now - lastFrameMs >= 90) { lastFrameMs = now; engine.submit(YuvConverter.fromBitmap(bmp, 640, 360)) }
+            if (now - lastFrameMs >= 90) { lastFrameMs = now; val f = YuvConverter.fromBitmap(bmp, 640, 360); engine.submit(f); captureLlmFrame(f) }
         }
         link = l; pilot.link = l
         setStatus("${l.name}: starting")
@@ -861,6 +918,13 @@ class MainActivity : AppCompatActivity() {
         camPitchRate += ((t.gimbalPitch - camRatePitch) / dt - camPitchRate) * a
         camRateYaw = t.yaw; camRatePitch = t.gimbalPitch
         engine.yawRateDegS = camYawRate; engine.gimbalPitchRateDegS = camPitchRate
+    }
+
+    /** LLM-0: copy the fresh frame's pixels into a standalone bitmap (f.argb is a fresh array from the converter — no aliasing
+     *  with the reused previewBmps slots). Only while the Ask page is open: a ~0.9 MB copy per processed frame otherwise. */
+    private fun captureLlmFrame(f: RgbFrame) {
+        if (!llmWantFrame) return
+        runCatching { llmFrame = Bitmap.createBitmap(f.argb.copyOf(), f.w, f.h, Bitmap.Config.ARGB_8888) }
     }
 
     /** Draw one converted camera frame as the preview. */
