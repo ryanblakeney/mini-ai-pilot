@@ -43,17 +43,29 @@ class MetricDepthCalibrator(
         lo: Float, hi: Float,
         gimbalPitchDeg: Double,
         aglM: Double,
+    ): FloatArray = toMetricInto(FloatArray(rel.size), rel, w, h, lo, hi, gimbalPitchDeg, aglM)
+
+    /**
+     * FOLD7-PERF: [toMetric] writing into the caller's buffer `out` (must be >= rel.size) so the depth
+     * thread reuses one ~450 KB array instead of allocating per frame. Identical math, including the
+     * cold-start fallback (writes the [FALLBACK_NEAR_M, FALLBACK_FAR_M] remap into `out`).
+     */
+    fun toMetricInto(
+        out: FloatArray,
+        rel: FloatArray, w: Int, h: Int,
+        lo: Float, hi: Float,
+        gimbalPitchDeg: Double,
+        aglM: Double,
     ): FloatArray {
         val calibrated = aglM >= 0.8 && aglM <= 12.0 && hi > lo &&
             updateFromGroundPlane(rel, w, h, lo, hi, gimbalPitchDeg, aglM)
         lastCalibrated = calibrated
         if (!calibrated && !scaleA.isFinite()) {
             // Cold-start fallback before first airborne ground-plane lock
-            return DepthCloudMath.remapMetric(rel, lo, hi, nearM = FALLBACK_NEAR_M, farM = FALLBACK_FAR_M)
+            return DepthCloudMath.remapMetricInto(out, rel, lo, hi, nearM = FALLBACK_NEAR_M, farM = FALLBACK_FAR_M)
         }
         val a = scaleA
         val b = shiftB
-        val out = FloatArray(rel.size)
         for (i in rel.indices) {
             val r = rel[i]
             if (!r.isFinite()) { out[i] = 0f; continue }
@@ -62,6 +74,10 @@ class MetricDepthCalibrator(
         }
         return out
     }
+
+    // FOLD7-PERF reusable ground-sample buffers (only touched from the single depth thread via toMetric*).
+    private var gxs = FloatArray(128)
+    private var gys = FloatArray(128)
 
     private fun updateFromGroundPlane(
         rel: FloatArray, w: Int, h: Int,
@@ -77,8 +93,7 @@ class MetricDepthCalibrator(
         // Sample bottom ground strip (72%..94% of image height, stride 16)
         val v0 = (h * 72) / 100
         val v1 = (h * 94) / 100
-        val xs = ArrayList<Float>(64)
-        val ys = ArrayList<Float>(64)
+        var count = 0
         var v = v0
         while (v < v1) {
             var u = 16
@@ -93,7 +108,10 @@ class MetricDepthCalibrator(
                     if (downUnit > 0.18) {
                         val invD = (downUnit / aglM).toFloat()
                         if (invD in (1f / MAX_M)..(1f / MIN_M)) {
-                            xs.add(r); ys.add(invD)
+                            if (count == gxs.size) {           // grow-on-demand, steady-state zero-alloc
+                                gxs = gxs.copyOf(count * 2); gys = gys.copyOf(count * 2)
+                            }
+                            gxs[count] = r; gys[count] = invD; count++
                         }
                     }
                 }
@@ -101,15 +119,17 @@ class MetricDepthCalibrator(
             }
             v += 16
         }
-        lastGroundSamples = xs.size
-        if (xs.size < 8) return false
+        lastGroundSamples = count
+        if (count < 8) return false
 
         // Robust 2-point anchor: anchor sky/far disparity `lo` -> 1/MAX_M, and ground median -> median(invD).
         // This is immune to isolated rocks/feet in the ground strip and never flips sign.
-        val xSorted = xs.sorted()
-        val ySorted = ys.sorted()
-        val xMed = xSorted[xSorted.size / 2]
-        val yMed = ySorted[ySorted.size / 2]
+        // Median semantics frozen: sorted()[size/2] — Arrays.sort of the filled prefix is the same total
+        // order on finite floats, so xMed/yMed (and every downstream value) are bit-identical.
+        java.util.Arrays.sort(gxs, 0, count)
+        java.util.Arrays.sort(gys, 0, count)
+        val xMed = gxs[count / 2]
+        val yMed = gys[count / 2]
         val span = xMed - lo
         if (span <= 1e-4f) return false
 

@@ -137,7 +137,7 @@ class MainActivity : AppCompatActivity() {
         }
         engine.start()
 
-        // K-18 + 3D Rolling Voxel Map pipeline: Ultrasonic+Gimbal metric depth -> RollingVoxelMap (ray-carving + behind-drone memory) -> FollowV2Behavior + LocalDetourPlanner.
+        // K-18 + 3D Rolling Voxel Map pipeline: Ultrasonic+Gimbal metric depth -> RollingVoxelMap (ray-carving + behind memory) -> FollowV2Behavior + LocalDetourPlanner.
         run {
             val occ = OccMap()
             val voxels = RollingVoxelMap()
@@ -146,6 +146,18 @@ class MainActivity : AppCompatActivity() {
             val behV2 = FollowV2Behavior(occ, FollowSupervisorV2(), policyV2, { pilot.link }, { s -> Diag.d("pilot", s) }, voxels = voxels, calibrator = calibrator)
             pilot.armV2Pipeline(behV2, occ)
             pilot.boundary = voxels   // DriftGuard also uses the 3D carved voxel map with real Mavic Mini R_SAFE=0.42m
+            // FOLD7-PERF grid-stage telemetry: one "st" line per depth frame in the INT-1 field-log vocabulary
+            // (old parsers keep working: k/t/scale/grid/plan/total/depth/parallax/occ/masked/calib/e2e), plus a
+            // rolling-window Diag summary every 15 s. Window + timer are only touched from the ONE depth thread.
+            // The st string is built every frame — ~tens of microseconds at ~4 Hz, acceptable (card note).
+            val gridWin = ArrayDeque<Double>()
+            val e2eWin = ArrayDeque<Double>()
+            var lastPerfDiagMs = 0L
+            fun pct(win: ArrayDeque<Double>, q: Double): Double {
+                val s = win.sorted()
+                return s[((s.size - 1) * q).toInt()]
+            }
+            fun ms3(v: Double): String = (kotlin.math.round(v * 1000.0) / 1000.0).toString()
             val mapper = DepthCloudMapper(occ,
                 tReference = { val t = k18Tele; Triple(t?.gimbalPitch ?: 0.0, t?.yaw ?: 0.0, t?.altM ?: 0.0) },
                 posReference = { k18Pos },
@@ -153,7 +165,18 @@ class MainActivity : AppCompatActivity() {
                 subjectRef = { behV2.subjectEst }, maskEnabled = { pilot.subjectMaskEnabled },
                 outdoorScale = true, voxels = voxels, calibrator = calibrator,
                 aglReference = { val t = k18Tele; t?.ultrasonicM?.takeIf { it.isFinite() && it > 0.2 } ?: (t?.altM ?: 0.0) },
-                onVoxelSnapshot = { tMs, pn, pe, z, yaw, pts -> recorder.voxelMap(tMs, pn, pe, z, yaw, pts) })
+                onVoxelSnapshot = { tMs, pn, pe, z, yaw, pts -> recorder.voxelMap(tMs, pn, pe, z, yaw, pts) },
+                depthMsRef = { engine.lastDepthMs },
+                stageSink = { g ->
+                    recorder.stageLine("""{"k":"st","t":${g.tMs},"scale":${ms3(g.scaleMs)},"grid":${ms3(g.gridMs)},"plan":0,"total":${ms3(g.gridMs)},"depth":${g.depthMs},"parallax":0,"occ":${g.occPoints},"masked":${g.maskedPx},"calib":${g.calibrated},"e2e":${ms3(g.e2eMs)}}""")
+                    gridWin.addLast(g.gridMs); if (gridWin.size > 100) gridWin.removeFirst()
+                    e2eWin.addLast(g.e2eMs); if (e2eWin.size > 100) e2eWin.removeFirst()
+                    if (g.tMs - lastPerfDiagMs >= 15_000L) {
+                        lastPerfDiagMs = g.tMs
+                        Diag.d("perf", "grid p50 %.1f ms p90 %.1f max %.1f e2e p50 %.1f ms (n=%d)"
+                            .format(pct(gridWin, 0.5), pct(gridWin, 0.9), gridWin.max(), pct(e2eWin, 0.5), gridWin.size))
+                    }
+                })
             engine.depthCloudSink = { flat, w, h, lo, hi, tMs -> mapper.onDepthFlat(flat, w, h, lo, hi, tMs) }
         }
 

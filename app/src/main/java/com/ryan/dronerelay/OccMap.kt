@@ -29,43 +29,84 @@ class OccPoint(val northM: Float, val eastM: Float, val upM: Float, val tMs: Lon
  * pushes points the camera actually measured, and TTL is the forgetting mechanism. The fixture cloud sets
  * conf=2 in python so the goldens match this semantics exactly.
  *
- * Thread model: ONE lock (the instance) guards the point list — the vision thread writes via [addCloud],
- * the pilot thread reads via [polarProximity]/[rayClear]. 4000 points x 24 bins per policy tick is cheap.
+ * Thread model: ONE lock (the instance) guards the point list — the vision thread writes via [addCloud]/
+ * [addCloudFlat], the pilot thread reads via [polarProximity]/[rayClear]. 4000 points x 24 bins per policy
+ * tick is cheap.
+ *
+ * FOLD7-PERF: storage is a preallocated flat FloatArray of (n,e,up) triples + LongArray of stamps — the
+ * hot depth path ([addCloudFlat]) appends without boxing or list churn; steady-state TTL compaction is an
+ * in-place memmove. Arrays grow past `capacity` only transiently inside one add call (same as the old
+ * ArrayList, which also grew before pruning), then compact back to <= capacity.
  */
 class OccMap(
     val ttlMs: Long = 30_000L,          // card K-18: default TTL 30 s
     val capacity: Int = 4000,           // card K-18: cap 4000 pts, drop oldest
     private val rmax: Double = RMAX,
 ) : BoundaryMap {
-    private val n = ArrayList<Float>(capacity)
-    private val e = ArrayList<Float>(capacity)
-    private val up = ArrayList<Float>(capacity)
-    private val t = ArrayList<Long>(capacity)
+    private var xyz = FloatArray(capacity * 3)
+    private var ts = LongArray(capacity)
+    private var sz = 0
 
     /** Points currently held (after the last prune). Cheap, for the log line. */
     @get:Synchronized var pointCount: Int = 0; private set
+
+    private fun ensureRoom(added: Int) {
+        if (sz + added <= ts.size) return
+        var cap = ts.size
+        while (cap < sz + added) cap *= 2
+        xyz = xyz.copyOf(cap * 3); ts = ts.copyOf(cap)
+    }
+
+    /** Shared core (caller holds the lock): TTL-prune against the newest stamp, then drop-oldest to capacity. */
+    private fun pruneAndCap() {
+        var newest = 0L
+        for (i in 0 until sz) if (ts[i] > newest) newest = ts[i]
+        var w = 0                                       // compact: drop expired, keep insertion order (oldest first)
+        for (i in 0 until sz) if (newest - ts[i] <= ttlMs) {
+            if (w != i) {
+                xyz[w * 3] = xyz[i * 3]; xyz[w * 3 + 1] = xyz[i * 3 + 1]; xyz[w * 3 + 2] = xyz[i * 3 + 2]; ts[w] = ts[i]
+            }
+            w++
+        }
+        sz = w
+        val over = sz - capacity                        // capacity cap: drop the OLDEST (list is oldest-first)
+        if (over > 0) {
+            System.arraycopy(xyz, over * 3, xyz, 0, (sz - over) * 3)
+            System.arraycopy(ts, over, ts, 0, sz - over)
+            sz -= over
+        }
+        pointCount = sz
+    }
 
     /** Append a batch of confirmed hits (tMs = observation time). Prunes by TTL against the newest tMs seen, then caps. */
     @Synchronized
     fun addCloud(points: List<OccPoint>) {
         if (points.isEmpty()) return
-        for (p in points) { n.add(p.northM); e.add(p.eastM); up.add(p.upM); t.add(p.tMs) }
-        var newest = 0L
-        for (i in t.indices) if (t[i] > newest) newest = t[i]
-        var w = 0                                       // compact: drop expired, keep insertion order (oldest first)
-        for (i in t.indices) if (newest - t[i] <= ttlMs) {
-            if (w != i) { n[w] = n[i]; e[w] = e[i]; up[w] = up[i]; t[w] = t[i] }
-            w++
+        ensureRoom(points.size)
+        for (p in points) {
+            xyz[sz * 3] = p.northM; xyz[sz * 3 + 1] = p.eastM; xyz[sz * 3 + 2] = p.upM; ts[sz] = p.tMs; sz++
         }
-        while (n.size > w) { n.removeAt(n.size - 1); e.removeAt(e.size - 1); up.removeAt(up.size - 1); t.removeAt(t.size - 1) }
-        val over = n.size - capacity                    // capacity cap: drop the OLDEST (list is oldest-first)
-        if (over > 0) { repeat(over) { n.removeAt(0); e.removeAt(0); up.removeAt(0); t.removeAt(0) } }
-        pointCount = n.size
+        pruneAndCap()
+    }
+
+    /**
+     * FOLD7-PERF allocation-free batch: `count` home-frame points as flat (n,e,up) triples in [xyz], one
+     * shared observation stamp [tMs] (backproject stamps a whole frame with one tMs; the offset pass
+     * preserves it). Identical TTL-compaction + drop-oldest semantics as [addCloud].
+     */
+    @Synchronized
+    fun addCloudFlat(xyz: FloatArray, count: Int, tMs: Long) {
+        if (count <= 0) return
+        ensureRoom(count)
+        System.arraycopy(xyz, 0, this.xyz, sz * 3, count * 3)
+        ts.fill(tMs, sz, sz + count)
+        sz += count
+        pruneAndCap()
     }
 
     /** Forget everything (engage / mode change). */
     @Synchronized
-    fun reset() { n.clear(); e.clear(); up.clear(); t.clear(); pointCount = 0 }
+    fun reset() { sz = 0; pointCount = 0 }
 
     /**
      * The 24-bin polar proximity, EXACTLY the obs31 dims 0-23 convention: bin 0 straight ahead,
@@ -76,8 +117,8 @@ class OccMap(
     fun polarProximity(posN: Float, posE: Float, yawRad: Double): FloatArray {
         val dd = FloatArray(BC_BINS) { BC_RCAP }                       // unseen bins report exactly the cap
         synchronized(this) {
-            for (i in n.indices) {
-                val dn = n[i] - posN; val de = e[i] - posE
+            for (i in 0 until sz) {
+                val dn = xyz[i * 3] - posN; val de = xyz[i * 3 + 1] - posE
                 val d = hypot(dn.toDouble(), de.toDouble())
                 if (d >= BC_RCAP) continue                              // farther than the cap cannot change any bin
                 val rel = wrap(atan2(de.toDouble(), dn.toDouble()) - yawRad)
@@ -97,8 +138,8 @@ class OccMap(
     @Synchronized
     fun rayClear(posN: Float, posE: Float, bearingRad: Double): Double {
         var best = rmax
-        for (i in n.indices) {
-            val dn = n[i] - posN; val de = e[i] - posE
+        for (i in 0 until sz) {
+            val dn = xyz[i * 3] - posN; val de = xyz[i * 3 + 1] - posE
             val d = hypot(dn.toDouble(), de.toDouble())
             if (d >= best || d >= rmax) continue
             if (kotlin.math.abs(wrap(atan2(de.toDouble(), dn.toDouble()) - bearingRad)) < HALF_W) best = d

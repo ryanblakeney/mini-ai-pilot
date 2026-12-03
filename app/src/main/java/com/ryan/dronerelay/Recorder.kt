@@ -42,6 +42,9 @@ class Recorder(private val ctx: Context, private val onLog: (String) -> Unit) {
         if (now - lastFlush >= 2000) { lastFlush = now; w?.flush() }   // a crash or a pulled battery loses at most 2 s of the flight log
     } catch (_: Exception) {} } }
 
+    /** FOLD7-PERF: grid-stage timing line (INT-1 "st" vocabulary, see MainActivity stageSink) — gated on recording like every other line. */
+    fun stageLine(json: String) { line(json) }
+
     fun telemetry(t: Telemetry) {
         if (!recording || t.tMs - lastTele < 90) return   // ~10 Hz is plenty
         lastTele = t.tMs

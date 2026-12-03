@@ -132,11 +132,25 @@ class RollingVoxelMap(
      */
     @Synchronized
     fun integrateRays(originN: Float, originE: Float, originUp: Float, hits: List<OccPoint>) {
+        if (hits.isEmpty()) { recenter(originN, originE, originUp); return }
+        val xyz = FloatArray(hits.size * 3)
+        for (i in hits.indices) {
+            xyz[i * 3] = hits[i].northM; xyz[i * 3 + 1] = hits[i].eastM; xyz[i * 3 + 2] = hits[i].upM
+        }
+        integrateRaysFlat(originN, originE, originUp, xyz, hits.size)
+    }
+
+    /**
+     * FOLD7-PERF: [integrateRays] over a flat (n,e,up) triple buffer (tMs plays no role in the ray math —
+     * every point of a batch shares one stamp anyway). Identical DDA carve + endpoint semantics.
+     */
+    @Synchronized
+    fun integrateRaysFlat(originN: Float, originE: Float, originUp: Float, xyz: FloatArray, count: Int) {
         recenter(originN, originE, originUp)
-        if (hits.isEmpty()) return
+        if (count <= 0) return
         val sx = originN / RES; val sy = originE / RES; val sz = originUp / RES
-        for (p in hits) {
-            val ex = p.northM / RES; val ey = p.eastM / RES; val ez = p.upM / RES
+        for (i in 0 until count) {
+            val ex = xyz[i * 3] / RES; val ey = xyz[i * 3 + 1] / RES; val ez = xyz[i * 3 + 2] / RES
             val dx = ex - sx; val dy = ey - sy; val dz = ez - sz
             val distVox = kotlin.math.sqrt(dx * dx + dy * dy + dz * dz)
             if (distVox < 1.0f) continue
@@ -249,8 +263,20 @@ class RollingVoxelMap(
     @Synchronized
     fun snapshotOccupied(maxPts: Int = 600): FloatArray {
         if (!initialized || occupiedCount <= 0) return FloatArray(0)
-        val stride = maxOf(1, occupiedCount / maxPts)
         val out = FloatArray(minOf(occupiedCount, maxPts) * 3)
+        val w = snapshotOccupiedInto(out, maxPts)
+        return if (w == out.size) out else out.copyOf(w)
+    }
+
+    /**
+     * FOLD7-PERF: [snapshotOccupied] writing into a caller-owned buffer (same stride-sampling semantics),
+     * returns the number of floats written so the caller can slice. Zero allocation in steady state.
+     */
+    @Synchronized
+    fun snapshotOccupiedInto(out: FloatArray, maxPts: Int = 600): Int {
+        if (!initialized || occupiedCount <= 0) return 0
+        val stride = maxOf(1, occupiedCount / maxPts)
+        val budget = minOf(occupiedCount, maxPts) * 3      // exactly the old out.size
         var seen = 0; var w = 0
         for (gx in origIx until origIx + NX) {
             val wn = (gx + 0.5f) * RES
@@ -258,7 +284,7 @@ class RollingVoxelMap(
                 val we = (gy + 0.5f) * RES
                 for (gz in origIz until origIz + NZ) {
                     if (grid[idx(gx, gy, gz)] >= OCC_THR) {
-                        if (seen % stride == 0 && w + 3 <= out.size) {
+                        if (seen % stride == 0 && w + 3 <= out.size && w + 3 <= budget) {
                             out[w++] = wn; out[w++] = we; out[w++] = (gz + 0.5f) * RES
                         }
                         seen++
@@ -266,7 +292,7 @@ class RollingVoxelMap(
                 }
             }
         }
-        return if (w == out.size) out else out.copyOf(w)
+        return w
     }
 
     companion object {

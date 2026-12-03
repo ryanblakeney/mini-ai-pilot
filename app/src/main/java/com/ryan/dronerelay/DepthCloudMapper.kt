@@ -80,22 +80,101 @@ object DepthCloudMath {
      * Relative-disparity -> metres remap: rel is larger for CLOSER pixels, so distance falls linearly from
      * farM at the frame's minimum disparity to nearM at the maximum (EMA lo/hi from ObstacleGrid.Norm style).
      */
-    fun remapMetric(rel: FloatArray, lo: Float, hi: Float, nearM: Float = NEAR_M, farM: Float = FAR_M): FloatArray {
+    fun remapMetric(rel: FloatArray, lo: Float, hi: Float, nearM: Float = NEAR_M, farM: Float = FAR_M): FloatArray =
+        remapMetricInto(FloatArray(rel.size), rel, lo, hi, nearM, farM)
+
+    /**
+     * FOLD7-PERF: [remapMetric] writing into a caller-owned buffer (same formula incl. the all-farM
+     * degenerate-span guard). The depth thread reuses one buffer per frame.
+     */
+    fun remapMetricInto(out: FloatArray, rel: FloatArray, lo: Float, hi: Float, nearM: Float = NEAR_M, farM: Float = FAR_M): FloatArray {
         // K18-REV-C: degenerate span (lo >= hi, or lo/hi NaN from an upstream EMA bug) would clamp to 1e-3 and
         // saturate every pixel to near-binary garbage depth. Conservative all-clear: report everything far.
-        if (!(hi > lo)) return FloatArray(rel.size) { farM }
+        if (!(hi > lo)) { java.util.Arrays.fill(out, farM); return out }
         val span = hi - lo
-        return FloatArray(rel.size) { i ->
+        for (i in rel.indices) {
             val t = ((rel[i] - lo) / span).coerceIn(0f, 1f)
-            farM - t * (farM - nearM)
+            out[i] = farM - t * (farM - nearM)
         }
+        return out
+    }
+
+    /**
+     * FOLD7-PERF: [backproject] + [offset] fused into one allocation-free pass: writes (n,e,up) triples into
+     * [scratch] (grow-if-needed, returns the possibly-grown buffer and the point count via [bpCount]), applying
+     * the z-band filter and the home-frame posN/posE shift inline. Math, sampling loop and filter thresholds
+     * are identical to backproject+offset on the same inputs; the flat path carries ONE tMs for the whole
+     * frame (backproject already stamps every point with the same tMs), consumed by [OccMap.addCloudFlat].
+     */
+    fun backprojectOffsetInto(
+        scratch: FloatArray, bpCount: IntArray,
+        depth: FloatArray, w: Int, h: Int,
+        gimbalPitchDeg: Float, headingDeg: Double, altM: Double,
+        posN: Float, posE: Float, zLo: Double, zHi: Double,
+        stride: Int = 16, hfovDeg: Double = 72.0,
+        nearM: Float = NEAR_M, farM: Float = FAR_M,
+    ): FloatArray {
+        var out = scratch
+        val fx = w / 2.0 / tan(Math.toRadians(hfovDeg) / 2.0)
+        val fy = fx
+        val cx = w / 2.0; val cy = h / 2.0
+        val th = Math.toRadians(gimbalPitchDeg.toDouble())
+        val cosT = cos(th); val sinT = sin(th)
+        var cnt = 0
+        val row0 = h / 3                                    // lower 2/3 of the rows
+        var v = row0
+        while (v < h) {
+            var u = 0
+            while (u < w) {
+                val d = depth[v * w + u]
+                if (d.isFinite() && d >= nearM && d <= farM) {
+                    // ray direction in body frame (see header sign derivation)
+                    val bF = cosT + ((v - cy) / fy) * sinT
+                    val bR = (u - cx) / fx
+                    val bD = -sinT + ((v - cy) / fy) * cosT
+                    val nrm = kotlin.math.sqrt(bF * bF + bR * bR + bD * bD)
+                    val up = (altM - d * (bD / nrm)).toFloat()
+                    if (up >= zLo && up <= zHi) {           // ground/canopy z-band filter, same thresholds
+                        val (dN, dE) = Geo.bodyToNe((bF / nrm).toFloat(), (bR / nrm).toFloat(), headingDeg.toFloat())
+                        if (cnt * 3 + 3 > out.size) out = out.copyOf(out.size * 2 + 8)   // grow if needed
+                        out[cnt * 3] = dN * d + posN        // == offset(): home-frame shift applied inline
+                        out[cnt * 3 + 1] = dE * d + posE
+                        out[cnt * 3 + 2] = up
+                        cnt++
+                    }
+                }
+                u += stride
+            }
+            v += stride
+        }
+        bpCount[0] = cnt
+        return out
     }
 }
+
+/**
+ * FOLD7-PERF grid-stage timing record, one per processed depth frame, delivered to the mapper's
+ * [DepthCloudMapper.stageSink] OUTSIDE any lock (mapper runs on the single depth thread). On this line
+ * `gridMs == totalMs` — the whole onDepthFlat body IS the grid stage (no planner runs here).
+ */
+data class GridStageTimings(
+    val tMs: Long,
+    val scaleMs: Double, val maskMs: Double, val bpMs: Double, val occMs: Double,
+    val voxMs: Double, val snapMs: Double, val totalMs: Double,
+    val gridMs: Double,                  // == totalMs on this line (grid stage == full mapper body)
+    val depthMs: Long,                   // PerceptionEngine.lastDepthMs for the frame just consumed
+    val e2eMs: Double,                   // depthMs + totalMs
+    val occPoints: Int, val maskedPx: Int, val calibrated: Boolean,
+)
 
 /**
  * Glue: owns the OccMap, converts each fresh relative depth grid (448x252, produced by DepthEstimator on
  * its own thread) with [DepthCloudMath] and pushes confirmed points. Runs entirely on the depth thread;
  * OccMap itself is synchronized for the pilot-thread readers.
+ *
+ * FOLD7-PERF scratch buffers: metricFlat / bpScratch / snapBuf are instance fields — safe because the
+ * whole mapper body runs on the ONE depth thread (engine.depthCloudSink); they never leave it (OccMap
+ * copies the cloud into its own storage, the snapshot buffer is consumed synchronously by the callback).
  */
 class DepthCloudMapper(
     val occ: OccMap,
@@ -114,22 +193,38 @@ class DepthCloudMapper(
     private val calibrator: MetricDepthCalibrator? = null,
     private val aglReference: (() -> Double)? = null,
     private val onVoxelSnapshot: ((Long, Float, Float, Float, Float, FloatArray) -> Unit)? = null,
+    // FOLD7-PERF: per-frame grid-stage timings (see [GridStageTimings]); and the ONNX depth-run ms for the
+    // consumed frame, so the sink can log depth + grid end-to-end without touching PerceptionEngine.
+    private val stageSink: ((GridStageTimings) -> Unit)? = null,
+    private val depthMsRef: () -> Long = { 0 },
 ) {
     /** Masked-pixel count of the last [onDepthFlat] (0 when masked off / no fresh estimate). Readable for diagnostics; the cadence log line is deliberately unchanged. */
     @Volatile var lastMaskedPx = 0; private set
 
+    private var metricFlat = FloatArray(0)            // reused metric-depth buffer (realloc only on size change)
+    private var bpScratch = FloatArray(2048)          // (n,e,up) triples from backprojectOffsetInto
+    private val bpCount = IntArray(1)                 // out-param: point count written into bpScratch
+    private var snapBuf = FloatArray(600 * 3)         // snapshotOccupiedInto target (600 pts, v3d wire cap)
+    private var lastSnapMs = -SNAPSHOT_MS             // so the FIRST frame takes a snapshot
+    private var lastVoxPoints = 0                     // last addCloud/addCloudFlat batch size (for stageSink)
+
     fun onDepthFlat(flat: FloatArray, w: Int, h: Int, lo: Float, hi: Float, tMs: Long) {
         if (!enabled()) return
+        // FOLD7-PERF sub-stage timers: scale (calibrator/linear remap + outdoor blanking), mask, bp
+        // (backproject + z-filter + offset fused), occ (addCloud), vox (integrateRays), snap (gated
+        // snapshot + callback). grid == total on this line: the mapper body IS the grid stage (no planner).
+        val t0 = System.nanoTime()
         val (gimbalDeg, headingDeg, altM) = tReference()
         val (posN, posE) = posReference()
         val aglM = aglReference?.invoke()?.takeIf { it.isFinite() && it > 0.2 } ?: altM
         val liveOutdoor = outdoorScale && aglM >= 1.2
         val nearM = if (calibrator != null) MetricDepthCalibrator.MIN_M else if (liveOutdoor) 1.8f else DepthCloudMath.NEAR_M
         val farM = if (calibrator != null) MetricDepthCalibrator.MAX_M else if (liveOutdoor) 8.0f else DepthCloudMath.FAR_M
+        if (metricFlat.size != flat.size) metricFlat = FloatArray(flat.size)
         val metric = if (calibrator != null) {
-            calibrator.toMetric(flat, w, h, lo, hi, gimbalDeg, aglM)
+            calibrator.toMetricInto(metricFlat, flat, w, h, lo, hi, gimbalDeg, aglM)
         } else {
-            DepthCloudMath.remapMetric(flat, lo, hi, nearM = nearM, farM = farM)
+            DepthCloudMath.remapMetricInto(metricFlat, flat, lo, hi, nearM = nearM, farM = farM)
         }
         if (liveOutdoor && calibrator == null) {
             // Blank bottom 1/3 ground strip when using uncalibrated linear remap
@@ -138,6 +233,7 @@ class DepthCloudMapper(
                 java.util.Arrays.fill(metric, groundRow * w, metric.size, 0f)
             }
         }
+        val tScale = System.nanoTime()
         // ENV-2-R2 subject mask: AFTER metric remap, BEFORE backproject (zeroed pixels are skipped by
         // backproject's d.isFinite && d >= nearM filter). Freshness gate: tss <= 0.5 s — no fresh tracker
         // estimate means NO masking (a real obstacle must never be blanked on a stale guess).
@@ -147,18 +243,46 @@ class DepthCloudMapper(
                 est.rangeM.isFinite() && est.rangeM >= SubjectMask.R_MIN_M
             ) SubjectMask.apply(metric, w, h, Math.toRadians(headingDeg), gimbalDeg, aglM, est) else 0
         } else 0
-        val pts = DepthCloudMath.backproject(metric, w, h, gimbalDeg.toFloat(), headingDeg, aglM, tMs, nearM = nearM, farM = farM)
+        val tMask = System.nanoTime()
         // Reject ground/lawn points (upM < 0.75 m) and high canopy above the drone
         val zLo = if (aglM >= 1.2) 0.75 else -0.5
         val zHi = aglM + 1.5
-        val worldPts = DepthCloudMath.offset(pts.filter { it.upM >= zLo && it.upM <= zHi }, posN, posE)
-        occ.addCloud(worldPts)
+        // FOLD7-PERF: backproject + z-band filter + home offset in ONE pass into reusable scratch.
+        bpScratch = DepthCloudMath.backprojectOffsetInto(
+            bpScratch, bpCount, metric, w, h, gimbalDeg.toFloat(), headingDeg, aglM,
+            posN, posE, zLo, zHi, nearM = nearM, farM = farM)
+        val nPts = bpCount[0]
+        val tBp = System.nanoTime()
+        occ.addCloudFlat(bpScratch, nPts, tMs)
+        lastVoxPoints = nPts
+        val tOcc = System.nanoTime()
+        var voxNs = 0L; var snapNs = 0L
         if (voxels != null) {
-            voxels.integrateRays(posN, posE, aglM.toFloat(), worldPts)
-            onVoxelSnapshot?.let { cb ->
-                val snap = voxels.snapshotOccupied(600)
-                if (snap.isNotEmpty()) cb(tMs, posN, posE, aglM.toFloat(), headingDeg.toFloat(), snap)
+            voxels.integrateRaysFlat(posN, posE, aglM.toFloat(), bpScratch, nPts)
+            val tVox = System.nanoTime()
+            voxNs = tVox - tOcc
+            // v3d recording is 1 Hz (Recorder.voxelMap gates at 950 ms): gate the full 98k-voxel scan to
+            // at most one snapshot per second instead of every depth frame.
+            if (onVoxelSnapshot != null && tMs - lastSnapMs >= SNAPSHOT_MS) {
+                lastSnapMs = tMs
+                val n = voxels.snapshotOccupiedInto(snapBuf, 600)
+                if (n > 0) onVoxelSnapshot!!(tMs, posN, posE, aglM.toFloat(), headingDeg.toFloat(), snapBuf.copyOf(n))
             }
+            snapNs = System.nanoTime() - tVox
+        }
+        val tEnd = System.nanoTime()
+        // Always build the timing record (~tens of microseconds at ~4 Hz — acceptable per card, no
+        // recording-only special case). gridMs == totalMs: on this line the grid stage IS the whole body.
+        stageSink?.let { sink ->
+            val scaleMs = (tScale - t0) / 1e6; val maskMs = (tMask - tScale) / 1e6
+            val bpMs = (tBp - tMask) / 1e6; val occMs = (tOcc - tBp) / 1e6
+            val voxMs = voxNs / 1e6; val snapMs = snapNs / 1e6
+            val totalMs = (tEnd - t0) / 1e6
+            val depthMs = depthMsRef()
+            sink(GridStageTimings(tMs, scaleMs, maskMs, bpMs, occMs, voxMs, snapMs, totalMs, totalMs,
+                depthMs, depthMs + totalMs, lastVoxPoints, lastMaskedPx, calibrator?.lastCalibrated ?: false))
         }
     }
+
+    private companion object { const val SNAPSHOT_MS = 1000L }
 }
