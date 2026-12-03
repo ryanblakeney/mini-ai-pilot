@@ -68,7 +68,7 @@ class Recorder(private val ctx: Context, private val onLog: (String) -> Unit) {
         if (!recording || flatNeu.isEmpty() || now - lastVoxelMs < 950L) return
         lastVoxelMs = now
         val sb = StringBuilder(flatNeu.size * 7 + 80)
-        sb.append("""{"k":"v3d","t":$now,"pos":[""").append(fmt2(posN)).append(',').append(fmt2(posE)).append(',').append(fmt2(zAgl))
+        sb.append("""{"k":"v3d","t":${num(now)},"pos":[""").append(fmt2(posN)).append(',').append(fmt2(posE)).append(',').append(fmt2(zAgl))
             .append("""],"yaw":""").append(fmt2(yawDeg)).append(""","pts":[""")
         var i = 0
         while (i + 2 < flatNeu.size) {
@@ -79,7 +79,7 @@ class Recorder(private val ctx: Context, private val onLog: (String) -> Unit) {
         sb.append("]}")
         line(sb.toString())
     }
-    private fun fmt2(v: Float): String = String.format(java.util.Locale.US, "%.2f", v)
+    private fun fmt2(v: Float): String = if (!v.isFinite()) "null" else String.format(java.util.Locale.US, "%.2f", v)
 
     /** Dev bench FC-simulator lifecycle: start / start-fail / stop with SDK latency, for the plant model. */
     fun simEvent(kind: String, latencyMs: Long, detail: String) { line("""{"k":"sim","t":${System.currentTimeMillis()},"kind":"$kind","latencyMs":$latencyMs,"detail":"${detail.replace("\"", "'")}"}""") }
