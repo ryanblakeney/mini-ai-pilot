@@ -28,6 +28,8 @@ class Recorder(private val ctx: Context, private val onLog: (String) -> Unit) {
 
     @Synchronized fun stop() {
         if (!recording) return
+        // clean-close marker first, written straight to the writer (line() would drop it: recording flips below)
+        try { w?.write("""{"k":"e","t":${System.currentTimeMillis()},"e":"rec_stop","i":"closed"}"""); w?.write("\n") } catch (_: Exception) {}
         recording = false
         try { w?.flush(); w?.close() } catch (_: Exception) {}
         val f = file ?: return
@@ -42,18 +44,22 @@ class Recorder(private val ctx: Context, private val onLog: (String) -> Unit) {
         if (now - lastFlush >= 2000) { lastFlush = now; w?.flush() }   // a crash or a pulled battery loses at most 2 s of the flight log
     } catch (_: Exception) {} } }
 
+    /** JSON sanitizer: a raw NaN/Infinity interpolated into a line makes the whole line invalid strict JSON
+     *  (proven by the flight corpus). Any non-finite number is written as null instead. */
+    private fun num(v: Any): String = if (v is Number && !v.toDouble().isFinite()) "null" else v.toString()
+
     fun telemetry(t: Telemetry) {
         if (!recording || t.tMs - lastTele < 90) return   // ~10 Hz is plenty
         lastTele = t.tMs
-        line("""{"k":"t","t":${t.tMs},"pitch":${t.pitch},"roll":${t.roll},"yaw":${t.yaw},"lat":${t.lat},"lon":${t.lon},"alt":${t.altM},"vn":${t.velN},"ve":${t.velE},"vd":${t.velD},"batt":${t.batteryPct},"gimbal":${t.gimbalPitch},"flying":${t.flying},"sats":${t.sats},"mode":"${t.flightMode}"}""")
+        line("""{"k":"t","t":${num(t.tMs)},"pitch":${num(t.pitch)},"roll":${num(t.roll)},"yaw":${num(t.yaw)},"lat":${num(t.lat)},"lon":${num(t.lon)},"alt":${num(t.altM)},"vn":${num(t.velN)},"ve":${num(t.velE)},"vd":${num(t.velD)},"batt":${num(t.batteryPct)},"gimbal":${num(t.gimbalPitch)},"flying":${num(t.flying)},"sats":${num(t.sats)},"mode":"${t.flightMode}"}""")
     }
     fun command(now: Long, mode: String, proposed: VelCmd, sent: VelCmd, why: List<String>) {
         if (!recording) return
-        line("""{"k":"c","t":$now,"mode":"$mode","pf":${proposed.fwd},"pr":${proposed.right},"pd":${proposed.down},"py":${proposed.yawRate},"sf":${sent.fwd},"sr":${sent.right},"sd":${sent.down},"sy":${sent.yawRate},"why":"${why.joinToString(";")}"}""")
+        line("""{"k":"c","t":${num(now)},"mode":"$mode","pf":${num(proposed.fwd)},"pr":${num(proposed.right)},"pd":${num(proposed.down)},"py":${num(proposed.yawRate)},"sf":${num(sent.fwd)},"sr":${num(sent.right)},"sd":${num(sent.down)},"sy":${num(sent.yawRate)},"why":"${why.joinToString(";")}"}""")
     }
     fun sticks(lx: Float, ly: Float, rx: Float, ry: Float) {
         if (!recording) return
-        line("""{"k":"s","t":${System.currentTimeMillis()},"lx":$lx,"ly":$ly,"rx":$rx,"ry":$ry}""")
+        line("""{"k":"s","t":${num(System.currentTimeMillis())},"lx":${num(lx)},"ly":${num(ly)},"rx":${num(rx)},"ry":${num(ry)}}""")
     }
     fun event(kind: String, info: String) { line("""{"k":"e","t":${System.currentTimeMillis()},"e":"$kind","i":"${info.replace("\"", "'")}"}""") }
     @Volatile private var lastVoxelMs = 0L
@@ -84,4 +90,15 @@ class Recorder(private val ctx: Context, private val onLog: (String) -> Unit) {
         c.outputStream.use { it.write(f.readBytes()) }
         val ok = c.responseCode == 200; c.disconnect(); ok
     } catch (e: Exception) { false }
+
+    /** Boot/resume sweep: upload flight_*.jsonl that a crash or battery pull left behind (never the
+     *  file being recorded right now). Uploads run on a worker thread; onDone gets the count. */
+    fun recoverUnuploaded(onDone: (Int) -> Unit) {
+        val dir = File(ctx.getExternalFilesDir(null), "flights")
+        val current = file
+        Thread {
+            val n = FlightRecovery.sweep(dir, skip = { it == current }) { upload(it) }
+            onDone(n.size)
+        }.start()
+    }
 }

@@ -97,6 +97,7 @@ class MainActivity : AppCompatActivity() {
         FlightService.status = { if (awaitingTakeoff) "taking off…" else if (pilot.mode == Mode.ROUTE) "ROUTE wp ${pilot.routeIndex + 1}/${navPlan?.waypoints?.size ?: 0}" else "${pilot.mode}" }
         FlightService.stop = { runOnUiThread { takeoffWaitToken++; awaitingTakeoff = false; pilot.stop("STOP (notification)"); pcLink?.stopAll("STOP (notification)") } }
         recorder = Recorder(applicationContext) { s -> Diag.d("rec", s); runOnUiThread { log(s) } }
+        recorder.recoverUnuploaded { n -> Diag.d("rec", "recovery sweep uploaded $n leftover flight file(s)"); if (n > 0) runOnUiThread { log("re-uploaded $n flight file(s) left by an earlier crash") } }
         autoRecState = AutoRecordState(isRecording = { recorder.recording }, start = { recorder.start() }, stop = { recorder.stop() }, onLog = { s -> runOnUiThread { log(s) } })
         pilot.recorder = recorder
         pilot.followFt = prefs.getFloat("followFt", 15f)
