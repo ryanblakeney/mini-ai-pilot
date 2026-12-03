@@ -174,7 +174,7 @@ class MainActivity : AppCompatActivity() {
                     if (g.tMs - lastPerfDiagMs >= 15_000L) {
                         lastPerfDiagMs = g.tMs
                         Diag.d("perf", "grid p50 %.1f ms p90 %.1f max %.1f e2e p50 %.1f ms (n=%d)"
-                            .format(pct(gridWin, 0.5), pct(gridWin, 0.9), gridWin.max(), pct(e2eWin, 0.5), gridWin.size))
+                            .format(pct(gridWin, 0.5), pct(gridWin, 0.9), gridWin.max() ?: 0.0, pct(e2eWin, 0.5), gridWin.size))
                     }
                 })
             engine.depthCloudSink = { flat, w, h, lo, hi, tMs -> mapper.onDepthFlat(flat, w, h, lo, hi, tMs) }

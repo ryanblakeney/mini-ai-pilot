@@ -52,7 +52,7 @@ class OccMap(
 
     private fun ensureRoom(added: Int) {
         if (sz + added <= ts.size) return
-        var cap = ts.size
+        var cap = maxOf(ts.size, 1)
         while (cap < sz + added) cap *= 2
         xyz = xyz.copyOf(cap * 3); ts = ts.copyOf(cap)
     }
@@ -95,10 +95,10 @@ class OccMap(
      * preserves it). Identical TTL-compaction + drop-oldest semantics as [addCloud].
      */
     @Synchronized
-    fun addCloudFlat(xyz: FloatArray, count: Int, tMs: Long) {
+    fun addCloudFlat(src: FloatArray, count: Int, tMs: Long) {
         if (count <= 0) return
         ensureRoom(count)
-        System.arraycopy(xyz, 0, this.xyz, sz * 3, count * 3)
+        System.arraycopy(src, 0, this.xyz, sz * 3, count * 3)
         ts.fill(tMs, sz, sz + count)
         sz += count
         pruneAndCap()

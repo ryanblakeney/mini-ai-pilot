@@ -266,7 +266,7 @@ class DepthCloudMapper(
             if (onVoxelSnapshot != null && tMs - lastSnapMs >= SNAPSHOT_MS) {
                 lastSnapMs = tMs
                 val n = voxels.snapshotOccupiedInto(snapBuf, 600)
-                if (n > 0) onVoxelSnapshot!!(tMs, posN, posE, aglM.toFloat(), headingDeg.toFloat(), snapBuf.copyOf(n))
+                if (n > 0) onVoxelSnapshot?.invoke(tMs, posN, posE, aglM.toFloat(), headingDeg.toFloat(), snapBuf.copyOf(n))
             }
             snapNs = System.nanoTime() - tVox
         }

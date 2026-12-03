@@ -284,7 +284,7 @@ class RollingVoxelMap(
                 val we = (gy + 0.5f) * RES
                 for (gz in origIz until origIz + NZ) {
                     if (grid[idx(gx, gy, gz)] >= OCC_THR) {
-                        if (seen % stride == 0 && w + 3 <= out.size && w + 3 <= budget) {
+                        if (seen % stride == 0 && w + 3 <= budget) {
                             out[w++] = wn; out[w++] = we; out[w++] = (gz + 0.5f) * RES
                         }
                         seen++
