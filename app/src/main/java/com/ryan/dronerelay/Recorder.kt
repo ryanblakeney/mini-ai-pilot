@@ -60,7 +60,9 @@ class Recorder(private val ctx: Context, private val onLog: (String) -> Unit) {
     }
     fun event(kind: String, info: String) { line("""{"k":"e","t":${System.currentTimeMillis()},"e":"$kind","i":"${info.replace("\"", "'")}"}""") }
     @Volatile private var lastVoxelMs = 0L
-    /** 1 Hz 3D voxel-world snapshot (confirmed occupied voxel centres [n,e,u]) for study & 3D social video renders. */
+    /** 1 Hz 3D voxel-world snapshot (confirmed occupied voxel centres [n,e,u]) for study & 3D social video renders.
+     *  v3d cadence is now ~1.05 s: the DepthCloudMapper gates the snapshot itself at 1 Hz (tMs - lastSnapMs >= 1000),
+     *  replacing the old per-frame snapshot that this 950 ms Recorder gate then had to catch up with. */
     fun voxelMap(now: Long, posN: Float, posE: Float, zAgl: Float, yawDeg: Float, flatNeu: FloatArray) {
         if (!recording || flatNeu.isEmpty() || now - lastVoxelMs < 950L) return
         lastVoxelMs = now

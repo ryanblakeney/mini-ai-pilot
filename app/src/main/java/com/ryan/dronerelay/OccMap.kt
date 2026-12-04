@@ -52,7 +52,9 @@ class OccMap(
 
     private fun ensureRoom(added: Int) {
         if (sz + added <= ts.size) return
-        var cap = ts.size
+        var cap = maxOf(ts.size, added, 1)   // FOLD7-PERF review guard: a capacity-0 construction has
+        // ts.size == 0, and `cap *= 2` on 0 never progresses -> infinite loop. Floor the doubling start
+        // at `added` (and 1) so doubling always begins at a positive, sufficient size.
         while (cap < sz + added) cap *= 2
         xyz = xyz.copyOf(cap * 3); ts = ts.copyOf(cap)
     }

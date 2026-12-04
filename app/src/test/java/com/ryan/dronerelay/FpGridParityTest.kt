@@ -2,6 +2,7 @@ package com.ryan.dronerelay
 
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -221,5 +222,62 @@ class FpGridParityTest {
         // stageSink=null mapper still works (default param keeps old construction sites source-compatible)
         DepthCloudMapper(occ, tReference = { Triple(-5.0, 90.0, 2.0) }, posReference = { Pair(0f, 0f) })
             .onDepthFlat(seededFlat(rnd, 0.35f), W, H, 0.02f, 0.95f, 3_000L)
+    }
+
+    /**
+     * FOLD7-PERF review FIX 1: `OccMap.ensureRoom` grew `cap *= 2` starting at ts.size — with a
+     * capacity-0 construction ts.size == 0 and 0 * 2 == 0 forever (infinite loop). The guard floors the
+     * doubling start at maxOf(ts.size, added, 1). timeout bounds the test so a regression FAILS instead
+     * of hanging the suite. capacity-0 semantics: points are accepted transiently, then drop-oldest to
+     * capacity leaves the map empty — no crash, no hang, nothing readable.
+     */
+    @Test(timeout = 10_000)
+    fun occMapCapacityZeroEnsureRoomTerminates() {
+        val occ = OccMap(ttlMs = 10_000L, capacity = 0)
+        occ.addCloud(listOf(OccPoint(1f, 0f, 1f, 100L), OccPoint(2f, 2f, 1f, 100L)))
+        assertEquals(0, occ.pointCount)                                  // drop-oldest to capacity 0 empties it
+        assertArrayEquals(FloatArray(24), occ.polarProximity(0f, 0f, 0.0), 0f)   // empty map: every bin unseen -> prox 0
+        occ.addCloudFlat(floatArrayOf(1f, 0f, 1f, 0f, 1f, 1f), 2, 200L)  // flat path through the same ensureRoom
+        assertEquals(0, occ.pointCount)
+        // doubling also starts correctly for a positive capacity SMALLER than one batch
+        val tiny = OccMap(capacity = 1)
+        tiny.addCloud((1..5).map { OccPoint(it.toFloat(), 0f, 1f, it.toLong()) })
+        assertEquals(1, tiny.pointCount)
+    }
+
+    /**
+     * FOLD7-PERF review FIX 2: snapshotOccupied previously allocated min(count, maxPts)*3 and could
+     * return zero-padded triples; the current path slices exactly with copyOf. 7 confirmed voxels with
+     * maxPts in {2, 3, 5} — 7 is not a multiple of any of them, so stride sampling lands off the
+     * allocation boundary. The old public snapshotOccupied in snapshotOccupiedIntoParityWithStrideSampling
+     * only proves parity WITH snapshotOccupiedInto (same slicing logic); this pins the ABSOLUTE invariants:
+     * exact point count, exact array size, and NO all-zero (0,0,0) triples anywhere.
+     */
+    @Test
+    fun snapshotOccupiedSliceHasNoZeroPaddingWhenCountNotMultipleOfMaxPts() {
+        val vox = RollingVoxelMap()
+        val hits = ArrayList<OccPoint>()
+        val centres = listOf(                       // 7 well-separated voxels (0.8 m apart >> 0.25 m RES),
+            Pair(-1.5f, -1.5f), Pair(-1.5f, 0f), Pair(-1.5f, 1.5f), Pair(0f, -1.5f),
+            Pair(0f, 1.5f), Pair(1.5f, -1.5f), Pair(1.5f, 0f))   // none collinear with the origin ray
+        for ((n, e) in centres) repeat(2) { hits += OccPoint(n, e, 1.0f, 1L) }  // 2 hits -> logOdds 6 >= OCC_THR
+        vox.integrateRays(0f, 0f, 2f, hits)
+        assertEquals("7 isolated double-hit voxels must confirm exactly", 7, vox.occupiedCount)
+        // voxel centre the snapshot emits for a 0.25 m cell containing the hit point
+        fun centre(c: Float): Float = (Math.floor((c / RollingVoxelMap.RES).toDouble()).toInt() + 0.5f) * RollingVoxelMap.RES
+        val expectedTriples = centres.map { (n, e) -> Triple(centre(n), centre(e), centre(1.0f)) }.toHashSet()
+        val buf = FloatArray(600 * 3)
+        for (maxPts in intArrayOf(2, 3, 5)) {
+            val snap = vox.snapshotOccupied(maxPts)
+            assertEquals("exact point count, no padded triples (maxPts=$maxPts)", minOf(7, maxPts) * 3, snap.size)
+            assertEquals("Into path writes the same count", snap.size, vox.snapshotOccupiedInto(buf, maxPts))
+            assertArrayEquals(snap, buf.copyOf(snap.size), 0f)
+            for (i in 0 until snap.size / 3) {
+                val t = Triple(snap[i * 3], snap[i * 3 + 1], snap[i * 3 + 2])
+                assertFalse("trailing (0,0,0) padding at triple $i (maxPts=$maxPts)",
+                    t.first == 0f && t.second == 0f && t.third == 0f)
+                assertTrue("every emitted triple is a real voxel centre (maxPts=$maxPts)", expectedTriples.contains(t))
+            }
+        }
     }
 }
