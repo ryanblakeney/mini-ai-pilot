@@ -32,13 +32,14 @@ class LocalDetourPlanner {
         posN: Float, posE: Float, headingRad: Double, zAgl: Float,
         rangeM: Float, seen: Boolean,
     ): Detour? {
-        if (!seen || rangeM < 4.2f || baseCmd.fwd >= 0.15f) {
-            if (baseCmd.fwd >= 0.25f) committedSide = 0
+        if (!seen || rangeM < 3.5f) {
+            committedSide = 0
             lastAction = "none"
             return null
         }
         val fwdClr = voxels.rayClearAtZ(posN, posE, headingRad, zAgl)
         if (fwdClr >= 2.2) {
+            if (fwdClr >= 2.6) committedSide = 0
             lastAction = "none"
             return null
         }
@@ -76,7 +77,7 @@ class LocalDetourPlanner {
                 else -> if (leftScore >= rightScore) -1 else 1
             }
             committedSide = side
-            val latSpeed = side * 0.42f
+            val latSpeed = side * 0.48f
             val fwdNudge = if (fwdClr >= 1.2) 0.22f else 0.05f
             val dirName = if (side < 0) "left" else "right"
             lastAction = "curve-$dirName"

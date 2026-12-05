@@ -44,13 +44,19 @@ class FollowSupervisorV2 {
      * and gimbal pitch target/actual. Python fall-through semantics: entering PIVOT (or SCAN) acts with the
      * NEW state's z target on the same tick; PIVOT->SCAN acts with the PIVOT z target on its transition tick.
      */
-    fun step(dHoriz: Float, zAgl: Float, dt: Float): Out {
+    fun step(dHoriz: Float, zAgl: Float, dt: Float, searchTssS: Float = 0f): Out {
         val d = max(dHoriz, 0f)
+        val searching = searchTssS >= SEARCH_START_S
         var climbing = false
-        when (state) {
-            State.FOLLOW -> if (d < PIVOT_TRIGGER_D) { state = State.HOVER_PIVOT; climbing = true }
-            State.HOVER_PIVOT -> { if (d > SCAN_EXIT_D) { state = State.LEVEL_AND_SCAN; scanLeftS = SCAN_DWELL_S }; climbing = true }
-            State.LEVEL_AND_SCAN -> { scanLeftS -= dt; if (scanLeftS <= 0f) state = State.FOLLOW }
+        if (searching) {
+            state = State.FOLLOW
+            scanLeftS = 0f
+        } else {
+            when (state) {
+                State.FOLLOW -> if (d < PIVOT_TRIGGER_D) { state = State.HOVER_PIVOT; climbing = true }
+                State.HOVER_PIVOT -> { if (d > SCAN_EXIT_D) { state = State.LEVEL_AND_SCAN; scanLeftS = SCAN_DWELL_S }; climbing = true }
+                State.LEVEL_AND_SCAN -> { scanLeftS -= dt; if (scanLeftS <= 0f) state = State.FOLLOW }
+            }
         }
         val zTgt = when (state) {
             State.HOVER_PIVOT -> Z_CLIMB_PIVOT
@@ -58,8 +64,14 @@ class FollowSupervisorV2 {
             State.FOLLOW -> AGL_CRUISE
         }
         val vz = (Z_GAIN * (zTgt - zAgl)).coerceIn(-VZ_CAP, VZ_CAP)
-        val pitch = (Math.toDegrees(atan2((TORSO_Z - zAgl).toDouble(), max(d.toDouble(), 1e-6)))).toFloat()
-            .coerceIn(GIMBAL_MIN, GIMBAL_MAX)
+        val pitch = if (searching) {
+            // Active vertical gimbal search sweep (-6° horizon <-> -48° down) while spinning to re-acquire lost target
+            val phase = ((searchTssS - SEARCH_START_S) / SEARCH_GIMBAL_PERIOD_S) * (2.0 * Math.PI)
+            (SEARCH_GIMBAL_MID_DEG + SEARCH_GIMBAL_AMP_DEG * sin(phase)).toFloat().coerceIn(GIMBAL_MIN, GIMBAL_MAX)
+        } else {
+            (Math.toDegrees(atan2((TORSO_Z - zAgl).toDouble(), max(d.toDouble(), 1e-6)))).toFloat()
+                .coerceIn(GIMBAL_MIN, GIMBAL_MAX)
+        }
         // gimbal slew exactly like the twin flight controller (twin_follow_env_v2 step): clip to +-75*dt
         val maxStep = (GIMBAL_SLEW * dt)
         gimbalActualDeg = (gimbalActualDeg + (pitch - gimbalActualDeg).coerceIn(-maxStep, maxStep)).coerceIn(GIMBAL_MIN, GIMBAL_MAX)
@@ -77,5 +89,9 @@ class FollowSupervisorV2 {
         const val SCAN_EXIT_D = 3.5f           // twin_follow_env_v2 L68
         const val SCAN_DWELL_S = 0.5f          // twin_follow_env_v2 L69
         const val TORSO_Z = 1.2f               // twin_follow_env_v2 L74
+        const val SEARCH_START_S = 2.5f        // start active gimbal sweep after 2.5 s unseen
+        const val SEARCH_GIMBAL_MID_DEG = -27f // center of [-48°, -6°] sweep
+        const val SEARCH_GIMBAL_AMP_DEG = 21f  // ±21° -> -6° (far) to -48° (close/underneath)
+        const val SEARCH_GIMBAL_PERIOD_S = 5.0f
     }
 }

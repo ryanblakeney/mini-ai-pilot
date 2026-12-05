@@ -54,6 +54,10 @@ class DjiLink(private val ctx: Context) : FlightLink {
 
     private val main = Handler(Looper.getMainLooper())
     private var codec: DJICodecManager? = null
+    @Volatile private var pendingSurface: Triple<SurfaceTexture, Int, Int>? = null
+    @Volatile private var productLinked = false
+    @Volatile var yuvFrames = 0L
+    private var codecRebindAttempted = false
     @Volatile private var pitch = 0.0; @Volatile private var roll = 0.0; @Volatile private var yaw = 0.0
     @Volatile private var lat = 0.0; @Volatile private var lon = 0.0; @Volatile private var alt = 0.0
     @Volatile private var vn = 0.0; @Volatile private var ve = 0.0; @Volatile private var vd = 0.0
@@ -88,7 +92,7 @@ class DjiLink(private val ctx: Context) : FlightLink {
                         log("registration failed: ${e?.description}")
                     }
                 }
-                override fun onProductDisconnect() { simGate.lockLiveFlight(); status = "aircraft disconnected"; log("product disconnected (real flight locked)") }
+                override fun onProductDisconnect() { productLinked = false; simGate.lockLiveFlight(); status = "aircraft disconnected"; log("product disconnected (real flight locked)") }
                 override fun onProductConnect(p: BaseProduct?) { log("product connected: ${p?.model}"); attach(p) }
                 override fun onProductChanged(p: BaseProduct?) { log("product changed: ${p?.model}"); attach(p) }
                 override fun onComponentChange(k: BaseProduct.ComponentKey?, o: BaseComponent?, n: BaseComponent?) {
@@ -131,16 +135,44 @@ class DjiLink(private val ctx: Context) : FlightLink {
                 runCatching { feed.removeVideoDataListener(videoListener) }
                 feed.addVideoDataListener(videoListener)
             }
+            productLinked = true
+            // Defer/rebind DJICodecManager until product is actually linked so libdjivideo never init-races before registerApp
+            if (codec == null && pendingSurface != null) {
+                val (st, w, h) = pendingSurface!!
+                main.post { initCodec(st, w, h) }
+            }
+            // Watchdog: if videoPackets arrive with 0 YUV frames after 4 s, cleanly rebind the codec once
+            if (!codecRebindAttempted) {
+                codecRebindAttempted = true
+                main.postDelayed({
+                    if (productLinked && yuvFrames == 0L && pendingSurface != null) {
+                        log("video watchdog: packets=$videoPackets yuv=0 -> rebinding codec")
+                        val (st, w, h) = pendingSurface!!
+                        initCodec(st, w, h)
+                    }
+                }, 4000L)
+            }
         } catch (e: Exception) { log("attach error: ${e.javaClass.simpleName}: ${e.message}") }
     }
 
-    /** Give the SDK decoder a surface to draw the live video on (preview only; frame extraction for the AI is a later card). */
+    /** Give the SDK decoder a surface to draw the live video on. Deferred until product links if called pre-connect. */
     fun setPreviewSurface(st: SurfaceTexture, w: Int, h: Int) {
+        pendingSurface = Triple(st, w, h)
+        if (productLinked) {
+            main.post { initCodec(st, w, h) }
+        }
+    }
+
+    private fun initCodec(st: SurfaceTexture, w: Int, h: Int) {
         codec?.let { old -> runCatching { old.cleanSurface() }; runCatching { old.destroyCodec() } }   // never leave a second decoder running
         codec = DJICodecManager(ctx, st, w, h).also { cm ->
             cm.enabledYuvData(true)
-            cm.setYuvDataCallback { fmt, buf, size, fw, fh -> onYuv?.invoke(fmt, buf, fw, fh) }
+            cm.setYuvDataCallback { fmt, buf, size, fw, fh ->
+                yuvFrames++
+                onYuv?.invoke(fmt, buf, fw, fh)
+            }
         }
+        log("codec bound (${w}x${h})")
     }
 
     private fun emit() {
@@ -149,7 +181,11 @@ class DjiLink(private val ctx: Context) : FlightLink {
             homeLat, homeLon, homeSet, goingHome, fmode, motors, ultrasonicM = ultrasonic))
     }
 
-    override fun disconnect() { codec?.cleanSurface(); codec = null; started = false }
+    override fun disconnect() {
+        productLinked = false; codecRebindAttempted = false; pendingSurface = null
+        codec?.let { old -> runCatching { old.cleanSurface() }; runCatching { old.destroyCodec() } }
+        codec = null; started = false
+    }
 
     @Volatile private var lastState: FlightControllerState? = null
 

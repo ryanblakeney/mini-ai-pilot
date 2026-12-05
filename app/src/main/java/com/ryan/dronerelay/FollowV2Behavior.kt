@@ -49,6 +49,8 @@ class FollowV2Behavior(
     // walker feature memory (WalkerDetector-style hold; home frame => odometry is free)
     private var estN = Float.NaN; private var estE = Float.NaN
     private var tssS = 0f
+    private var lastSeenDir = 1f           // +1 = spin right, -1 = spin left during lost-target 360° search
+    @Volatile var searching = false; private set
 
     @Volatile private var gaveUp = false
     override val finished get() = gaveUp
@@ -71,7 +73,7 @@ class FollowV2Behavior(
     /** Pilot calls this on mode entry (and reset between policy runs): episode semantics restart, zero-pad. */
     fun onEngage(nowMs: Long) {
         frames.reset(); supervisor.reset(); occ.reset(); voxels?.reset(); calibrator?.reset(); detour.reset()
-        estN = Float.NaN; estE = Float.NaN; tssS = 0f; subjectEst = null
+        estN = Float.NaN; estE = Float.NaN; tssS = 0f; lastSeenDir = 1f; searching = false; subjectEst = null
         prevMs = 0L; lastPolicyMs = 0L; engagedMs = nowMs; gaveUp = false
         lastCmd = VelCmd.ZERO; lastSentGimbal = Float.NaN; lastGimbalPitchDeg = Float.NaN
     }
@@ -89,6 +91,7 @@ class FollowV2Behavior(
         if (tg != null) {
             val r = if (!tg.rangeM.isNaN()) tg.rangeM else if (!estN.isNaN()) hypot(estN - o.northM, estE - o.eastM) else FALLBACK_RANGE
             val off = FollowV2Policy.bearingOffRad(tg.box.cx, hfovRad)
+            if (abs(off) > 0.05) lastSeenDir = if (off >= 0.0) 1f else -1f
             val brg = headingRad + off
             estN = o.northM + (r * cos(brg)).toFloat()
             estE = o.eastM + (r * sin(brg)).toFloat()
@@ -126,12 +129,20 @@ class FollowV2Behavior(
             val act = try { policy.infer(x93) } catch (e: Throwable) { inferOk = false; FloatArray(3) }
             lastInferMs = (System.nanoTime() - t1) / 1_000_000
             if (!inferOk) lastInferMs = -1L   // K18-REV-C: failure sentinel set AFTER timing so it reaches the perf log
-            val out = supervisor.step(if (estN.isNaN()) 99f else range, zAgl, POLICY_PERIOD_MS / 1000f)
+            val searchActive = !estN.isNaN() && !seen && tssS >= FollowSupervisorV2.SEARCH_START_S
+            searching = searchActive
+            val out = supervisor.step(if (estN.isNaN()) 99f else range, zAgl, POLICY_PERIOD_MS / 1000f, if (searchActive) tssS else 0f)
             lastState = out.state
-            // learned [vx,vy,yaw] + deterministic (vz, gimbal): down = -vz (VelCmd down-positive convention)
-            var cmd4 = FollowV2Policy.decode(act, -out.vz, act.getOrElse(2) { 0f })
-            // 3D detour / duck-under / parallax probe when blocked & stalled on real 3D voxel map
-            if (voxels != null) {
+            var cmd4 = if (searchActive) {
+                // Active 360° lost-target search: hover safely in place while yawing toward last-seen side
+                // and sweeping gimbal up/down until OSNet re-locks on the target.
+                VelCmd(0f, 0f, -out.vz, lastSeenDir * SEARCH_YAW_DEG_S)
+            } else {
+                // learned [vx,vy,yaw] + deterministic (vz, gimbal): down = -vz (VelCmd down-positive convention)
+                FollowV2Policy.decode(act, -out.vz, act.getOrElse(2) { 0f })
+            }
+            // 3D detour / duck-under / parallax probe when blocked on real 3D voxel map
+            if (!searchActive && voxels != null) {
                 val dtr = detour.assist(cmd4, voxels, o.northM, o.eastM, headingRad, zAgl, range, seen)
                 if (dtr != null) cmd4 = dtr.cmd
             }
@@ -147,7 +158,8 @@ class FollowV2Behavior(
                     ?: StopShield.scale(lastCmd, occ, o.northM, o.eastM, headingRad, true)
                 val maxProx = prox.maxOrNull() ?: 0f
                 val voxStr = voxels?.let { ", vox ${it.occupiedCount}, dtr ${detour.lastAction}, cal ${if (calibrator?.lastCalibrated == true) "Y" else "N"}" } ?: ""
-                onLog("v2 pipeline: occ pts ${occ.pointCount}, infer $lastInferMs ms, occ $lastOccMs ms, state ${out.state}, tss ${String.format(java.util.Locale.US, "%.1f", tssS)}, rng ${String.format(java.util.Locale.US, "%.1f", range)}m, maxP ${String.format(java.util.Locale.US, "%.2f", maxProx)}, rawFwd ${String.format(java.util.Locale.US, "%.2f", lastCmd.fwd)}, shFwd ${String.format(java.util.Locale.US, "%.2f", sc.cmd.fwd)}, clr ${String.format(java.util.Locale.US, "%.1f", sc.clearM)}m$voxStr")
+                val srchStr = if (searchActive) ", srch Y(g=${String.format(java.util.Locale.US, "%.0f", out.gimbalActualDeg)})" else ""
+                onLog("v2 pipeline: occ pts ${occ.pointCount}, infer $lastInferMs ms, occ $lastOccMs ms, state ${out.state}, tss ${String.format(java.util.Locale.US, "%.1f", tssS)}, rng ${String.format(java.util.Locale.US, "%.1f", range)}m, maxP ${String.format(java.util.Locale.US, "%.2f", maxProx)}, rawFwd ${String.format(java.util.Locale.US, "%.2f", lastCmd.fwd)}, shFwd ${String.format(java.util.Locale.US, "%.2f", sc.cmd.fwd)}, clr ${String.format(java.util.Locale.US, "%.1f", sc.clearM)}m$voxStr$srchStr")
             }
         }
         // clone shield AFTER the policy command (card K-18): scale the planar velocity to stop_v(clear)
@@ -159,7 +171,8 @@ class FollowV2Behavior(
     companion object {
         const val POLICY_PERIOD_MS = 250L          // the V2 DT contract (4 Hz)
         const val HFOV_DEG = 72.0                  // the app's camera constant (CameraMotion.fromRates default)
-        const val GIVEUP_TSS_S = 20f               // documented choice: fall back to HOLD after 20 s no-sighting
+        const val GIVEUP_TSS_S = 20f               // 2.5s..20s = 17.5s active search (~455° @ 26 deg/s = >1 full 360° rev) before HOLD
+        const val SEARCH_YAW_DEG_S = 26f           // gentle 360° scan (~13.8 s/rev, crisp for YOLOX + OSNet)
         const val FALLBACK_RANGE = 4.0f            // first-seen without a usable apparent-size range
 
         /** Final forward-only guarantee at the behaviour exit (belt-and-braces after the shield re-rotation). */

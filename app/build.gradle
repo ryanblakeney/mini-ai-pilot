@@ -16,8 +16,8 @@ android {
         applicationId "com.ryan.dronerelay"
         minSdk 26
         targetSdk 33
-        versionCode Integer.parseInt(new Date().format('yyMMddHH')) + 10  // 3D RollingVoxelMap + Ultrasonic/Gimbal MetricDepthCalibrator + LocalDetourPlanner (0.16.0-voxel3d)
-        versionName "0.16.0-voxel3d.gp1"
+        versionCode Integer.parseInt(new Date().format('yyMMddHH')) + 12  // 0.16.2-search-detour: 3D voxel detour + lost-target 360°/gimbal search + DjiLink codec fix
+        versionName "0.16.2-search-detour"
         ndk { abiFilters 'arm64-v8a' }
         manifestPlaceholders = [DJI_APP_KEY: appKey]
         multiDexEnabled true
