@@ -57,6 +57,7 @@ class MetricDepthCalibrator(
         gimbalPitchDeg: Double,
         aglM: Double,
     ): FloatArray {
+        require(out.size >= rel.size) { "out must be at least rel.size floats: out=${out.size}, rel=${rel.size}" }
         val calibrated = aglM >= 0.8 && aglM <= 12.0 && hi > lo &&
             updateFromGroundPlane(rel, w, h, lo, hi, gimbalPitchDeg, aglM)
         lastCalibrated = calibrated

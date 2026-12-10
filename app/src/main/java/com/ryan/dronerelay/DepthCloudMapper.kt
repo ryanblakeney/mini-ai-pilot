@@ -120,6 +120,13 @@ object DepthCloudMath {
         val cx = w / 2.0; val cy = h / 2.0
         val th = Math.toRadians(gimbalPitchDeg.toDouble())
         val cosT = cos(th); val sinT = sin(th)
+        // FOLD7-PERF: heading rotation hoisted out of the per-point loop (Geo.bodyToNe allocated a Pair +
+        // boxed Floats per point). Bit-identical to Geo.bodyToNe: same Float round-trip of headingDeg
+        // (the call site passes headingDeg.toFloat()), same Math.toRadians/Math.cos/Math.sin -> toFloat,
+        // same op order (fwd*c - right*s), then the existing *d + pos.
+        val hRad = Math.toRadians(headingDeg.toFloat().toDouble())
+        val cH = Math.cos(hRad).toFloat()
+        val sH = Math.sin(hRad).toFloat()
         var cnt = 0
         val row0 = h / 3                                    // lower 2/3 of the rows
         var v = row0
@@ -135,10 +142,10 @@ object DepthCloudMath {
                     val nrm = kotlin.math.sqrt(bF * bF + bR * bR + bD * bD)
                     val up = (altM - d * (bD / nrm)).toFloat()
                     if (up >= zLo && up <= zHi) {           // ground/canopy z-band filter, same thresholds
-                        val (dN, dE) = Geo.bodyToNe((bF / nrm).toFloat(), (bR / nrm).toFloat(), headingDeg.toFloat())
+                        val nf = (bF / nrm).toFloat(); val nr = (bR / nrm).toFloat()
                         if (cnt * 3 + 3 > out.size) out = out.copyOf(out.size * 2 + 8)   // grow if needed
-                        out[cnt * 3] = dN * d + posN        // == offset(): home-frame shift applied inline
-                        out[cnt * 3 + 1] = dE * d + posE
+                        out[cnt * 3] = (nf * cH - nr * sH) * d + posN        // == Geo.bodyToNe rotation, then offset()
+                        out[cnt * 3 + 1] = (nf * sH + nr * cH) * d + posE
                         out[cnt * 3 + 2] = up
                         cnt++
                     }
@@ -204,7 +211,7 @@ class DepthCloudMapper(
     private var metricFlat = FloatArray(0)            // reused metric-depth buffer (realloc only on size change)
     private var bpScratch = FloatArray(2048)          // (n,e,up) triples from backprojectOffsetInto
     private val bpCount = IntArray(1)                 // out-param: point count written into bpScratch
-    private var snapBuf = FloatArray(600 * 3)         // snapshotOccupiedInto target (600 pts, v3d wire cap)
+    private var snapBuf = FloatArray(RollingVoxelMap.SNAP_MAX_PTS * 3)   // snapshotOccupiedInto target (v3d wire cap)
     private var lastSnapMs = -SNAPSHOT_MS             // so the FIRST frame takes a snapshot
     private var lastVoxPoints = 0                     // last addCloud/addCloudFlat batch size (for stageSink)
 
@@ -265,7 +272,7 @@ class DepthCloudMapper(
             // at most one snapshot per second instead of every depth frame.
             if (onVoxelSnapshot != null && tMs - lastSnapMs >= SNAPSHOT_MS) {
                 lastSnapMs = tMs
-                val n = voxels.snapshotOccupiedInto(snapBuf, 600)
+                val n = voxels.snapshotOccupiedInto(snapBuf, RollingVoxelMap.SNAP_MAX_PTS)
                 if (n > 0) onVoxelSnapshot!!(tMs, posN, posE, aglM.toFloat(), headingDeg.toFloat(), snapBuf.copyOf(n))
             }
             snapNs = System.nanoTime() - tVox

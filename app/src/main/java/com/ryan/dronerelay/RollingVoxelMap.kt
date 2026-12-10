@@ -129,7 +129,11 @@ class RollingVoxelMap(
     /**
      * Integrate a batch of world-frame hit points from sensor origin `(originN, originE, originUp)`
      * using 3D DDA free-space ray-carving + endpoint occupancy hit.
+     *
+     * Test/compat path only: production uses [integrateRaysFlat] (this shim allocates a fresh
+     * FloatArray per call).
      */
+    @Deprecated("use integrateRaysFlat (flat (n,e,up) triples, zero-alloc); kept for tests/compat")
     @Synchronized
     fun integrateRays(originN: Float, originE: Float, originUp: Float, hits: List<OccPoint>) {
         if (hits.isEmpty()) { recenter(originN, originE, originUp); return }
@@ -145,12 +149,13 @@ class RollingVoxelMap(
      * every point of a batch shares one stamp anyway). Identical DDA carve + endpoint semantics.
      */
     @Synchronized
-    fun integrateRaysFlat(originN: Float, originE: Float, originUp: Float, xyz: FloatArray, count: Int) {
+    fun integrateRaysFlat(originN: Float, originE: Float, originUp: Float, src: FloatArray, count: Int) {
+        require(src.size >= count * 3) { "count=$count exceeds src capacity: need >= ${count * 3} floats, src.size=${src.size}" }
         recenter(originN, originE, originUp)
         if (count <= 0) return
         val sx = originN / RES; val sy = originE / RES; val sz = originUp / RES
         for (i in 0 until count) {
-            val ex = xyz[i * 3] / RES; val ey = xyz[i * 3 + 1] / RES; val ez = xyz[i * 3 + 2] / RES
+            val ex = src[i * 3] / RES; val ey = src[i * 3 + 1] / RES; val ez = src[i * 3 + 2] / RES
             val dx = ex - sx; val dy = ey - sy; val dz = ez - sz
             val distVox = kotlin.math.sqrt(dx * dx + dy * dy + dz * dz)
             if (distVox < 1.0f) continue
@@ -261,7 +266,7 @@ class RollingVoxelMap(
      * for 1 Hz flight-recording export (study + 3D social-media visualization).
      */
     @Synchronized
-    fun snapshotOccupied(maxPts: Int = 600): FloatArray {
+    fun snapshotOccupied(maxPts: Int = SNAP_MAX_PTS): FloatArray {
         if (!initialized || occupiedCount <= 0) return FloatArray(0)
         val out = FloatArray(minOf(occupiedCount, maxPts) * 3)
         val w = snapshotOccupiedInto(out, maxPts)
@@ -271,10 +276,17 @@ class RollingVoxelMap(
     /**
      * FOLD7-PERF: [snapshotOccupied] writing into a caller-owned buffer (same stride-sampling semantics),
      * returns the number of floats written so the caller can slice. Zero allocation in steady state.
+     *
+     * Precondition: maxPts > 0 and out.size >= min(occupiedCount, maxPts) * 3; an empty/uninitialized
+     * map returns 0 regardless of buffer size.
      */
     @Synchronized
-    fun snapshotOccupiedInto(out: FloatArray, maxPts: Int = 600): Int {
+    fun snapshotOccupiedInto(out: FloatArray, maxPts: Int = SNAP_MAX_PTS): Int {
+        require(maxPts > 0) { "maxPts must be positive (got $maxPts)" }
         if (!initialized || occupiedCount <= 0) return 0
+        require(out.size >= minOf(occupiedCount, maxPts) * 3) {
+            "out must hold min(occupiedCount=$occupiedCount, maxPts=$maxPts) triples: need ${minOf(occupiedCount, maxPts) * 3} floats, got ${out.size}"
+        }
         val stride = maxOf(1, occupiedCount / maxPts)
         val budget = minOf(occupiedCount, maxPts) * 3      // exactly the old out.size
         var seen = 0; var w = 0
@@ -306,5 +318,6 @@ class RollingVoxelMap(
         const val LOG_MIN = -8
         const val LOG_MAX = 12
         const val MINI_R_SAFE = 0.42   // Mavic Mini real footprint: ~0.16 m prop radius + 0.26 m margin
+        const val SNAP_MAX_PTS = 600     // v3d recording wire cap (1 Hz voxel snapshot)
     }
 }

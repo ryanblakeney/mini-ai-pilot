@@ -40,6 +40,8 @@ class OccPoint(val northM: Float, val eastM: Float, val upM: Float, val tMs: Lon
  */
 class OccMap(
     val ttlMs: Long = 30_000L,          // card K-18: default TTL 30 s
+    // capacity = 0 means "store nothing": points are accepted transiently by ensureRoom then dropped by
+    // the drop-oldest cap in pruneAndCap, leaving the map empty — no crash, nothing readable.
     val capacity: Int = 4000,           // card K-18: cap 4000 pts, drop oldest
     private val rmax: Double = RMAX,
 ) : BoundaryMap {
@@ -52,9 +54,10 @@ class OccMap(
 
     private fun ensureRoom(added: Int) {
         if (sz + added <= ts.size) return
-        var cap = maxOf(ts.size, added, 1)   // FOLD7-PERF review guard: a capacity-0 construction has
-        // ts.size == 0, and `cap *= 2` on 0 never progresses -> infinite loop. Floor the doubling start
-        // at `added` (and 1) so doubling always begins at a positive, sufficient size.
+        // FOLD7-PERF review guard: a capacity-0 construction has ts.size == 0, and `cap *= 2` on 0 never
+        // progresses -> infinite loop. Floor the doubling start at `added` (and 1) so doubling always
+        // begins at a positive, sufficient size.
+        var cap = maxOf(ts.size, added, 1)
         while (cap < sz + added) cap *= 2
         xyz = xyz.copyOf(cap * 3); ts = ts.copyOf(cap)
     }
@@ -108,7 +111,11 @@ class OccMap(
 
     /** Forget everything (engage / mode change). */
     @Synchronized
-    fun reset() { sz = 0; pointCount = 0 }
+    fun reset() {
+        sz = 0; pointCount = 0
+        // reclaim transient growth: arrays only ever grow today (ensureRoom); reset is once per engage
+        if (xyz.size > capacity * 3) { xyz = FloatArray(capacity * 3); ts = LongArray(capacity) }
+    }
 
     /**
      * The 24-bin polar proximity, EXACTLY the obs31 dims 0-23 convention: bin 0 straight ahead,
