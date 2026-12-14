@@ -83,7 +83,7 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
             if (ok) {
                 homeLat = if (t.homeSet) t.homeLat else t.lat; homeLon = if (t.homeSet) t.homeLon else t.lon; homeKnown = t.lat != 0.0
                 safety.reset(); roster.reset(); seenKeys.clear(); rosterEntries = emptyList(); setMode(Mode.HOLD)
-                rthRequested = false; rthCancelWarning = null
+                rthRequested = false; rthCancelWarning = null; rthCancelIssuedMs = 0L   // a new session must never inherit a stale duplicate-cancel suppression window (a STOP right after re-engage would be swallowed as "already in flight")
                 if (lastFrameMs == 0L) lastFrameMs = System.currentTimeMillis()   // kill switch: seed before startLoop() so the first tick cannot race on "never had a frame"
                 startLoop(); onLog("ENGAGED (hover under app control). Remote sticks may be ignored until STOP.")
             }
@@ -158,14 +158,15 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
      * Issue the actual DJI RTH cancel: the rthCancelIssuedMs window folds duplicate fires for ONE physical event
      * into a single cancel (logged, never silent). A duplicate stop() must NOT clear a live failure warning —
      * the warning is only cleared by a fresh attempt (here), engage(), or a successful cancel.
-     * On a link-less failure the latch stays set ON PURPOSE so a later STOP retries the cancel.
+     * The latch is cleared only by a SUCCESSFUL cancel (or engage): after a refused, thrown, or link-less
+     * cancel it stays set on purpose so a later STOP retries.
      */
     private fun issueRthCancel() {
         if (System.currentTimeMillis() - rthCancelIssuedMs <= 1500) { onLog("RTH cancel already in flight — duplicate ignored"); return }
         val l = link ?: run { rthCancelWarning = "no link"; onLog("RTH CANCEL FAILED (no link) — aircraft may STILL be climbing, take the sticks now"); return }
-        rthRequested = false; rthCancelIssuedMs = System.currentTimeMillis()
+        rthCancelIssuedMs = System.currentTimeMillis()
         rthCancelWarning = null   // a fresh attempt replaces the previous failure warning
-        try { l.cancelGoHome { ok, msg -> val m = msg.ifBlank { "cancel refused" }; if (ok) { rthCancelWarning = null; onLog("RTH cancelled") } else { rthCancelWarning = m; onLog("RTH CANCEL FAILED ($m) — aircraft may STILL be climbing, take the sticks now") } } } catch (e: Throwable) { val m = e.message?.takeIf { it.isNotBlank() } ?: "exception"; rthCancelWarning = m; onLog("RTH CANCEL FAILED (exception: $m) — aircraft may STILL be climbing, take the sticks now") }
+        try { l.cancelGoHome { ok, msg -> val m = msg.ifBlank { "cancel refused" }; if (ok) { rthRequested = false; rthCancelWarning = null; onLog("RTH cancelled") } else { rthCancelWarning = m; onLog("RTH CANCEL FAILED ($m) — aircraft may STILL be climbing, take the sticks now") } } } catch (e: Throwable) { val m = e.message?.takeIf { it.isNotBlank() } ?: "exception"; rthCancelWarning = m; onLog("RTH CANCEL FAILED (exception: $m) — aircraft may STILL be climbing, take the sticks now") }
     }
 
     /** HUD Cancel-return button: Pilot-owned manual cancel (same suppression as stop()). */

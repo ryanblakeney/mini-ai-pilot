@@ -182,6 +182,30 @@ class RthStopTest {
         assertNotNull("non-cancel stop must NOT clear the failure warning", r.pilot.rthCancelWarning)
     }
 
+    /** A FAILED cancel must NOT clear the rthRequested latch: the next STOP (after the suppression window)
+     *  retries the cancel; only a SUCCESSFUL cancel clears the latch so further stops do not re-cancel. */
+    @Test
+    fun failedCancelIsRetriedByNextStop() {
+        val r = Rig()
+        r.engage()
+        r.link.cancelOk = false
+        r.pilot.returnHome()                                         // latch set, telemetry goingHome stays false — the telemetry-gap case
+        r.pilot.stop("STOP pressed")
+        assertEquals(1, r.link.cancelGoHomeCalls)
+        assertNotNull("failed cancel must set the warning", r.pilot.rthCancelWarning)
+        Thread.sleep(1_600)                                          // past the suppression window
+        r.pilot.stop("STOP pressed")
+        assertEquals("latch survived the failed cancel: retry must fire", 2, r.link.cancelGoHomeCalls)
+        assertNotNull("the retry failed too: warning must still stand", r.pilot.rthCancelWarning)
+        r.link.cancelOk = true
+        Thread.sleep(1_600)
+        r.pilot.stop("STOP pressed")
+        assertEquals("third stop retries with the link fixed", 3, r.link.cancelGoHomeCalls)
+        assertEquals("successful cancel must clear the warning", null, r.pilot.rthCancelWarning)
+        r.pilot.stop("STOP pressed")                                 // latch cleared by the success: gate does not fire
+        assertEquals(3, r.link.cancelGoHomeCalls)
+    }
+
     /** The KillSwitch-owned classification must track evaluate()'s reason strings exactly (pilot kills cancel RTH, automatic ones don't). */
     @Test
     fun pilotIntentClassificationTracksKillReasons() {
