@@ -137,17 +137,19 @@ class DjiLink(private val ctx: Context) : FlightLink {
             }
             productLinked = true
             // Defer/rebind DJICodecManager until product is actually linked so libdjivideo never init-races before registerApp
-            if (codec == null && pendingSurface != null) {
-                val (st, w, h) = pendingSurface!!
+            val ps = pendingSurface
+            if (codec == null && ps != null) {
+                val (st, w, h) = ps
                 main.post { initCodec(st, w, h) }
             }
             // Watchdog: if videoPackets arrive with 0 YUV frames after 4 s, cleanly rebind the codec once
             if (!codecRebindAttempted) {
                 codecRebindAttempted = true
                 main.postDelayed({
-                    if (productLinked && yuvFrames == 0L && pendingSurface != null) {
+                    val ps = pendingSurface
+                    if (productLinked && yuvFrames == 0L && videoPackets > 0L && ps != null) {
                         log("video watchdog: packets=$videoPackets yuv=0 -> rebinding codec")
-                        val (st, w, h) = pendingSurface!!
+                        val (st, w, h) = ps
                         initCodec(st, w, h)
                     }
                 }, 4000L)
@@ -164,6 +166,7 @@ class DjiLink(private val ctx: Context) : FlightLink {
     }
 
     private fun initCodec(st: SurfaceTexture, w: Int, h: Int) {
+        yuvFrames = 0L
         codec?.let { old -> runCatching { old.cleanSurface() }; runCatching { old.destroyCodec() } }   // never leave a second decoder running
         codec = DJICodecManager(ctx, st, w, h).also { cm ->
             cm.enabledYuvData(true)
