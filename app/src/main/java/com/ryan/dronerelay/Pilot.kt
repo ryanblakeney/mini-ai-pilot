@@ -44,6 +44,8 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
     @Volatile var lastCmd = VelCmd.ZERO; private set
     @Volatile var lastProposed = VelCmd.ZERO; private set
     @Volatile var tele: Telemetry? = null
+    @Volatile private var rthRequested = false   // latch: app commanded goHome; covers the window where telemetry hasn't yet flipped goingHome=true
+    @Volatile var rthCancelWarning: String? = null   // last RTH-cancel failure (HUD warning; cleared on engage/stop/successful cancel)
     @Volatile private var tracks: List<Track> = emptyList()
     @Volatile private var obstacle: ObstacleInfo? = null
     private var thread: Thread? = null
@@ -80,6 +82,7 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
             if (ok) {
                 homeLat = if (t.homeSet) t.homeLat else t.lat; homeLon = if (t.homeSet) t.homeLon else t.lon; homeKnown = t.lat != 0.0
                 safety.reset(); roster.reset(); seenKeys.clear(); rosterEntries = emptyList(); setMode(Mode.HOLD)
+                rthRequested = false; rthCancelWarning = null
                 if (lastFrameMs == 0L) lastFrameMs = System.currentTimeMillis()   // kill switch: seed before startLoop() so the first tick cannot race on "never had a frame"
                 startLoop(); onLog("ENGAGED (hover under app control). Remote sticks may be ignored until STOP.")
             }
@@ -130,25 +133,34 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
         mode = m; onLog("mode -> $m"); recorder?.event("mode", m.name); post()
     }
 
-    /** STOP: zero command, give the aircraft back to the remote's sticks. Always works, from any thread. */
-    fun stop(reason: String) {
+    /**
+     * STOP: zero command, give the aircraft back to the remote's sticks. Always works, from any thread.
+     * cancelRth=false is for the automatic paths and any caller that chains goHome/land right after: silently
+     * aborting an FC-initiated low-battery RTH is dangerous, and an async cancel racing in AFTER the chained
+     * goHome/land would abort the new command.
+     */
+    fun stop(reason: String, cancelRth: Boolean = true) {
         val was = mode
         mode = Mode.MANUAL; run = false; route = null; routeIndex = -1
         val l = link
+        // Safety (2026-12-01): an explicit STOP cancels any active DJI RTH climb so the pilot has 100% manual descent
+        // control; the rthRequested latch covers the window where telemetry hasn't yet flipped goingHome=true.
+        if (cancelRth && (rthRequested || tele?.goingHome == true)) {
+            rthRequested = false
+            try { l?.cancelGoHome { ok, msg -> if (ok) { rthCancelWarning = null; onLog("STOP: RTH cancelled") } else { rthCancelWarning = msg; onLog("STOP: RTH CANCEL FAILED ($msg) — aircraft may STILL be climbing, take the sticks now") } } } catch (e: Throwable) { rthCancelWarning = e.message ?: "exception"; onLog("STOP: RTH CANCEL FAILED (exception: ${e.message}) — aircraft may STILL be climbing, take the sticks now") }
+        }
         try { l?.sendVel(VelCmd.ZERO) } catch (_: Throwable) {}
         try { l?.disableControl() } catch (_: Throwable) {}
-        // Safety (2026-12-01): STOP must also cancel any active DJI RTH climb so the pilot has 100% manual descent control.
-        if (tele?.goingHome == true) {
-            try { l?.cancelGoHome { ok, msg -> onLog(if (ok) "RTH cancelled by STOP" else "RTH cancel: $msg") } } catch (_: Throwable) {}
-        }
-        safety.reset(); lastCmd = VelCmd.ZERO
+        safety.reset(); lastCmd = VelCmd.ZERO; rthCancelWarning = null
         if (was != Mode.MANUAL) onLog("STOP: $reason -> remote sticks have the aircraft")
         recorder?.event("stop", reason); post()
     }
 
     fun returnHome() {
-        stop("return to home")
-        link?.goHome { ok, msg -> onLog(if (ok) "return-to-home started" else "return-to-home FAILED: $msg") }
+        val l = link ?: run { onLog("return-to-home FAILED: no link"); return }
+        stop("return to home", cancelRth = false)
+        rthRequested = true
+        l.goHome { ok, msg -> if (!ok) rthRequested = false; onLog(if (ok) "return-to-home started" else "return-to-home FAILED: $msg") }
         recorder?.event("rth", "")
     }
 
@@ -170,7 +182,7 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
         thread = Thread({
             while (run) {
                 val t0 = System.currentTimeMillis()
-                try { tick(t0) } catch (e: Throwable) { onLog("pilot error: ${e.message}"); stop("pilot error") }
+                try { tick(t0) } catch (e: Throwable) { onLog("pilot error: ${e.message}"); stop("pilot error", cancelRth = false) }
                 val dt = System.currentTimeMillis() - t0
                 try { Thread.sleep(maxOf(1L, 50L - dt)) } catch (_: InterruptedException) {}
             }
@@ -179,7 +191,7 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
 
     private fun tick(now: Long) {
         val t = tele; val l = link; val s = safety
-        if (l == null || t == null) { stop("no link/telemetry"); return }
+        if (l == null || t == null) { stop("no link/telemetry", cancelRth = false); return }
         // K-18 kill switch: BEFORE any behaviour runs, while engaged (card: on reason -> stop("kill-switch: ...")).
         // Frame age counts from the last vision delivery only once a frame has ever arrived; RC readings older
         // than 1 s are forgotten (some aircraft never emit stick telemetry at all — SimLink keeps it 0).
@@ -187,7 +199,7 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
             val frameAge = if (lastFrameMs == 0L) 0L else now - lastFrameMs
             val rc = if (now - rcMs > 1000) 0f else rcMaxAbs
             val kill = KillSwitch.evaluate(now, frameAge, t.batteryPct, rc, killStopPressed, killCfg)
-            if (kill != null) { stop("kill-switch: $kill"); return }
+            if (kill != null) { stop("kill-switch: $kill", cancelRth = false); return }
         }
         val (n, e) = if (homeKnown) Geo.northEast(homeLat, homeLon, t.lat, t.lon) else Pair(0f, 0f)
         val heading = t.yaw.toFloat()
@@ -231,7 +243,7 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
             if (r != null && r.finished) {
                 route = null; routeIndex = -1
                 if (r.finishedLand) {
-                    onLog("route complete -> landing"); stop("route complete")
+                    onLog("route complete -> landing"); stop("route complete", cancelRth = false)
                     link?.land { ok, msg -> onLog(if (ok) "landing started" else "land FAILED: $msg") }
                 } else { onLog("route complete -> hover"); setMode(Mode.HOLD) }
                 return
@@ -259,11 +271,10 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
         when (res.action) {
             // Safety (2026-12-01): NEVER auto-trigger DJI RTH on low battery — RTH climbs straight up into tree canopy
             // and fights manual descent. Release virtual stick cleanly so the pilot hovers & lands manually.
-            SafetyAction.RTH -> { onLog("SAFETY: ${res.reasons.joinToString()} -> releasing control (NO auto-RTH; fly & land manually)"); stop("${res.reasons.joinToString()} (low battery)"); return }
-            SafetyAction.HOVER -> { onLog("SAFETY: ${res.reasons.joinToString()} -> releasing control"); stop(res.reasons.joinToString()); return }
+            SafetyAction.RTH, SafetyAction.HOVER -> { val why = res.reasons.joinToString(); onLog("SAFETY: $why -> releasing control" + if (res.action == SafetyAction.RTH) " (NO auto-RTH; fly & land manually)" else ""); stop(why, cancelRth = false); return }
             SafetyAction.NONE -> {}
         }
-        if (!l.sendVel(res.cmd)) { stop("link refused command"); return }
+        if (!l.sendVel(res.cmd)) { stop("link refused command", cancelRth = false); return }
         recorder?.command(now, mode.name, cmd, res.cmd, res.reasons + guardReasons)
     }
 }

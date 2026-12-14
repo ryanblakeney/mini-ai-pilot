@@ -73,6 +73,8 @@ class RecordingLink : FlightLink {
     val sent = java.util.concurrent.CopyOnWriteArrayList<VelCmd>()
     @Volatile var controlEnabled = false
     var gimbalWrites = 0; var lastGimbal = Float.NaN
+    @Volatile var goHomeCalls = 0
+    @Volatile var cancelGoHomeCalls = 0
     override fun connect() {}
     override fun disconnect() {}
     override fun enableControl(done: (Boolean, String) -> Unit) { controlEnabled = true; done(true, "ok") }
@@ -81,6 +83,6 @@ class RecordingLink : FlightLink {
     override fun setGimbalPitch(deg: Float): Boolean { gimbalWrites++; lastGimbal = deg; return true }
     override fun takeoff(done: (Boolean, String) -> Unit) = done(true, "ok")
     override fun land(done: (Boolean, String) -> Unit) = done(true, "ok")
-    override fun goHome(done: (Boolean, String) -> Unit) = done(true, "ok")
-    override fun cancelGoHome(done: (Boolean, String) -> Unit) = done(true, "ok")
+    override fun goHome(done: (Boolean, String) -> Unit) { goHomeCalls++; done(true, "ok") }
+    override fun cancelGoHome(done: (Boolean, String) -> Unit) { cancelGoHomeCalls++; done(true, "ok") }
 }

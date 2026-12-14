@@ -217,7 +217,7 @@ class MainActivity : AppCompatActivity() {
             engage = { oneTapAiFollow() },
             // the HUD's press-and-hold IS the confirmation (DJI Fly pattern), so no dialog here
             takeoff = { link?.takeoff { ok, m -> log("takeoff: $m") } },
-            land = { takeoffWaitToken++; pilot.stop("landing"); link?.land { ok, m -> log("land: $m") } },
+            land = { takeoffWaitToken++; pilot.stop("landing", cancelRth = false); link?.land { ok, m -> log("land: $m") } },
             rth = { rth() },
             stop = { takeoffWaitToken++; pilot.stop("STOP pressed"); pcLink?.stopAll("STOP pressed"); fieldPage?.onDockStop() },
             record = { toggleRecord() },
@@ -531,7 +531,7 @@ class MainActivity : AppCompatActivity() {
         root.addView(row(btn("Follow person") { follow(0) }, btn("Follow bike") { follow(1) }, btn("Follow car") { follow(2) }, btn("Look around") { needEngaged { pilot.setMode(Mode.SCAN) } }))
         rthBtn = btn("Return home") { rth() }
         root.addView(row(btn("Take off") { confirm("Take off?", "The aircraft will take off and hover. Area clear, props on?") { link?.takeoff { ok, m -> log("takeoff: $m") } } },
-            btn("Land") { confirm("Land now?", "The aircraft will descend and land where it is.") { takeoffWaitToken++; pilot.stop("landing"); link?.land { ok, m -> log("land: $m") } } }, rthBtn))
+            btn("Land") { confirm("Land now?", "The aircraft will descend and land where it is.") { takeoffWaitToken++; pilot.stop("landing", cancelRth = false); link?.land { ok, m -> log("land: $m") } } }, rthBtn))
         boxesBtn = btn("Boxes") { toggleBoxes() }
         trackBtn = btn("Track") { toggleTrack() }
         root.addView(row(boxesBtn, trackBtn, avoidBtn, recBtn))
@@ -756,7 +756,7 @@ class MainActivity : AppCompatActivity() {
         distTv.text = "Follow at ${pilot.followFt.toInt()} ft"
         fenceTv.text = "Fence: ${pilot.fenceM.toInt()} m"
         overlay.postInvalidate()
-        rthBtn.text = if (pilot.tele?.goingHome == true) "Cancel return" else "Return home"
+        rthBtn.text = when { pilot.rthCancelWarning != null -> "RTH STILL CLIMBING"; pilot.tele?.goingHome == true -> "Cancel return"; else -> "Return home" }
         hud?.rthNeedsHold = pilot.tele?.goingHome != true      // starting RTH = hold; cancelling it = one tap
         updateAnnunciator()
         if (::statusTv.isInitialized) statusTv.text = statusBase + simTag()   // keeps "FC-SIM ON" honest on every refresh
@@ -773,7 +773,7 @@ class MainActivity : AppCompatActivity() {
             val h = simHostNow()
             if ((link as? SimLink)?.isActiveFor(h) == true) { log("simulator already connecting/connected to $h"); return }
         }
-        takeoffWaitToken++; pilot.stop("switching link")
+        takeoffWaitToken++; pilot.stop("switching link", cancelRth = false)
         autoRecState.reset()
         pcLink?.stopAll("switching link")
         link?.disconnect()
@@ -946,5 +946,5 @@ class MainActivity : AppCompatActivity() {
         pcLink?.stopAll("app left the screen")
     }
     override fun onResume() { super.onResume(); mapPage?.resumeMap(); FlightService.end(this) }
-    override fun onDestroy() { takeoffWaitToken++; pilot.stop("app closing"); pcLink?.stop(); recorder.stop(); engine.stop(); mapPage?.cancelTileSave(); tone?.release(); if (android.os.Build.VERSION.SDK_INT >= 29) runCatching { thermalListener?.let { (getSystemService(POWER_SERVICE) as android.os.PowerManager).removeThermalStatusListener(it) } }; thermalListener = null; super.onDestroy(); link?.disconnect(); server.stop() }
+    override fun onDestroy() { takeoffWaitToken++; pilot.stop("app closing", cancelRth = false); pcLink?.stop(); recorder.stop(); engine.stop(); mapPage?.cancelTileSave(); tone?.release(); if (android.os.Build.VERSION.SDK_INT >= 29) runCatching { thermalListener?.let { (getSystemService(POWER_SERVICE) as android.os.PowerManager).removeThermalStatusListener(it) } }; thermalListener = null; super.onDestroy(); link?.disconnect(); server.stop() }
 }
