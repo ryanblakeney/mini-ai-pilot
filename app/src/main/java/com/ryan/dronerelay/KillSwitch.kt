@@ -15,19 +15,22 @@ class KillConfig(
 )
 
 object KillSwitch {
+    private const val REASON_PILOT_STOP = "stop button"
+    private const val REASON_PILOT_RC = "rc stick"
+
     /** First hit wins; null = healthy. nowMs is kept in the signature for traceability of the evaluation tick. */
     fun evaluate(
         nowMs: Long, frameAgeMs: Long, batteryPct: Int, rcMaxAbsStick: Float, stopPressed: Boolean,
         cfg: KillConfig = KillConfig(),
     ): String? {
-        if (stopPressed) return "stop button pressed"
+        if (stopPressed) return "$REASON_PILOT_STOP pressed"
         if (frameAgeMs > cfg.frameAgeMaxMs) return "vision frame ${frameAgeMs} ms stale (>${cfg.frameAgeMaxMs})"
         if (batteryPct in 0..cfg.battPct) return "battery ${batteryPct}% <= ${cfg.battPct}%"
         if (rcMaxAbsStick > cfg.rcDeadband)
-            return "rc stick ${String.format(java.util.Locale.US, "%.2f", rcMaxAbsStick)} outside deadband"
+            return "$REASON_PILOT_RC ${String.format(java.util.Locale.US, "%.2f", rcMaxAbsStick)} outside deadband"
         return null
     }
 
     /** Keeps pilot-intent classification next to evaluate()'s reason strings — the two must stay in sync (stop() must cancel RTH for pilot-initiated kills only). */
-    fun isPilotIntent(reason: String): Boolean = reason.startsWith("stop button") || reason.startsWith("rc stick")
+    fun isPilotIntent(reason: String): Boolean = reason.startsWith(REASON_PILOT_STOP) || reason.startsWith(REASON_PILOT_RC)
 }

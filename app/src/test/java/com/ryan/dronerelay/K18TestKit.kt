@@ -75,6 +75,8 @@ class RecordingLink : FlightLink {
     var gimbalWrites = 0; var lastGimbal = Float.NaN
     @Volatile var goHomeCalls = 0
     @Volatile var cancelGoHomeCalls = 0
+    @Volatile var cancelOk = true
+    @Volatile var cancelMsg = "ok"
     override fun connect() {}
     override fun disconnect() {}
     override fun enableControl(done: (Boolean, String) -> Unit) { controlEnabled = true; done(true, "ok") }
@@ -84,5 +86,5 @@ class RecordingLink : FlightLink {
     override fun takeoff(done: (Boolean, String) -> Unit) = done(true, "ok")
     override fun land(done: (Boolean, String) -> Unit) = done(true, "ok")
     override fun goHome(done: (Boolean, String) -> Unit) { goHomeCalls++; done(true, "ok") }
-    override fun cancelGoHome(done: (Boolean, String) -> Unit) { cancelGoHomeCalls++; done(true, "ok") }
+    override fun cancelGoHome(done: (Boolean, String) -> Unit) { cancelGoHomeCalls++; done(cancelOk, cancelMsg) }
 }

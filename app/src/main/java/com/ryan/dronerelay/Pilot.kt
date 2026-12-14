@@ -46,7 +46,7 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
     @Volatile var tele: Telemetry? = null
     @Volatile private var rthRequested = false   // latch: app commanded goHome; covers the window where telemetry hasn't yet flipped goingHome=true
     @Volatile private var rthCancelIssuedMs = 0L   // short suppression so two stop paths for ONE physical event (e.g. RC takeover firing both the kill switch and onSticks) cannot fire two cancels
-    @Volatile var rthCancelWarning: String? = null; private set   // last RTH-cancel failure (HUD warning; cleared on engage/stop/successful cancel)
+    @Volatile var rthCancelWarning: String? = null; private set   // last RTH-cancel failure (HUD warning; cleared on a fresh attempt/engage/successful cancel — never by a stop() that did nothing)
     @Volatile private var tracks: List<Track> = emptyList()
     @Volatile private var obstacle: ObstacleInfo? = null
     private var thread: Thread? = null
@@ -144,7 +144,6 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
         val was = mode
         mode = Mode.MANUAL; run = false; route = null; routeIndex = -1
         val l = link
-        rthCancelWarning = null   // clear BEFORE the cancel gate so a synchronous failure callback's warning is not clobbered after
         // Safety (2026-12-01): an explicit STOP cancels any active DJI RTH climb so the pilot has 100% manual descent
         // control; the rthRequested latch covers the window where telemetry hasn't yet flipped goingHome=true.
         if (cancelRth && (rthRequested || tele?.goingHome == true)) issueRthCancel()
@@ -157,14 +156,16 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
 
     /**
      * Issue the actual DJI RTH cancel: the rthCancelIssuedMs window folds duplicate fires for ONE physical event
-     * into a single cancel (logged, never silent). On a link-less failure the latch stays set ON PURPOSE so a
-     * later STOP retries the cancel.
+     * into a single cancel (logged, never silent). A duplicate stop() must NOT clear a live failure warning —
+     * the warning is only cleared by a fresh attempt (here), engage(), or a successful cancel.
+     * On a link-less failure the latch stays set ON PURPOSE so a later STOP retries the cancel.
      */
     private fun issueRthCancel() {
         if (System.currentTimeMillis() - rthCancelIssuedMs <= 1500) { onLog("RTH cancel already in flight — duplicate ignored"); return }
         val l = link ?: run { rthCancelWarning = "no link"; onLog("RTH CANCEL FAILED (no link) — aircraft may STILL be climbing, take the sticks now"); return }
         rthRequested = false; rthCancelIssuedMs = System.currentTimeMillis()
-        try { l.cancelGoHome { ok, msg -> if (ok) { rthCancelWarning = null; onLog("RTH cancelled") } else { rthCancelWarning = msg; onLog("RTH CANCEL FAILED ($msg) — aircraft may STILL be climbing, take the sticks now") } } } catch (e: Throwable) { rthCancelWarning = e.message?.takeIf { it.isNotBlank() } ?: "exception"; onLog("RTH CANCEL FAILED (exception: ${e.message}) — aircraft may STILL be climbing, take the sticks now") }
+        rthCancelWarning = null   // a fresh attempt replaces the previous failure warning
+        try { l.cancelGoHome { ok, msg -> val m = msg.ifBlank { "cancel refused" }; if (ok) { rthCancelWarning = null; onLog("RTH cancelled") } else { rthCancelWarning = m; onLog("RTH CANCEL FAILED ($m) — aircraft may STILL be climbing, take the sticks now") } } } catch (e: Throwable) { val m = e.message?.takeIf { it.isNotBlank() } ?: "exception"; rthCancelWarning = m; onLog("RTH CANCEL FAILED (exception: $m) — aircraft may STILL be climbing, take the sticks now") }
     }
 
     /** HUD Cancel-return button: Pilot-owned manual cancel (same suppression as stop()). */

@@ -164,6 +164,24 @@ class RthStopTest {
         assertEquals(0, r.link.goHomeCalls)
         assertTrue("must warn the aircraft is still returning: ${r.logs}", r.logs.any { it.contains("STILL on return-to-home") })
     }
+    /** A failed cancel warning must survive everything except a fresh attempt: a duplicate stop inside the
+     *  suppression window and a non-cancel stop must NOT silently erase the HUD failure warning. */
+    @Test
+    fun failureWarningSurvivesDuplicateAndNonCancelStops() {
+        val r = Rig()
+        r.engage()
+        r.pilot.tele = rthTele(goingHome = true)
+        r.link.cancelOk = false
+        r.pilot.stop("STOP pressed")
+        assertEquals(1, r.link.cancelGoHomeCalls)
+        assertNotNull("failing cancel must set the warning (synchronous callback)", r.pilot.rthCancelWarning)
+        r.pilot.stop("remote stick moved")                           // duplicate inside the window: no second cancel, warning stays
+        assertEquals("duplicate stop must not fire a second cancel", 1, r.link.cancelGoHomeCalls)
+        assertNotNull("duplicate stop must NOT clear the failure warning", r.pilot.rthCancelWarning)
+        r.pilot.stop("landing", cancelRth = false)                   // non-cancel stop: warning still stands
+        assertNotNull("non-cancel stop must NOT clear the failure warning", r.pilot.rthCancelWarning)
+    }
+
     /** The KillSwitch-owned classification must track evaluate()'s reason strings exactly (pilot kills cancel RTH, automatic ones don't). */
     @Test
     fun pilotIntentClassificationTracksKillReasons() {
