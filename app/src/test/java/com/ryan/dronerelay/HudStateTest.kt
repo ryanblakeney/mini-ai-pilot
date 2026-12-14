@@ -29,6 +29,12 @@ class HudStateTest {
         assertEquals("PHONE HOT · vision slowed", HudState.alerts(null, null, null, 40f, 8, thermal = 3).single().text)
         assertEquals(AlertLevel.DANGER, HudState.alerts(null, null, null, 40f, 8, thermal = 4).first().level)
     }
+    @Test fun rthCancelFailureIsFirstDangerAlert() {
+        val a = HudState.alerts(tele(), 0, null, 50f, 10, rthCancelFailed = true)
+        assertEquals(1, a.size)
+        assertEquals(AlertLevel.DANGER, a.single().level)
+        assertTrue(a.single().text.contains("RTH CANCEL FAILED"))
+    }
     @Test fun aspectFitKeepsThePictureSixteenByNineOnBothFoldScreens() {
         val cover = AspectFit.rect(960, 411, AspectFit.ASPECT)          // cover: full height, bars left/right
         assertEquals(411, cover[3]); assertEquals(731, cover[2]); assertEquals((960 - 731) / 2, cover[0]); assertEquals(0, cover[1])

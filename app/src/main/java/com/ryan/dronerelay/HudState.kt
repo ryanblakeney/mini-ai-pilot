@@ -47,8 +47,9 @@ object HudState {
     const val PHONE_BATT_DANGER = 10
 
     /** [phoneBattPct] = the phone's own battery (null unknown); [thermal] = PowerManager thermal status (0 none .. 3 severe, 4+ critical). */
-    fun alerts(t: Telemetry?, teleAgeMs: Long?, homeDistM: Double?, fenceM: Float, minSats: Int, phoneBattPct: Int? = null, thermal: Int = 0): List<HudAlert> {
+    fun alerts(t: Telemetry?, teleAgeMs: Long?, homeDistM: Double?, fenceM: Float, minSats: Int, phoneBattPct: Int? = null, thermal: Int = 0, rthCancelFailed: Boolean = false): List<HudAlert> {
         val out = mutableListOf<HudAlert>()
+        if (rthCancelFailed) out += HudAlert(AlertLevel.DANGER, "RTH CANCEL FAILED · STILL CLIMBING?")
         if (thermal >= 4) out += HudAlert(AlertLevel.DANGER, "PHONE OVERHEATING · LAND")
         else if (thermal >= 3) out += HudAlert(AlertLevel.WARN, "PHONE HOT · vision slowed")
         if (phoneBattPct != null) {

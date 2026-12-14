@@ -703,7 +703,7 @@ class MainActivity : AppCompatActivity() {
     private fun follow(cls: Int) { if (!overlay.showTrack) return log("Turn Track on first"); needEngaged { pilot.resetFollowTargetSelection(); pilot.targetClassWanted = cls; engine.resetTracks(); pilot.setMode(Mode.FOLLOW) } }
     private fun rth() {
         val t = pilot.tele
-        if (t?.goingHome == true) link?.cancelGoHome { _, m -> runOnUiThread { log("cancel RTH: $m") } } else pilot.returnHome()
+        if (t?.goingHome == true) pilot.cancelReturnHome() else pilot.returnHome()
     }
     private fun pickTarget(nx: Float, ny: Float) {
         hud?.let { if (it.isPanelOpen) { it.closePanel(); return } }
@@ -742,7 +742,7 @@ class MainActivity : AppCompatActivity() {
                 val lv = i.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1); val sc = i.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, 100)
                 phoneBattPct = if (lv >= 0 && sc > 0) lv * 100 / sc else null } }
         }
-        h.setAlerts(HudState.alerts(t, if (link != null) age else null, home, pilot.fenceM, RouteLimits.MIN_SATS, phoneBattPct, thermal))
+        h.setAlerts(HudState.alerts(t, if (link != null) age else null, home, pilot.fenceM, RouteLimits.MIN_SATS, phoneBattPct, thermal, rthCancelFailed = pilot.rthCancelWarning != null))
     }
 
     private fun refreshButtons() = runOnUiThread {
@@ -756,7 +756,7 @@ class MainActivity : AppCompatActivity() {
         distTv.text = "Follow at ${pilot.followFt.toInt()} ft"
         fenceTv.text = "Fence: ${pilot.fenceM.toInt()} m"
         overlay.postInvalidate()
-        rthBtn.text = when { pilot.rthCancelWarning != null -> "RTH STILL CLIMBING"; pilot.tele?.goingHome == true -> "Cancel return"; else -> "Return home" }
+        rthBtn.text = if (pilot.tele?.goingHome == true) "Cancel return" else "Return home"
         hud?.rthNeedsHold = pilot.tele?.goingHome != true      // starting RTH = hold; cancelling it = one tap
         updateAnnunciator()
         if (::statusTv.isInitialized) statusTv.text = statusBase + simTag()   // keeps "FC-SIM ON" honest on every refresh

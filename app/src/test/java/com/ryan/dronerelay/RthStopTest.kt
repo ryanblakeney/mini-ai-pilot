@@ -100,17 +100,68 @@ class RthStopTest {
         assertEquals(Mode.MANUAL, r.pilot.mode)
     }
 
-    /** Kill switch is an automatic path: it must release control WITHOUT cancelling a pilot-owned active RTH. */
+    /** An AUTOMATIC kill (battery) is not a pilot action: it must release control WITHOUT cancelling a pilot-owned active RTH.
+     *  (2026-12-14 follow-up: stop-button and rc-stick kills are pilot-intent paths and DO cancel — see rcStickKillCancelsActiveRth.) */
     @Test
-    fun killSwitchNeverCancelsActiveRth() {
+    fun automaticKillSwitchNeverCancelsActiveRth() {
         val r = Rig()
         r.engage()
-        r.pilot.killStopPressed = true
-        val died = r.pump(3_000, goingHome = true) { !r.pilot.engaged }
+        val died = r.pump(3_000, batt = 14, goingHome = true) { !r.pilot.engaged }
         assertTrue("kill switch must stop the session: ${r.logs}", died)
-        assertEquals("kill switch must NOT cancel the active RTH", 0, r.link.cancelGoHomeCalls)
+        assertEquals("automatic kill must NOT cancel the active RTH", 0, r.link.cancelGoHomeCalls)
         assertEquals(0, r.link.goHomeCalls)
         assertTrue(r.logs.any { it.contains("kill-switch") })
+    }
+
+    /** RC stick takeover is pilot intent: the kill must release control AND cancel the active RTH exactly once. */
+    @Test
+    fun rcStickKillCancelsActiveRth() {
+        val r = Rig()
+        r.engage()
+        r.pump(400, goingHome = true) { false }                      // warm: fresh frames + telemetry while RTH is active
+        r.pilot.noteRc(0.5f, 0f, 0f, 0f)                             // a human grabbed the radio (0.50 > 0.10 deadband)
+        val died = r.pump(3_000, goingHome = true) { !r.pilot.engaged }
+        assertTrue("rc kill must stop the session: ${r.logs}", died)
+        assertEquals("rc takeover is pilot intent: must cancel the active RTH once", 1, r.link.cancelGoHomeCalls)
+        assertEquals(0, r.link.goHomeCalls)
+        assertTrue(r.logs.any { it.contains("kill-switch") })
+    }
+
+    /** One physical STOP event may fire several stop paths back-to-back: the rthCancelIssuedMs window allows exactly ONE cancel. */
+    @Test
+    fun doubleStopFiresOneCancel() {
+        val r = Rig()
+        r.engage()
+        r.pilot.tele = rthTele(goingHome = true)
+        r.pilot.stop("STOP pressed")
+        r.pilot.stop("remote stick moved")                           // same physical event, second path inside the 1500 ms window
+        assertEquals("two stop paths for one event must fire exactly one cancel", 1, r.link.cancelGoHomeCalls)
+        assertEquals(Mode.MANUAL, r.pilot.mode)
+    }
+
+    /** Pilot-owned manual cancel (HUD Cancel-return): fires once, clears the latch, and a following STOP does not re-cancel. */
+    @Test
+    fun manualCancelClearsLatch() {
+        val r = Rig()
+        r.engage()
+        r.pilot.returnHome()
+        r.pilot.cancelReturnHome()
+        assertEquals(1, r.link.cancelGoHomeCalls)
+        r.pilot.stop("STOP pressed")                                 // latch cleared + telemetry goingHome=false: gate does not fire
+        assertEquals("manual cancel must clear the rthRequested latch", 1, r.link.cancelGoHomeCalls)
+    }
+
+    /** Safety release while the aircraft is already on RTH: keep the FC RTH running (no cancel), but warn loudly on the log. */
+    @Test
+    fun safetyReleaseKeepsFcRth() {
+        val r = Rig()
+        r.engage()
+        val died = r.pump(3_000, batt = 20, goingHome = true) { !r.pilot.engaged }
+        assertTrue("safety must release control: ${r.logs}", died)
+        assertEquals(Mode.MANUAL, r.pilot.mode)
+        assertEquals("safety release must NOT cancel an active RTH", 0, r.link.cancelGoHomeCalls)
+        assertEquals(0, r.link.goHomeCalls)
+        assertTrue("must warn the aircraft is still returning: ${r.logs}", r.logs.any { it.contains("STILL on return-to-home") })
     }
 }
 
