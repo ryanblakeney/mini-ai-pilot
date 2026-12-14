@@ -46,10 +46,9 @@ object HudState {
     const val PHONE_BATT_WARN = 20
     const val PHONE_BATT_DANGER = 10
 
-    /** [phoneBattPct] = the phone's own battery (null unknown); [thermal] = PowerManager thermal status (0 none .. 3 severe, 4+ critical). */
+    /** [phoneBattPct] = the phone's own battery (null unknown); [thermal] = PowerManager thermal status (0 none .. 3 severe, 4+ critical); rthCancelFailed = last RTH-cancel attempt failed and the aircraft may still be climbing. */
     fun alerts(t: Telemetry?, teleAgeMs: Long?, homeDistM: Double?, fenceM: Float, minSats: Int, phoneBattPct: Int? = null, thermal: Int = 0, rthCancelFailed: Boolean = false): List<HudAlert> {
         val out = mutableListOf<HudAlert>()
-        if (rthCancelFailed) out += HudAlert(AlertLevel.DANGER, "RTH CANCEL FAILED · STILL CLIMBING?")
         if (thermal >= 4) out += HudAlert(AlertLevel.DANGER, "PHONE OVERHEATING · LAND")
         else if (thermal >= 3) out += HudAlert(AlertLevel.WARN, "PHONE HOT · vision slowed")
         if (phoneBattPct != null) {
@@ -64,6 +63,9 @@ object HudState {
             if (homeDistM != null && fenceM > 0 && homeDistM > 0.85 * fenceM)
                 out += HudAlert(if (homeDistM >= fenceM) AlertLevel.DANGER else AlertLevel.WARN, "FENCE ${homeDistM.toInt()}/${fenceM.toInt()} m")
         }
+        // Last push on purpose: aircraft-critical DANGERs (BATTERY, LINK LOST, ...) keep the single rendered
+        // banner slot; the RTH warning renders only when nothing worse is active (sortedBy is stable).
+        if (rthCancelFailed) out += HudAlert(AlertLevel.DANGER, "RTH CANCEL FAILED · STILL CLIMBING?")
         return out.sortedBy { if (it.level == AlertLevel.DANGER) 0 else 1 }
     }
 }

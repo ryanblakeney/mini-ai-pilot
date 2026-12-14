@@ -27,4 +27,7 @@ object KillSwitch {
             return "rc stick ${String.format(java.util.Locale.US, "%.2f", rcMaxAbsStick)} outside deadband"
         return null
     }
+
+    /** Keeps pilot-intent classification next to evaluate()'s reason strings — the two must stay in sync (stop() must cancel RTH for pilot-initiated kills only). */
+    fun isPilotIntent(reason: String): Boolean = reason.startsWith("stop button") || reason.startsWith("rc stick")
 }

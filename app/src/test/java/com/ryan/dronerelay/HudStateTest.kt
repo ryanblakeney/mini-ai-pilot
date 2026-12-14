@@ -29,11 +29,16 @@ class HudStateTest {
         assertEquals("PHONE HOT · vision slowed", HudState.alerts(null, null, null, 40f, 8, thermal = 3).single().text)
         assertEquals(AlertLevel.DANGER, HudState.alerts(null, null, null, 40f, 8, thermal = 4).first().level)
     }
-    @Test fun rthCancelFailureIsFirstDangerAlert() {
+    @Test fun rthCancelFailureRaisesDangerAlert() {
         val a = HudState.alerts(tele(), 0, null, 50f, 10, rthCancelFailed = true)
         assertEquals(1, a.size)
         assertEquals(AlertLevel.DANGER, a.single().level)
         assertTrue(a.single().text.contains("RTH CANCEL FAILED"))
+        // An aircraft-critical DANGER must keep the rendered banner slot (HudLayout renders only list.first()):
+        // the RTH failure may ride in the (+N) tail, but must never mask BATTERY.
+        val b = HudState.alerts(tele(batt = 20), 0, null, 50f, 10, rthCancelFailed = true)
+        assertTrue(b.first().text.contains("BATTERY"))
+        assertTrue(b.any { it.text.contains("RTH CANCEL FAILED") })
     }
     @Test fun aspectFitKeepsThePictureSixteenByNineOnBothFoldScreens() {
         val cover = AspectFit.rect(960, 411, AspectFit.ASPECT)          // cover: full height, bars left/right

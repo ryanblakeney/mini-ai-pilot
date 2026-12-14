@@ -136,6 +136,7 @@ class RthStopTest {
         r.pilot.stop("STOP pressed")
         r.pilot.stop("remote stick moved")                           // same physical event, second path inside the 1500 ms window
         assertEquals("two stop paths for one event must fire exactly one cancel", 1, r.link.cancelGoHomeCalls)
+        assertTrue("suppression must be logged, never silent: ${r.logs}", r.logs.any { it.contains("already in flight") })
         assertEquals(Mode.MANUAL, r.pilot.mode)
     }
 
@@ -162,6 +163,19 @@ class RthStopTest {
         assertEquals("safety release must NOT cancel an active RTH", 0, r.link.cancelGoHomeCalls)
         assertEquals(0, r.link.goHomeCalls)
         assertTrue("must warn the aircraft is still returning: ${r.logs}", r.logs.any { it.contains("STILL on return-to-home") })
+    }
+    /** The KillSwitch-owned classification must track evaluate()'s reason strings exactly (pilot kills cancel RTH, automatic ones don't). */
+    @Test
+    fun pilotIntentClassificationTracksKillReasons() {
+        val now = System.currentTimeMillis()
+        val rc = KillSwitch.evaluate(now, 0, 80, 0.5f, false)
+        assertNotNull(rc); assertTrue("rc stick is pilot intent: $rc", KillSwitch.isPilotIntent(rc!!))
+        val stop = KillSwitch.evaluate(now, 0, 80, 0f, true)
+        assertEquals("stop button pressed", stop); assertTrue(KillSwitch.isPilotIntent(stop!!))
+        val vision = KillSwitch.evaluate(now, 5000, 80, 0f, false)
+        assertNotNull(vision); assertTrue("vision staleness is automatic: $vision", !KillSwitch.isPilotIntent(vision!!))
+        val batt = KillSwitch.evaluate(now, 0, 10, 0f, false)
+        assertNotNull(batt); assertTrue("battery kill is automatic: $batt", !KillSwitch.isPilotIntent(batt!!))
     }
 }
 

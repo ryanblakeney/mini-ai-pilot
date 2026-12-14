@@ -147,7 +147,7 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
         rthCancelWarning = null   // clear BEFORE the cancel gate so a synchronous failure callback's warning is not clobbered after
         // Safety (2026-12-01): an explicit STOP cancels any active DJI RTH climb so the pilot has 100% manual descent
         // control; the rthRequested latch covers the window where telemetry hasn't yet flipped goingHome=true.
-        if (cancelRth && (rthRequested || tele?.goingHome == true) && System.currentTimeMillis() - rthCancelIssuedMs > 1500) issueRthCancel()
+        if (cancelRth && (rthRequested || tele?.goingHome == true)) issueRthCancel()
         try { l?.sendVel(VelCmd.ZERO) } catch (_: Throwable) {}
         try { l?.disableControl() } catch (_: Throwable) {}
         safety.reset(); lastCmd = VelCmd.ZERO
@@ -155,15 +155,20 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
         recorder?.event("stop", reason); post()
     }
 
-    /** Issue the actual DJI RTH cancel exactly once per physical event (rthCancelIssuedMs suppresses double fires). */
+    /**
+     * Issue the actual DJI RTH cancel: the rthCancelIssuedMs window folds duplicate fires for ONE physical event
+     * into a single cancel (logged, never silent). On a link-less failure the latch stays set ON PURPOSE so a
+     * later STOP retries the cancel.
+     */
     private fun issueRthCancel() {
+        if (System.currentTimeMillis() - rthCancelIssuedMs <= 1500) { onLog("RTH cancel already in flight — duplicate ignored"); return }
         val l = link ?: run { rthCancelWarning = "no link"; onLog("RTH CANCEL FAILED (no link) — aircraft may STILL be climbing, take the sticks now"); return }
         rthRequested = false; rthCancelIssuedMs = System.currentTimeMillis()
-        try { l.cancelGoHome { ok, msg -> if (ok) { rthCancelWarning = null; onLog("RTH cancelled") } else { rthCancelWarning = msg; onLog("RTH CANCEL FAILED ($msg) — aircraft may STILL be climbing, take the sticks now") } } } catch (e: Throwable) { rthCancelWarning = e.message ?: "exception"; onLog("RTH CANCEL FAILED (exception: ${e.message}) — aircraft may STILL be climbing, take the sticks now") }
+        try { l.cancelGoHome { ok, msg -> if (ok) { rthCancelWarning = null; onLog("RTH cancelled") } else { rthCancelWarning = msg; onLog("RTH CANCEL FAILED ($msg) — aircraft may STILL be climbing, take the sticks now") } } } catch (e: Throwable) { rthCancelWarning = e.message?.takeIf { it.isNotBlank() } ?: "exception"; onLog("RTH CANCEL FAILED (exception: ${e.message}) — aircraft may STILL be climbing, take the sticks now") }
     }
 
     /** HUD Cancel-return button: Pilot-owned manual cancel (same suppression as stop()). */
-    fun cancelReturnHome() { if (System.currentTimeMillis() - rthCancelIssuedMs <= 1500) return; issueRthCancel() }
+    fun cancelReturnHome() { issueRthCancel() }
 
     fun returnHome() {
         val l = link ?: run { onLog("return-to-home FAILED: no link"); return }
@@ -208,7 +213,7 @@ class Pilot(private val onLog: (String) -> Unit, private val onChange: () -> Uni
             val frameAge = if (lastFrameMs == 0L) 0L else now - lastFrameMs
             val rc = if (now - rcMs > 1000) 0f else rcMaxAbs
             val kill = KillSwitch.evaluate(now, frameAge, t.batteryPct, rc, killStopPressed, killCfg)
-            if (kill != null) { val pilotIntent = kill.startsWith("stop button") || kill.startsWith("rc stick"); stop("kill-switch: $kill", cancelRth = pilotIntent); return }
+            if (kill != null) { stop("kill-switch: $kill", cancelRth = KillSwitch.isPilotIntent(kill)); return }
         }
         val (n, e) = if (homeKnown) Geo.northEast(homeLat, homeLon, t.lat, t.lon) else Pair(0f, 0f)
         val heading = t.yaw.toFloat()
